@@ -1,0 +1,98 @@
+package app.platform.client.core.security.privacy
+
+import android.app.Activity
+import android.app.Application
+import android.content.Context
+import android.hardware.display.DisplayManager
+import android.os.Build
+import android.os.Bundle
+import android.view.Display
+import android.view.WindowManager
+
+/**
+ * Silicon Display Privacy & Anti-Screen Capture Shield.
+ *
+ * 1. Global Screenshot Blocking: Enforces FLAG_SECURE on all current and future Activities.
+ * 2. Recents Screen Obfuscation: Prevents Android OS from caching task switcher previews.
+ * 3. Android 14+ Capture Detection: Detects hardware and software capture attempts.
+ * 4. External & Virtual Display Guard: Detects active HDMI, Miracast, and scrcpy mirroring.
+ */
+object DisplayPrivacyShield : Application.ActivityLifecycleCallbacks {
+
+    private var onCaptureAttemptListener: (() -> Unit)? = null
+    private var isInitialized = false
+
+    /**
+     * Initializes global protection across the entire application process.
+     * Call this in your Application.onCreate().
+     */
+    fun initialize(application: Application, onCaptureAttempt: (() -> Unit)? = null) {
+        if (isInitialized) return
+        this.onCaptureAttemptListener = onCaptureAttempt
+        application.registerActivityLifecycleCallbacks(this)
+        isInitialized = true
+    }
+
+    /**
+     * Enforces FLAG_SECURE directly on a specific Activity window.
+     */
+    fun secureWindow(activity: Activity) {
+        activity.window.setFlags(
+            WindowManager.LayoutParams.FLAG_SECURE,
+            WindowManager.LayoutParams.FLAG_SECURE
+        )
+    }
+
+    /**
+     * Checks if any external, HDMI, or virtual display (scrcpy, Chromecast, Miracast) is active.
+     */
+    fun isExternalOrVirtualDisplayActive(context: Context): Boolean {
+        val displayManager = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+            ?: return false
+        val displays = displayManager.displays
+
+        for (display in displays) {
+            if (display.displayId == Display.DEFAULT_DISPLAY) continue
+
+            // Flag 0x08 = FLAG_PRESENTATION, Flag 0x04 = FLAG_PRIVATE
+            val isPresentation = (display.flags and Display.FLAG_PRESENTATION) != 0
+            val isPublicOrVirtual = (display.flags and Display.FLAG_PRIVATE) == 0
+
+            if (isPresentation || isPublicOrVirtual) {
+                return true
+            }
+        }
+        return false
+    }
+
+    // =========================================================================
+    // ActivityLifecycleCallbacks Implementation
+    // =========================================================================
+
+    override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
+        secureWindow(activity)
+        registerAndroid14CaptureCallback(activity)
+    }
+
+    override fun onActivityResumed(activity: Activity) {
+        secureWindow(activity)
+    }
+
+    override fun onActivityStarted(activity: Activity) {}
+    override fun onActivityPaused(activity: Activity) {}
+    override fun onActivityStopped(activity: Activity) {}
+    override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}
+    override fun onActivityDestroyed(activity: Activity) {}
+
+    private fun registerAndroid14CaptureCallback(activity: Activity) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            try {
+                activity.registerScreenCaptureCallback(activity.mainExecutor) {
+                    onCaptureAttemptListener?.invoke()
+                }
+            } catch (ignored: Exception) {
+                // Device-specific security manager fallback
+            }
+        }
+    }
+}

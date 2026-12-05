@@ -1,0 +1,1503 @@
+package app.platform.client.repository
+
+import android.content.Context
+import android.os.Build
+import app.platform.client.core.crypto.mnemonic.Bip39EnglishWordList
+import app.platform.client.core.crypto.mnemonic.Bip39Mnemonic
+import app.platform.client.core.crypto.mnemonic.SovereignKeyDeriver
+import app.platform.client.core.crypto.pow.HashcashSolver
+import app.platform.client.core.crypto.pqc.Curve25519Engine
+import app.platform.client.core.crypto.pqc.MlDsaEngine
+import app.platform.client.core.crypto.pqc.MlKemEngine
+import app.platform.client.core.crypto.prekey.PrekeyBundleGenerator
+import app.platform.client.core.crypto.prekey.PrekeyReplenishmentManager
+import app.platform.client.core.crypto.transparency.ContinuityAndGossipCodec
+import app.platform.client.core.crypto.vault.BackupVaultCrypto
+import app.platform.client.core.database.dao.AccountDao
+import app.platform.client.core.database.dao.AccountRecord
+import app.platform.client.core.database.dao.IdentityKeyDao
+import app.platform.client.core.database.dao.IdentityKeyRecord
+import app.platform.client.core.database.dao.PrekeyDao
+import app.platform.client.core.database.dao.PrekeyRecord
+import app.platform.client.core.database.engine.LithoqDatabase
+import app.platform.client.core.network.NetworkModule
+import app.platform.client.core.network.api.*
+import app.platform.client.core.network.model.NetworkResult
+import app.platform.client.core.network.model.extractHttpErrorMessage
+import app.platform.client.core.network.model.extractTokenFromUrlOrRaw
+import app.platform.client.core.notifications.PushNotificationCoordinator
+import app.platform.client.core.security.antiforensic.SecureZeroizer
+import app.platform.client.core.security.privacy.SenderFileAliasStore
+import app.platform.client.core.security.sim.SimBindingManager
+import app.platform.client.core.security.suicide.DuressSecurityManager
+import app.platform.client.core.security.suicide.SuicideWiper
+import app.platform.client.core.session.SessionManager
+import app.platform.client.ui.screens.chat.components.ChatFileHelper
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.util.Base64
+
+data class OtpRecoveryVerifyOutcome(
+    val session: AuthSessionResponse,
+    val hasBackupVault: Boolean
+)
+
+/**
+ * Sovereign Account & Local Identity Repository.
+ *
+ * Interfaces with SQLCipher encrypted tables 'accounts' and 'identity_keys',
+ * manages local account session state, and coordinates remote linked devices
+ * and emergency panic lockdown operations through NetworkModule.
+ */
+class AccountRepository(
+    private val apiService: IdentityApiService? = null
+) {
+
+    private fun getService(context: Context): IdentityApiService {
+        return apiService ?: NetworkModule.getIdentityApiService(context)
+    }
+
+    suspend fun getAccount(context: Context): AccountRecord? = withContext(Dispatchers.IO) {
+        try {
+            val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
+            AccountDao(db).getAccount()
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    suspend fun getIdentityKeys(context: Context): IdentityKeyRecord? = withContext(Dispatchers.IO) {
+        try {
+            val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
+            IdentityKeyDao(db).getIdentityKeys()
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    suspend fun setPanicLock(context: Context, accountId: String, isLocked: Boolean) = withContext(Dispatchers.IO) {
+        if (isLocked) {
+            try {
+                ChatFileHelper.wipeAvatarCache(context)
+            } catch (_: Throwable) {}
+        }
+        try {
+            val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
+            val dao = AccountDao(db)
+            dao.setPanicLock(accountId, isLocked)
+            if (isLocked) {
+                dao.clearLocalAvatarVisualOnly()
+            }
+        } catch (_: Throwable) {}
+    }
+
+    suspend fun logout(context: Context) = withContext(Dispatchers.IO) {
+        try {
+            PushNotificationCoordinator.onLogout(context)
+        } catch (_: Throwable) {}
+
+        val sessionManager = SessionManager.getInstance(context)
+        val activeAccountId = sessionManager.getAccountId()
+        val refreshToken = sessionManager.getRefreshToken()
+
+        // 1. Server-Side Revocation: Invalidate refresh token and add session ID to Redis denylist
+        if (!refreshToken.isNullOrBlank()) {
+            try {
+                NetworkModule.execute(context) { api ->
+                    api.logout(request = RefreshTokenRequest(refreshToken = refreshToken))
+                }
+            } catch (_: Throwable) {
+                // Fail-safe: Network failure should never prevent local cryptographic wipe
+            }
+        }
+
+        // 2. Local Cryptographic Purge: Wipe session credentials, SIM cache, prekeys, watermarks, aliases, and SQLCipher tables
+        SimBindingManager.clearSessionState(context, activeAccountId)
+        clearLocalIdentityAndMediaState(context, wipePrekeys = true)
+    }
+
+    private fun clearLocalIdentityAndMediaState(context: Context, wipePrekeys: Boolean) {
+        SessionManager.getInstance(context).clearSession()
+        SenderFileAliasStore.clearAll(context)
+        ChatFileHelper.purgeDecryptedMediaCache(context)
+        if (wipePrekeys) {
+            PrekeyRepository.clearWatermarks(context)
+            PrekeyReplenishmentManager.onSessionCleared(context)
+        }
+        try {
+            val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
+            AccountDao(db).deleteAccount()
+            IdentityKeyDao(db).deleteIdentityKeys()
+            if (wipePrekeys) {
+                PrekeyDao(db).deleteAllPrekeys()
+            }
+        } catch (_: Throwable) {}
+    }
+
+    /**
+     * Proactively rotates the session tokens (RTR) before expiration.
+     */
+    suspend fun refreshSession(context: Context): NetworkResult<AuthSessionResponse> {
+        val sessionManager = SessionManager.getInstance(context)
+        val refreshToken = sessionManager.getRefreshToken()
+            ?: return NetworkResult.Failure.NetworkError(IllegalStateException("No refresh token available."))
+
+        val result = NetworkModule.execute(context) { api ->
+            api.refreshSession(request = RefreshTokenRequest(refreshToken = refreshToken))
+        }
+
+        if (result is NetworkResult.Success) {
+            sessionManager.saveSession(result.data)
+        }
+        return result
+    }
+
+    fun isLoggedIn(context: Context): Boolean {
+        return SessionManager.getInstance(context).isLoggedIn()
+    }
+
+    fun getActiveAccountId(context: Context): String? {
+        return SessionManager.getInstance(context).getAccountId()
+    }
+
+    fun getActiveUsername(context: Context): String? {
+        return SessionManager.getInstance(context).getUsername()
+    }
+
+    // =========================================================================
+    // Linked Devices & Remote Revocation (Component 2)
+    // =========================================================================
+
+    suspend fun getActiveSessions(context: Context): NetworkResult<List<ActiveSessionResponse>> {
+        return NetworkModule.execute(context) { api ->
+            api.getLinkedDevices()
+        }
+    }
+
+    // =========================================================================
+    // Hardware & Carrier SIM Binding / Anti-SIM-Swap Shield
+    // =========================================================================
+
+    suspend fun getSimBindingStatus(context: Context): NetworkResult<SimBindingStatusResponse> {
+        val snap = withContext(Dispatchers.IO) {
+            SimBindingManager.getSnapshot(context, forceRefresh = true)
+        }
+        val res = NetworkModule.execute(context) { api ->
+            api.getSimBindingStatus()
+        }
+        if (res is NetworkResult.Success) {
+            val accountId = getActiveAccountId(context)
+            if (!accountId.isNullOrBlank()) {
+                SimBindingManager.syncFromServerStatus(context, accountId, res.data, snap)
+            }
+        }
+        return res
+    }
+
+    suspend fun verifySimBindingWithServer(context: Context): NetworkResult<SimBindingStatusResponse> {
+        val snap = withContext(Dispatchers.IO) {
+            SimBindingManager.getSnapshot(context, forceRefresh = true)
+        }
+        val res = NetworkModule.execute(context) { api ->
+            api.verifySimBinding(snap.toApiPayload())
+        }
+        if (res is NetworkResult.Success) {
+            val accountId = getActiveAccountId(context)
+            if (!accountId.isNullOrBlank()) {
+                SimBindingManager.syncFromServerStatus(context, accountId, res.data, snap)
+            }
+        }
+        return res
+    }
+
+    suspend fun rebindSimWithPin(
+        context: Context,
+        sovereignPin: String,
+        strictSwapLock: Boolean? = null
+    ): NetworkResult<SimBindingStatusResponse> {
+        val snap = withContext(Dispatchers.IO) {
+            SimBindingManager.getSnapshot(context, forceRefresh = true)
+        }
+        val res = NetworkModule.execute(context) { api ->
+            api.rebindSimBinding(
+                snap.toApiPayload(
+                    recoveryPin = sovereignPin.trim(),
+                    strictSwapLock = strictSwapLock
+                )
+            )
+        }
+        if (res is NetworkResult.Success) {
+            val accountId = getActiveAccountId(context)
+            if (!accountId.isNullOrBlank()) {
+                SimBindingManager.pinCurrentSimLocally(context, accountId, snap)
+                SimBindingManager.syncFromServerStatus(context, accountId, res.data, snap)
+            }
+            SimBindingManager.clearSwapAlertAfterRebind()
+        }
+        return res
+    }
+
+    suspend fun updateSimSwapStrictLock(
+        context: Context,
+        strictSwapLock: Boolean
+    ): NetworkResult<SimBindingStatusResponse> {
+        val snap = withContext(Dispatchers.IO) {
+            SimBindingManager.getSnapshot(context, forceRefresh = false)
+        }
+        val res = NetworkModule.execute(context) { api ->
+            api.updateSimBindingPolicy(SimBindingPolicyRequest(strictSwapLock = strictSwapLock))
+        }
+        if (res is NetworkResult.Success) {
+            val accountId = getActiveAccountId(context)
+            if (!accountId.isNullOrBlank()) {
+                SimBindingManager.syncFromServerStatus(context, accountId, res.data, snap)
+            }
+        }
+        return res
+    }
+
+    suspend fun revokeLinkedDevice(context: Context, sessionId: String): NetworkResult<Map<String, String>> {
+        return NetworkModule.execute(context) { api ->
+            api.revokeLinkedDevice(sessionId = sessionId)
+        }
+    }
+
+    // =========================================================================
+    // Emergency Account Panic Lockdown (Component 1)
+    // =========================================================================
+
+    suspend fun triggerPanicLock(
+        context: Context,
+        sovereignPin: String? = null,
+        wipeLocalData: Boolean = false
+    ): NetworkResult<Map<String, String>> {
+        val activeAccountId = getActiveAccountId(context)
+        val request = PanicLockRequest(
+            identifier = activeAccountId,
+            recoveryPin = sovereignPin
+        )
+
+        val result = NetworkModule.execute(context) { api ->
+            api.triggerPanicLock(body = request)
+        }
+
+        if (result is NetworkResult.Success) {
+            withContext(Dispatchers.IO) {
+                activeAccountId?.let { setPanicLock(context, it, true) }
+                if (wipeLocalData) {
+                    SuicideWiper.wipeStorageWithoutExit(context)
+                }
+            }
+        }
+
+        return result
+    }
+
+    suspend fun emergencyLockoutAccount(
+        context: Context,
+        accountId: String,
+        username: String,
+        pin: String,
+        wipeAllDevices: Boolean
+    ): NetworkResult<EmergencyLockoutResponse> {
+        val cleanAccountId = accountId.trim().uppercase().removePrefix("AC-")
+        val cleanUsername = username.trim().removePrefix("@")
+        val request = EmergencyLockoutRequest(
+            accountId = cleanAccountId,
+            username = cleanUsername,
+            pin = pin.trim(),
+            wipeAllDevices = wipeAllDevices
+        )
+
+        val result = NetworkModule.execute(context) { api ->
+            api.emergencyLockoutAccount(request)
+        }
+
+        if (result is NetworkResult.Success) {
+            withContext(Dispatchers.IO) {
+                setPanicLock(context, accountId, true)
+                if (wipeAllDevices) {
+                    SuicideWiper.wipeStorageWithoutExit(context)
+                }
+            }
+        }
+
+        return result
+    }
+
+    suspend fun executeRemoteWipe(
+        context: Context,
+        targetDeviceId: String? = null,
+        recoveryPin: String? = null,
+        reason: String = "USER_INITIATED_EMERGENCY_WIPE",
+        identifier: String? = null
+    ): NetworkResult<Map<String, String>> {
+        val rawId = identifier ?: getActiveAccountId(context)
+        val cleanIdentifier = rawId?.trim()?.uppercase()?.removePrefix("AC-")
+        val request = RemoteWipeRequest(
+            identifier = cleanIdentifier,
+            recoveryPin = recoveryPin?.trim(),
+            targetDeviceId = targetDeviceId?.trim(),
+            reason = reason
+        )
+
+        return NetworkModule.execute(context) { api ->
+            api.executeRemoteWipe(request = request)
+        }
+    }
+
+    // =========================================================================
+    // Account Profile Sync & Management
+    // =========================================================================
+
+    suspend fun syncProfileWithServer(context: Context): NetworkResult<UserProfileResponse> {
+        val result = NetworkModule.execute(context) { api ->
+            api.getProfile()
+        }
+
+        if (result is NetworkResult.Success) {
+            persistSyncedProfileLocally(context, result.data)
+        }
+
+        return result
+    }
+
+    suspend fun updateDisplayName(context: Context, newDisplayName: String): NetworkResult<UserProfileResponse> {
+        val request = UpdateProfileRequest(displayName = newDisplayName.trim())
+        val result = NetworkModule.execute(context) { api ->
+            api.updateDisplayName(request = request)
+        }
+
+        if (result is NetworkResult.Success) {
+            val serverProfile = result.data
+            SessionManager.getInstance(context).saveDisplayName(serverProfile.displayName)
+            withContext(Dispatchers.IO) {
+                try {
+                    val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
+                    AccountDao(db).updateProfile(
+                        accountId = serverProfile.accountId,
+                        displayName = serverProfile.displayName,
+                        recoveryEmail = serverProfile.maskedRecoveryEmail
+                    )
+                } catch (_: Throwable) {}
+            }
+        }
+
+        return result
+    }
+
+    suspend fun updateAvatarPointer(
+        context: Context,
+        avatarBlobId: String?,
+        avatarVersion: Long,
+        avatarVisibility: String
+    ): NetworkResult<UserProfileResponse> {
+        val normalizedVisibility = avatarVisibility.trim().uppercase()
+        val wireBlobId = if (normalizedVisibility == "EVERYONE") avatarBlobId else null
+        val request = UpdateAvatarRequest(
+            avatarBlobId = wireBlobId,
+            avatarVersion = avatarVersion,
+            avatarVisibility = normalizedVisibility
+        )
+        return NetworkModule.execute(context) { api ->
+            api.updateAvatarPointer(request = request)
+        }.also { res ->
+            recordAvatarRateLimitIfNeeded("avatar_upload", res)
+        }
+    }
+
+    suspend fun clearAvatarPointer(context: Context): NetworkResult<UserProfileResponse> {
+        return NetworkModule.execute(context) { api ->
+            api.clearAvatarPointer()
+        }.also { res ->
+            recordAvatarRateLimitIfNeeded("avatar_upload", res)
+        }
+    }
+
+    suspend fun lookupContactAvatar(
+        context: Context,
+        targetAccountId: String
+    ): NetworkResult<AvatarLookupResponse> {
+        return NetworkModule.execute(context) { api ->
+            api.lookupContactAvatar(targetAccountId = targetAccountId.trim().uppercase())
+        }.also { res ->
+            recordAvatarRateLimitIfNeeded("avatar_fetch", res)
+        }
+    }
+
+    private fun recordAvatarRateLimitIfNeeded(scope: String, result: NetworkResult<*>) {
+        when (result) {
+            is NetworkResult.Failure.RateLimited -> {
+                FileTransferRateLimiter.recordServerRateLimit(scope, result.retryAfterSeconds?.toInt())
+            }
+            is NetworkResult.Failure.HttpError -> {
+                if (result.code == 429) {
+                    val parsed = SphinxFileTunnelClient.parseRetryAfterSeconds(
+                        null,
+                        result.rawError?.toByteArray(java.nio.charset.StandardCharsets.UTF_8)
+                    )
+                    FileTransferRateLimiter.recordServerRateLimit(scope, parsed)
+                }
+            }
+            else -> {}
+        }
+    }
+
+    // =========================================================================
+    // Emergency Recovery Email
+    // =========================================================================
+
+    suspend fun sendRecoveryEmailOtp(context: Context, email: String): NetworkResult<SendRecoveryEmailResponse> {
+        val request = SendRecoveryEmailRequest(email = email.trim())
+        return NetworkModule.execute(context) { api ->
+            api.sendRecoveryEmailOtp(request = request)
+        }
+    }
+
+    suspend fun confirmRecoveryEmail(context: Context, challengeId: String, otp: String): NetworkResult<UserProfileResponse> {
+        val request = ConfirmRecoveryEmailRequest(challengeId = challengeId, otp = otp.trim())
+        val result = NetworkModule.execute(context) { api ->
+            api.confirmRecoveryEmail(request = request)
+        }
+
+        if (result is NetworkResult.Success) {
+            val serverProfile = result.data
+            SessionManager.getInstance(context).saveRecoveryEmail(serverProfile.maskedRecoveryEmail)
+            withContext(Dispatchers.IO) {
+                try {
+                    val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
+                    AccountDao(db).updateProfile(
+                        accountId = serverProfile.accountId,
+                        displayName = serverProfile.displayName,
+                        recoveryEmail = serverProfile.maskedRecoveryEmail
+                    )
+                } catch (_: Throwable) {}
+            }
+        }
+        return result
+    }
+
+    suspend fun removeRecoveryEmail(context: Context): NetworkResult<UserProfileResponse> {
+        val result = NetworkModule.execute(context) { api ->
+            api.removeRecoveryEmail()
+        }
+
+        if (result is NetworkResult.Success) {
+            val serverProfile = result.data
+            SessionManager.getInstance(context).saveRecoveryEmail(null)
+            withContext(Dispatchers.IO) {
+                try {
+                    val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
+                    AccountDao(db).updateProfile(
+                        accountId = serverProfile.accountId,
+                        displayName = serverProfile.displayName,
+                        recoveryEmail = null
+                    )
+                } catch (_: Throwable) {}
+            }
+        }
+        return result
+    }
+
+    // =========================================================================
+    // Contact Number Migration
+    // =========================================================================
+
+    suspend fun sendContactMigrationOtp(context: Context, newContact: String): Result<SendOtpResponse> {
+        return RegistrationRepository(apiService).sendVerificationCode(context, newContact)
+    }
+
+    suspend fun verifyAndMigrateContact(
+        context: Context,
+        challengeId: String?,
+        otp: String,
+        newContact: String
+    ): NetworkResult<UserProfileResponse> {
+        val verifyRes = RegistrationRepository(apiService).verifyOtp(
+            context = context,
+            challengeId = challengeId,
+            otp = otp,
+            contact = newContact
+        )
+
+        val verificationToken = verifyRes.getOrElse { err ->
+            return NetworkResult.Failure.NetworkError(err)
+        }.registrationToken
+
+        return migrateContact(context, verificationToken)
+    }
+
+    suspend fun migrateContact(context: Context, verificationToken: String): NetworkResult<UserProfileResponse> {
+        val request = ChangeContactRequest(verificationToken = verificationToken)
+        val result = NetworkModule.execute(context) { api ->
+            api.migrateContact(request = request)
+        }
+
+        if (result is NetworkResult.Success) {
+            val serverProfile = result.data
+            serverProfile.maskedContact?.let { SessionManager.getInstance(context).savePrimaryContact(it) }
+            withContext(Dispatchers.IO) {
+                try {
+                    val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
+                    AccountDao(db).updateProfile(
+                        accountId = serverProfile.accountId,
+                        displayName = serverProfile.displayName,
+                        recoveryEmail = serverProfile.maskedRecoveryEmail
+                    )
+                } catch (_: Throwable) {}
+            }
+        }
+        return result
+    }
+
+    // =========================================================================
+    // Dead-Man's Inactivity Watchdog Policy
+    // =========================================================================
+
+    suspend fun updateWatchdogPolicy(context: Context, hours: Int): NetworkResult<WatchdogPolicyResponse> {
+        val request = WatchdogPolicyRequest(deadManInactivityHours = hours)
+        val result = NetworkModule.execute(context) { api ->
+            api.updateWatchdogPolicy(request = request)
+        }
+        if (result is NetworkResult.Success) {
+            SessionManager.getInstance(context).saveWatchdogHours(hours)
+        }
+        return result
+    }
+
+    // =========================================================================
+    // Account Lifecycle: Deactivation & Reactivation
+    // =========================================================================
+
+    suspend fun deactivateAccount(context: Context): NetworkResult<DeactivateAccountResponse> {
+        val result = NetworkModule.execute(context) { api ->
+            api.deactivateAccount()
+        }
+
+        if (result is NetworkResult.Success) {
+            withContext(Dispatchers.IO) {
+                try {
+                    PushNotificationCoordinator.onLogout(context)
+                } catch (_: Throwable) {}
+                clearLocalIdentityAndMediaState(context, wipePrekeys = false)
+            }
+        }
+        return result
+    }
+
+    suspend fun reactivateAccount(context: Context): NetworkResult<UserProfileResponse> {
+        val result = NetworkModule.execute(context) { api ->
+            api.reactivateAccount()
+        }
+        if (result is NetworkResult.Success) {
+            persistSyncedProfileLocally(context, result.data)
+            SessionManager.getInstance(context).setReactivatedNotice(true)
+        }
+        return result
+    }
+
+    /**
+     * Instagram-style auto-reactivation and local E2EE key bootstrap upon login.
+     *
+     * When a user deactivates their account (30-day hold) and signs back in within
+     * the grace window, this transparently calls POST /api/v1/accounts/me/reactivate,
+     * restores local AccountDao profile state, and re-initializes device E2EE keys
+     * if deactivation/logout had cleared SQLCipher identity keys.
+     */
+    suspend fun handlePostLoginReactivationAndKeys(
+        context: Context,
+        session: AuthSessionResponse,
+        otpAccountStatusHint: String? = null
+    ): Result<Boolean> = withContext(Dispatchers.IO) {
+        try {
+            val statusFromAuth = session.accountStatus ?: otpAccountStatusHint
+            var wasReactivated = false
+            var latestProfile: UserProfileResponse? = null
+
+            if (statusFromAuth.equals("DEACTIVATED", ignoreCase = true)) {
+                when (val reactivateRes = reactivateAccount(context)) {
+                    is NetworkResult.Success -> {
+                        wasReactivated = true
+                        latestProfile = reactivateRes.data
+                    }
+                    is NetworkResult.Failure -> {
+                        SessionManager.getInstance(context).clearSession()
+                        return@withContext Result.failure(Exception(reactivateRes.message))
+                    }
+                }
+            } else {
+                when (val profileRes = syncProfileWithServer(context)) {
+                    is NetworkResult.Success -> {
+                        latestProfile = profileRes.data
+                        if (profileRes.data.status.equals("DEACTIVATED", ignoreCase = true)) {
+                            when (val reactivateRes = reactivateAccount(context)) {
+                                is NetworkResult.Success -> {
+                                    wasReactivated = true
+                                    latestProfile = reactivateRes.data
+                                }
+                                is NetworkResult.Failure -> {
+                                    SessionManager.getInstance(context).clearSession()
+                                    return@withContext Result.failure(Exception(reactivateRes.message))
+                                }
+                            }
+                        }
+                    }
+                    is NetworkResult.Failure -> {
+                        // Proceed if already ACTIVE; keep login resilient to transient profile sync hiccups
+                    }
+                }
+            }
+
+            ensureLocalAccountAndDeviceKeys(
+                context = context,
+                service = getService(context),
+                session = session,
+                profile = latestProfile
+            )
+            try {
+                verifySimBindingWithServer(context)
+            } catch (_: Throwable) {}
+            PushNotificationCoordinator.onSessionEstablished(context)
+
+            Result.success(wasReactivated)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    // =========================================================================
+    // 6-Digit Zero-Knowledge Backup Key Vault Escrow
+    // =========================================================================
+
+    suspend fun getBackupVaultStatus(context: Context): NetworkResult<BackupVaultStatusResponse> {
+        return NetworkModule.execute(context) { api ->
+            api.getBackupVaultStatus()
+        }
+    }
+
+    suspend fun registerBackupVault(
+        context: Context,
+        mnemonicWords: List<String>,
+        sixDigitPin: String
+    ): NetworkResult<BackupVaultStatusResponse> = withContext(Dispatchers.Default) {
+        val cleanPin = sixDigitPin.trim()
+        if (!cleanPin.matches(Regex("^[0-9]{6}$"))) {
+            return@withContext NetworkResult.Failure.NetworkError(
+                IllegalArgumentException("Backup Vault PIN must be strictly 6 numeric digits.")
+            )
+        }
+
+        val cleanedWords = mnemonicWords.map { it.trim().lowercase() }.filter { it.isNotBlank() }
+        if (cleanedWords.size != 24) {
+            return@withContext NetworkResult.Failure.NetworkError(
+                IllegalArgumentException("Please enter all 24 BIP-39 recovery words (${cleanedWords.size}/24 entered).")
+            )
+        }
+        val invalidWords = cleanedWords.filter { it !in Bip39EnglishWordList.WORDS }
+        if (invalidWords.isNotEmpty()) {
+            return@withContext NetworkResult.Failure.NetworkError(
+                IllegalArgumentException("Invalid recovery word(s): ${invalidWords.take(3).joinToString(", ")}")
+            )
+        }
+
+        var seed: ByteArray? = null
+        var mlDsaPriv: ByteArray? = null
+        var curvePriv: ByteArray? = null
+        try {
+            seed = Bip39Mnemonic.toSeed(cleanedWords)
+            val derivedKeys = SovereignKeyDeriver.deriveAll(seed)
+            mlDsaPriv = derivedKeys.mlDsaMasterKeyPair.privateKey
+            curvePriv = derivedKeys.curve25519IdentityKeyPair.privateKey
+
+            val localAccount = getAccount(context)
+            val storedMasterPubKey = localAccount?.masterRecoveryPublicKey
+            if (storedMasterPubKey != null && storedMasterPubKey.isNotEmpty() &&
+                !derivedKeys.mlDsaMasterKeyPair.publicKey.contentEquals(storedMasterPubKey)
+            ) {
+                return@withContext NetworkResult.Failure.NetworkError(
+                    IllegalArgumentException("Those 24 recovery words do not match the sovereign account signed in on this device.")
+                )
+            }
+
+            val wrapped = BackupVaultCrypto.wrapMasterSeed(seed, cleanPin)
+            val request = RegisterBackupVaultRequest(
+                pin = cleanPin,
+                wrappedBackupKeyBase64 = wrapped.wrappedBackupKeyBase64,
+                backupSaltBase64 = wrapped.backupSaltBase64
+            )
+            val result = NetworkModule.execute(context) { api ->
+                api.registerBackupVault(request)
+            }
+            if (result is NetworkResult.Success) {
+                // Opportunistically sign local device continuity proof while master keypair is in RAM
+                try {
+                    val sessionManager = SessionManager.getInstance(context)
+                    val accountId = localAccount?.accountId ?: sessionManager.getAccountId()
+                    val deviceId = sessionManager.getDeviceId()
+                    val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
+                    val ikDao = IdentityKeyDao(db)
+                    val ikRecord = ikDao.getIdentityKeys()
+                    if (!accountId.isNullOrBlank() && ikRecord != null && ikRecord.continuitySignature == null) {
+                        val b64 = Base64.getEncoder()
+                        val sigB64 = ContinuityAndGossipCodec.signDeviceContinuity(
+                            accountId = accountId,
+                            deviceId = deviceId,
+                            identityKeyPublic = ikRecord.ed25519PublicKey,
+                            kyberIdentityKeyPublic = ikRecord.kyberPublicKey,
+                            mlDsaPrivateKey = mlDsaPriv,
+                            mlDsaPublicKey = derivedKeys.mlDsaMasterKeyPair.publicKey,
+                            pqcIdentityKeyPublic = ikRecord.mldsaPublicKey
+                        )
+                        ikDao.updateContinuitySignature(Base64.getDecoder().decode(sigB64))
+                        sessionManager.setPendingContinuityUpload(true)
+                        val attachRes = NetworkModule.execute(context) { api ->
+                            api.attachContinuityProof(
+                                deviceId = deviceId,
+                                request = ContinuityProofRequest(
+                                    deviceId = deviceId,
+                                    identityKeyPublicBase64 = b64.encodeToString(ikRecord.ed25519PublicKey),
+                                    kyberIdentityKeyPublicBase64 = b64.encodeToString(ikRecord.kyberPublicKey),
+                                    continuitySignatureBase64 = sigB64,
+                                    pqcIdentityKeyPublicBase64 = ikRecord.mldsaPublicKey?.let { b64.encodeToString(it) }
+                                )
+                            )
+                        }
+                        if (attachRes is NetworkResult.Success) {
+                            sessionManager.setPendingContinuityUpload(false)
+                        }
+                    }
+                } catch (_: Exception) {}
+            }
+            result
+        } catch (e: Exception) {
+            NetworkResult.Failure.NetworkError(e)
+        } finally {
+            seed?.let { SecureZeroizer.wipe(it) }
+            mlDsaPriv?.let { SecureZeroizer.wipe(it) }
+            curvePriv?.let { SecureZeroizer.wipe(it) }
+        }
+    }
+
+    suspend fun shredBackupVault(
+        context: Context,
+        reason: String? = null
+    ): NetworkResult<ShredBackupVaultResponse> {
+        val cleanReason = reason?.trim()?.takeIf { it.isNotBlank() }
+            ?: "User requested manual vault shredding"
+        return NetworkModule.execute(context) { api ->
+            api.shredBackupVault(reason = cleanReason)
+        }
+    }
+
+    // =========================================================================
+    // One-Click Magic Login & Tokenized Emergency Actions (GET Links)
+    // =========================================================================
+
+    suspend fun verifyMagicLoginToken(
+        context: Context,
+        rawTokenOrUrl: String
+    ): NetworkResult<VerifyLoginOtpResponse> {
+        val token = extractTokenFromUrlOrRaw(rawTokenOrUrl)
+        if (token.isBlank()) {
+            return NetworkResult.Failure.NetworkError(
+                IllegalArgumentException("Magic login link or token is required.")
+            )
+        }
+        return NetworkModule.execute(context) { api ->
+            api.magicLogin(token = token)
+        }
+    }
+
+    suspend fun executeEmergencyRevokeToken(
+        context: Context,
+        rawTokenOrUrl: String
+    ): NetworkResult<EmergencyTokenActionResponse> {
+        val token = extractTokenFromUrlOrRaw(rawTokenOrUrl)
+        if (token.isBlank()) {
+            return NetworkResult.Failure.NetworkError(
+                IllegalArgumentException("Emergency revoke link or token is required.")
+            )
+        }
+        return NetworkModule.execute(context) { api ->
+            api.emergencyRevoke(token = token)
+        }
+    }
+
+    suspend fun executeEmergencyPanicLockToken(
+        context: Context,
+        rawTokenOrUrl: String
+    ): NetworkResult<EmergencyTokenActionResponse> {
+        val token = extractTokenFromUrlOrRaw(rawTokenOrUrl)
+        if (token.isBlank()) {
+            return NetworkResult.Failure.NetworkError(
+                IllegalArgumentException("Emergency panic lock link or token is required.")
+            )
+        }
+        val result = NetworkModule.execute(context) { api ->
+            api.emergencyPanicLockViaToken(token = token)
+        }
+        if (result is NetworkResult.Success) {
+            withContext(Dispatchers.IO) {
+                try {
+                    PushNotificationCoordinator.onLogout(context)
+                } catch (_: Throwable) {}
+                clearLocalIdentityAndMediaState(context, wipePrekeys = false)
+            }
+        }
+        return result
+    }
+
+    private suspend fun persistSyncedProfileLocally(
+        context: Context,
+        serverProfile: UserProfileResponse
+    ) {
+        SessionManager.getInstance(context).apply {
+            saveDisplayName(serverProfile.displayName)
+            serverProfile.maskedContact?.let { savePrimaryContact(it) }
+            saveRecoveryEmail(serverProfile.maskedRecoveryEmail)
+            serverProfile.deadManInactivityHours?.let { saveWatchdogHours(it) }
+        }
+        withContext(Dispatchers.IO) {
+            try {
+                val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
+                val dao = AccountDao(db)
+                if (dao.getAccount() != null) {
+                    dao.updateProfile(
+                        accountId = serverProfile.accountId,
+                        displayName = serverProfile.displayName,
+                        recoveryEmail = serverProfile.maskedRecoveryEmail
+                    )
+                } else {
+                    dao.saveAccount(
+                        AccountRecord(
+                            accountId = serverProfile.accountId,
+                            username = serverProfile.username,
+                            displayName = serverProfile.displayName,
+                            recoveryEmail = serverProfile.maskedRecoveryEmail,
+                            masterRecoveryPublicKey = ByteArray(0),
+                            argon2PinSalt = ByteArray(0),
+                            createdAt = System.currentTimeMillis(),
+                            isPanicLocked = false
+                        )
+                    )
+                }
+            } catch (_: Throwable) {}
+        }
+    }
+
+    private suspend fun ensureLocalAccountAndDeviceKeys(
+        context: Context,
+        service: IdentityApiService,
+        session: AuthSessionResponse,
+        profile: UserProfileResponse?
+    ) {
+        val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
+        val hasIdentityKeys = try {
+            IdentityKeyDao(db).getIdentityKeys() != null
+        } catch (_: Throwable) {
+            false
+        }
+
+        if (!hasIdentityKeys) {
+            val freshCurveKp = Curve25519Engine.generateEd25519KeyPair()
+            persistRecoveredDeviceAndInitPrekeys(
+                context = context,
+                service = service,
+                session = session,
+                displayName = profile?.displayName ?: session.username,
+                recoveryEmail = profile?.maskedRecoveryEmail,
+                curveIdentityKeyPair = freshCurveKp,
+                masterPublicKey = ByteArray(0),
+                argon2Salt = ByteArray(0),
+                uploadInitPrekeys = true
+            )
+            return
+        }
+
+        val hasAccountRow = try {
+            AccountDao(db).getAccount() != null
+        } catch (_: Throwable) {
+            false
+        }
+        if (!hasAccountRow) {
+            AccountDao(db).saveAccount(
+                AccountRecord(
+                    accountId = session.accountId,
+                    username = session.username,
+                    displayName = profile?.displayName ?: session.username,
+                    recoveryEmail = profile?.maskedRecoveryEmail,
+                    masterRecoveryPublicKey = ByteArray(0),
+                    argon2PinSalt = ByteArray(0),
+                    createdAt = System.currentTimeMillis(),
+                    isPanicLocked = false
+                )
+            )
+        }
+    }
+
+    // =========================================================================
+    // Account Recovery: Phone/Email OTP & Sovereign Triple-Lock Recovery
+    // =========================================================================
+
+    suspend fun initiateOtpRecovery(
+        context: Context,
+        contactOrIdentifier: String,
+        accountId: String? = null
+    ): Result<RecoveryInitiateResponse> = withContext(Dispatchers.IO) {
+        try {
+            if (!NetworkModule.getNetworkMonitor(context).isCurrentlyOnline()) {
+                return@withContext Result.failure(Exception("No internet connection. Please check your network and try again."))
+            }
+
+            val service = getService(context)
+            val cleanedContact = contactOrIdentifier.trim()
+            val cleanedAccountId = accountId?.trim()?.takeIf { it.isNotBlank() }
+
+            val (powChallengeId, powNonce) = try {
+                val powRes = service.requestPowChallenge(difficulty = 4)
+                if (powRes.isSuccessful && powRes.body() != null) {
+                    val pow = powRes.body()!!
+                    val solution = HashcashSolver.solve(
+                        challengeId = pow.challengeId,
+                        challenge = pow.challenge,
+                        requiredPrefix = pow.prefix
+                    )
+                    solution.challengeId to solution.nonce
+                } else {
+                    null to null
+                }
+            } catch (_: Exception) {
+                null to null
+            }
+
+            val request = RecoveryInitiateRequest(
+                contact = cleanedContact.takeIf { it.isNotBlank() },
+                phone = cleanedContact.takeIf { it.isNotBlank() && !it.contains("@") },
+                email = cleanedContact.takeIf { it.contains("@") },
+                identifier = cleanedContact.ifBlank { cleanedAccountId },
+                accountId = cleanedAccountId
+            )
+
+            val response = service.initiateRecovery(
+                powChallengeId = powChallengeId,
+                powNonce = powNonce,
+                request = request
+            )
+
+            if (response.isSuccessful && response.body() != null) {
+                Result.success(response.body()!!)
+            } else {
+                Result.failure(Exception(extractHttpErrorMessage(response, "Unable to initiate account recovery")))
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun verifyOtpRecovery(
+        context: Context,
+        challengeId: String,
+        otp: String
+    ): Result<OtpRecoveryVerifyOutcome> = withContext(Dispatchers.IO) {
+        try {
+            if (!NetworkModule.getNetworkMonitor(context).isCurrentlyOnline()) {
+                return@withContext Result.failure(Exception("No internet connection. Please check your network and try again."))
+            }
+
+            val service = getService(context)
+            val response = service.verifyRecovery(
+                RecoveryVerifyRequest(
+                    challengeId = challengeId.trim(),
+                    otp = otp.trim()
+                )
+            )
+
+            if (!response.isSuccessful || response.body() == null) {
+                return@withContext Result.failure(
+                    Exception(extractHttpErrorMessage(response, "Verification code is invalid or expired"))
+                )
+            }
+
+            val session = response.body()!!
+            SessionManager.getInstance(context).saveSession(session)
+
+            var profileResult = syncProfileWithServer(context)
+            var profile = (profileResult as? NetworkResult.Success)?.data
+            if (session.accountStatus.equals("DEACTIVATED", ignoreCase = true) ||
+                profile?.status.equals("DEACTIVATED", ignoreCase = true)
+            ) {
+                when (val reactivateRes = reactivateAccount(context)) {
+                    is NetworkResult.Success -> {
+                        profile = reactivateRes.data
+                    }
+                    is NetworkResult.Failure -> {
+                        SessionManager.getInstance(context).clearSession()
+                        return@withContext Result.failure(Exception(reactivateRes.message))
+                    }
+                }
+            }
+
+            // Check whether user has an active 6-digit Backup Key Vault to unwrap their original Sovereign keys
+            val hasBackupVault = try {
+                val vaultRes = service.getBackupVaultStatus()
+                val body = if (vaultRes.isSuccessful) vaultRes.body() else null
+                body != null && body.configured && !body.shredded
+            } catch (_: Exception) {
+                false
+            }
+
+            if (!hasBackupVault) {
+                // Enroll fresh Curve25519 + ML-KEM-1024 device keys for this recovered device
+                val recoveryCurveKp = Curve25519Engine.generateEd25519KeyPair()
+                persistRecoveredDeviceAndInitPrekeys(
+                    context = context,
+                    service = service,
+                    session = session,
+                    displayName = profile?.displayName ?: session.username,
+                    recoveryEmail = profile?.maskedRecoveryEmail,
+                    curveIdentityKeyPair = recoveryCurveKp,
+                    masterPublicKey = ByteArray(0),
+                    argon2Salt = ByteArray(0),
+                    uploadInitPrekeys = true
+                )
+            }
+
+            Result.success(OtpRecoveryVerifyOutcome(session = session, hasBackupVault = hasBackupVault))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun unlockBackupVaultAfterRecovery(
+        context: Context,
+        sixDigitPin: String
+    ): Result<Unit> = withContext(Dispatchers.Default) {
+        var unwrappedSeed: ByteArray? = null
+        try {
+            val service = getService(context)
+            val sessionManager = SessionManager.getInstance(context)
+            val accountId = sessionManager.getAccountId()
+                ?: return@withContext Result.failure(IllegalStateException("Recovery session expired. Please verify OTP again."))
+            val username = sessionManager.getUsername() ?: accountId
+
+            val recoverRes = service.recoverBackupVault(RecoverBackupVaultRequest(pin = sixDigitPin.trim()))
+            if (!recoverRes.isSuccessful || recoverRes.body() == null) {
+                return@withContext Result.failure(
+                    Exception(extractHttpErrorMessage(recoverRes, "Incorrect 6-digit Backup Vault PIN"))
+                )
+            }
+
+            val body = recoverRes.body()!!
+            if (body.status == "DECOY_EMPTY") {
+                DuressSecurityManager.populateDecoyAfterRemoteDuress(context)
+                return@withContext Result.success(Unit)
+            }
+            val wrapped = body.wrappedBackupKeyBase64
+            val salt = body.backupSaltBase64
+            if (wrapped.isNullOrBlank() || salt.isNullOrBlank()) {
+                return@withContext Result.failure(
+                    Exception(body.message.ifBlank { "Backup vault payload is empty." })
+                )
+            }
+
+            unwrappedSeed = BackupVaultCrypto.unwrapMasterSeed(wrapped, salt, sixDigitPin.trim())
+            val sovereignKeys = SovereignKeyDeriver.deriveAll(unwrappedSeed)
+
+            val profile = (syncProfileWithServer(context) as? NetworkResult.Success)?.data
+            val recoveredSession = AuthSessionResponse(
+                sessionId = sessionManager.getSessionId() ?: "",
+                accountId = accountId,
+                username = username,
+                deviceType = "ANDROID",
+                accessToken = sessionManager.getAccessToken() ?: "",
+                tokenType = "Bearer",
+                refreshToken = sessionManager.getRefreshToken() ?: "",
+                expiresAt = sessionManager.getExpiresAt() ?: ""
+            )
+
+            persistRecoveredDeviceAndInitPrekeys(
+                context = context,
+                service = service,
+                session = recoveredSession,
+                displayName = profile?.displayName ?: username,
+                recoveryEmail = profile?.maskedRecoveryEmail,
+                curveIdentityKeyPair = sovereignKeys.curve25519IdentityKeyPair,
+                masterPublicKey = sovereignKeys.mlDsaMasterKeyPair.publicKey,
+                argon2Salt = sovereignKeys.argon2Salt,
+                masterKeyPair = sovereignKeys.mlDsaMasterKeyPair,
+                uploadInitPrekeys = true
+            )
+
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Result.failure(e)
+        } finally {
+            unwrappedSeed?.let { SecureZeroizer.wipe(it) }
+        }
+    }
+
+    /**
+     * Authorizes the currently active device keys under the account's ML-DSA-44 master recovery key
+     * using either 24-word mnemonic or 6-digit Backup Vault PIN, publishing a signed continuity proof
+     * so peers seamlessly preserve verification instead of triggering a Trust Reset warning.
+     */
+    suspend fun authorizeDeviceContinuity(
+        context: Context,
+        mnemonicWords: List<String>? = null,
+        backupVaultPin: String? = null
+    ): Result<Unit> = withContext(Dispatchers.Default) {
+        var seed: ByteArray? = null
+        var mlDsaPriv: ByteArray? = null
+        try {
+            val service = getService(context)
+            val sessionManager = SessionManager.getInstance(context)
+            val accountId = sessionManager.getAccountId()
+                ?: return@withContext Result.failure(IllegalStateException("Not authenticated."))
+            val deviceId = sessionManager.getDeviceId()
+
+            seed = when {
+                !mnemonicWords.isNullOrEmpty() -> {
+                    val cleaned = mnemonicWords.map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+                    if (cleaned.size != 24) {
+                        return@withContext Result.failure(IllegalArgumentException("Enter all 24 recovery words."))
+                    }
+                    Bip39Mnemonic.toSeed(cleaned)
+                }
+                !backupVaultPin.isNullOrBlank() -> {
+                    val vaultRes = service.recoverBackupVault(RecoverBackupVaultRequest(pin = backupVaultPin.trim()))
+                    val body = if (vaultRes.isSuccessful) vaultRes.body() else null
+                    val wrapped = body?.wrappedBackupKeyBase64
+                    val salt = body?.backupSaltBase64
+                    if (wrapped.isNullOrBlank() || salt.isNullOrBlank()) {
+                        return@withContext Result.failure(
+                            Exception(extractHttpErrorMessage(vaultRes, "Unable to unlock Backup Key Vault"))
+                        )
+                    }
+                    BackupVaultCrypto.unwrapMasterSeed(wrapped, salt, backupVaultPin.trim())
+                }
+                else -> return@withContext Result.failure(IllegalArgumentException("Provide 24 words or Backup Vault PIN."))
+            }
+
+            val derived = SovereignKeyDeriver.deriveAll(seed)
+            mlDsaPriv = derived.mlDsaMasterKeyPair.privateKey
+
+            val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
+            val ikDao = IdentityKeyDao(db)
+            val ikRecord = ikDao.getIdentityKeys()
+                ?: return@withContext Result.failure(IllegalStateException("Local device identity keys not initialized."))
+
+            val b64 = Base64.getEncoder()
+            val continuitySigB64 = ContinuityAndGossipCodec.signDeviceContinuity(
+                accountId = accountId,
+                deviceId = deviceId,
+                identityKeyPublic = ikRecord.ed25519PublicKey,
+                kyberIdentityKeyPublic = ikRecord.kyberPublicKey,
+                mlDsaPrivateKey = mlDsaPriv,
+                mlDsaPublicKey = derived.mlDsaMasterKeyPair.publicKey,
+                pqcIdentityKeyPublic = ikRecord.mldsaPublicKey
+            )
+            ikDao.updateContinuitySignature(Base64.getDecoder().decode(continuitySigB64))
+            sessionManager.setPendingContinuityUpload(true)
+
+            val attachRes = service.attachContinuityProof(
+                deviceId = deviceId,
+                request = ContinuityProofRequest(
+                    deviceId = deviceId,
+                    identityKeyPublicBase64 = b64.encodeToString(ikRecord.ed25519PublicKey),
+                    kyberIdentityKeyPublicBase64 = b64.encodeToString(ikRecord.kyberPublicKey),
+                    continuitySignatureBase64 = continuitySigB64,
+                    pqcIdentityKeyPublicBase64 = ikRecord.mldsaPublicKey?.let { b64.encodeToString(it) }
+                )
+            )
+            if (!attachRes.isSuccessful) {
+                return@withContext Result.failure(
+                    Exception(extractHttpErrorMessage(attachRes, "Failed to verify continuity proof with server"))
+                )
+            }
+
+            sessionManager.setPendingContinuityUpload(false)
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Result.failure(e)
+        } finally {
+            seed?.let { SecureZeroizer.wipe(it) }
+            mlDsaPriv?.let { SecureZeroizer.wipe(it) }
+        }
+    }
+
+    suspend fun recoverWithSovereignTripleLock(
+        context: Context,
+        accountIdInput: String,
+        mnemonicWords: List<String>,
+        sovereignPin: String
+    ): Result<AuthSessionResponse> = withContext(Dispatchers.Default) {
+        var seed: ByteArray? = null
+        var mlDsaPriv: ByteArray? = null
+        try {
+            if (!NetworkModule.getNetworkMonitor(context).isCurrentlyOnline()) {
+                return@withContext Result.failure(Exception("No internet connection. Please check your network and try again."))
+            }
+
+            val service = getService(context)
+            val sessionManager = SessionManager.getInstance(context)
+            val deviceId = sessionManager.getDeviceId()
+            val cleanedIdentifier = accountIdInput.trim().uppercase().removePrefix("AC-").removePrefix("AC ")
+
+            val chalRes = service.requestSovereignChallenge(SovereignChallengeRequest(identifier = cleanedIdentifier))
+            if (!chalRes.isSuccessful || chalRes.body() == null) {
+                return@withContext Result.failure(
+                    Exception(extractHttpErrorMessage(chalRes, "Unable to initiate sovereign challenge"))
+                )
+            }
+            val challenge = chalRes.body()!!
+
+            seed = Bip39Mnemonic.toSeed(mnemonicWords.map { it.trim().lowercase() })
+            val sovereignKeys = SovereignKeyDeriver.deriveAll(seed)
+            mlDsaPriv = sovereignKeys.mlDsaMasterKeyPair.privateKey
+
+            val kyberIdentityKp = MlKemEngine.generateKeyPair()
+            val spkId = ((System.currentTimeMillis() / 1000L) % 100_000L).toInt().coerceAtLeast(2)
+            val prekeyBundle = PrekeyBundleGenerator.generateInitialBundle(
+                identityKeyPair = sovereignKeys.curve25519IdentityKeyPair,
+                kyberIdentityKeyPair = kyberIdentityKp,
+                signedPrekeyId = spkId,
+                otpkCount = 100
+            )
+            val b64Bundle = PrekeyBundleGenerator.toBase64Bundle(prekeyBundle)
+            val networkPrekeys = PrekeyBundleGenerator.toNetworkPrekeys(prekeyBundle)
+
+            val signedPayload = "${cleanedIdentifier}:${challenge.challengeNonce}"
+            val sigBytes = MlDsaEngine.sign(
+                message = signedPayload.toByteArray(Charsets.UTF_8),
+                privateKeyBytes = mlDsaPriv,
+                publicKeyBytes = sovereignKeys.mlDsaMasterKeyPair.publicKey
+            )
+            val continuitySigB64 = ContinuityAndGossipCodec.signDeviceContinuity(
+                accountId = cleanedIdentifier,
+                deviceId = deviceId,
+                identityKeyPublic = sovereignKeys.curve25519IdentityKeyPair.publicKey,
+                kyberIdentityKeyPublic = kyberIdentityKp.publicKey,
+                mlDsaPrivateKey = mlDsaPriv,
+                mlDsaPublicKey = sovereignKeys.mlDsaMasterKeyPair.publicKey,
+                pqcIdentityKeyPublic = prekeyBundle.pqcIdentityKeyPair.publicKey
+            )
+            val b64 = Base64.getEncoder()
+            val simSnapshot = SimBindingManager.getSnapshot(context, forceRefresh = true)
+
+            val recoverRes = service.authenticateSovereign(
+                SovereignRecoveryRequest(
+                    identifier = cleanedIdentifier,
+                    recoveryPin = sovereignPin.trim(),
+                    challengeId = challenge.challengeId,
+                    pqcSignature = b64.encodeToString(sigBytes),
+                    challengeNonce = challenge.challengeNonce,
+                    deviceName = "${Build.MANUFACTURER} ${Build.MODEL}",
+                    deviceFingerprint = deviceId,
+                    newDeviceIdentityKeyPublic = b64Bundle.identityKeyPublic,
+                    newDeviceKyberIdentityKeyPublic = b64Bundle.kyberIdentityKeyPublic,
+                    newDeviceSignedPrekeyPublic = b64Bundle.signedPrekeyPublic,
+                    newDeviceSignedPrekeySignature = b64Bundle.signedPrekeySignature,
+                    newDeviceSignedPrekeyId = spkId.toLong(),
+                    newDeviceKyberSignedPrekeyPublic = b64Bundle.kyberSignedPrekeyPublic,
+                    newDeviceKyberSignedPrekeySignature = b64Bundle.kyberSignedPrekeySignature,
+                    newDeviceOneTimePrekeys = networkPrekeys,
+                    newDeviceContinuitySignature = continuitySigB64,
+                    newDevicePqcIdentityKeyPublic = b64Bundle.pqcIdentityKeyPublic,
+                    newDeviceSignedPrekeyPqcSignature = b64Bundle.signedPrekeyPqcSignature,
+                    newDeviceKyberSignedPrekeyPqcSignature = b64Bundle.kyberSignedPrekeyPqcSignature,
+                    simBinding = simSnapshot.toApiPayload()
+                )
+            )
+
+            if (!recoverRes.isSuccessful || recoverRes.body() == null) {
+                return@withContext Result.failure(
+                    Exception(extractHttpErrorMessage(recoverRes, "Sovereign recovery verification failed"))
+                )
+            }
+
+            val session = recoverRes.body()!!
+            sessionManager.saveSession(session)
+            SimBindingManager.pinCurrentSimLocally(context, session.accountId, simSnapshot)
+            SimBindingManager.clearSwapAlertAfterRebind()
+
+            var profile = (syncProfileWithServer(context) as? NetworkResult.Success)?.data
+            if (session.accountStatus.equals("DEACTIVATED", ignoreCase = true) ||
+                profile?.status.equals("DEACTIVATED", ignoreCase = true)
+            ) {
+                when (val reactivateRes = reactivateAccount(context)) {
+                    is NetworkResult.Success -> profile = reactivateRes.data
+                    is NetworkResult.Failure -> {
+                        sessionManager.clearSession()
+                        return@withContext Result.failure(Exception(reactivateRes.message))
+                    }
+                }
+            }
+            persistRecoveredDeviceAndInitPrekeys(
+                context = context,
+                service = service,
+                session = session,
+                displayName = profile?.displayName ?: session.username,
+                recoveryEmail = profile?.maskedRecoveryEmail,
+                curveIdentityKeyPair = sovereignKeys.curve25519IdentityKeyPair,
+                masterPublicKey = sovereignKeys.mlDsaMasterKeyPair.publicKey,
+                argon2Salt = sovereignKeys.argon2Salt,
+                preGeneratedKyberIdentity = kyberIdentityKp,
+                preGeneratedBundle = prekeyBundle,
+                masterKeyPair = sovereignKeys.mlDsaMasterKeyPair,
+                uploadInitPrekeys = false
+            )
+
+            Result.success(session)
+        } catch (e: Exception) {
+            Result.failure(e)
+        } finally {
+            seed?.let { SecureZeroizer.wipe(it) }
+            mlDsaPriv?.let { SecureZeroizer.wipe(it) }
+        }
+    }
+
+    private suspend fun persistRecoveredDeviceAndInitPrekeys(
+        context: Context,
+        service: IdentityApiService,
+        session: AuthSessionResponse,
+        displayName: String,
+        recoveryEmail: String?,
+        curveIdentityKeyPair: Curve25519Engine.KeyPair,
+        masterPublicKey: ByteArray,
+        argon2Salt: ByteArray,
+        preGeneratedKyberIdentity: MlKemEngine.KeyPair? = null,
+        preGeneratedBundle: PrekeyBundleGenerator.PrekeyBundle? = null,
+        masterKeyPair: MlDsaEngine.KeyPair? = null,
+        uploadInitPrekeys: Boolean
+    ) {
+        val kyberIk = preGeneratedKyberIdentity ?: MlKemEngine.generateKeyPair()
+        val spkId = ((System.currentTimeMillis() / 1000L) % 100_000L).toInt().coerceAtLeast(2)
+        val bundle = preGeneratedBundle ?: PrekeyBundleGenerator.generateInitialBundle(
+            identityKeyPair = curveIdentityKeyPair,
+            kyberIdentityKeyPair = kyberIk,
+            signedPrekeyId = spkId,
+            otpkCount = 100
+        )
+
+        val deviceId = SessionManager.getInstance(context).getDeviceId()
+        val continuitySigB64 = masterKeyPair?.let { kp ->
+            try {
+                ContinuityAndGossipCodec.signDeviceContinuity(
+                    accountId = session.accountId,
+                    deviceId = deviceId,
+                    identityKeyPublic = curveIdentityKeyPair.publicKey,
+                    kyberIdentityKeyPublic = kyberIk.publicKey,
+                    mlDsaPrivateKey = kp.privateKey,
+                    mlDsaPublicKey = kp.publicKey,
+                    pqcIdentityKeyPublic = bundle.pqcIdentityKeyPair.publicKey
+                )
+            } catch (_: Exception) {
+                null
+            }
+        }
+        val continuitySigBytes = continuitySigB64?.let {
+            try { Base64.getDecoder().decode(it) } catch (_: Exception) { null }
+        }
+
+        if (uploadInitPrekeys) {
+            val b64Bundle = PrekeyBundleGenerator.toBase64Bundle(bundle)
+            val initRes = service.initializeDeviceKeys(
+                PrekeyInitRequest(
+                    identityKeyPublicBase64 = b64Bundle.identityKeyPublic,
+                    kyberIdentityKeyPublicBase64 = b64Bundle.kyberIdentityKeyPublic,
+                    signedPrekeyId = bundle.signedPrekeyId,
+                    signedPrekeyPublicBase64 = b64Bundle.signedPrekeyPublic,
+                    signedPrekeySignatureBase64 = b64Bundle.signedPrekeySignature,
+                    kyberSignedPrekeyPublicBase64 = b64Bundle.kyberSignedPrekeyPublic,
+                    kyberSignedPrekeySignatureBase64 = b64Bundle.kyberSignedPrekeySignature,
+                    oneTimePrekeys = PrekeyBundleGenerator.toNetworkPrekeys(bundle),
+                    continuitySignatureBase64 = continuitySigB64,
+                    pqcIdentityKeyPublicBase64 = b64Bundle.pqcIdentityKeyPublic,
+                    signedPrekeyPqcSignatureBase64 = b64Bundle.signedPrekeyPqcSignature,
+                    kyberSignedPrekeyPqcSignatureBase64 = b64Bundle.kyberSignedPrekeyPqcSignature
+                )
+            )
+            if (!initRes.isSuccessful) {
+                throw IllegalStateException(
+                    extractHttpErrorMessage(initRes, "Failed to enroll device encryption keys after recovery")
+                )
+            }
+        }
+
+        val now = System.currentTimeMillis()
+        val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
+        AccountDao(db).saveAccount(
+            AccountRecord(
+                accountId = session.accountId,
+                username = session.username,
+                displayName = displayName,
+                recoveryEmail = recoveryEmail,
+                masterRecoveryPublicKey = masterPublicKey,
+                argon2PinSalt = argon2Salt,
+                createdAt = now,
+                isPanicLocked = false
+            )
+        )
+        IdentityKeyDao(db).saveIdentityKeys(
+            IdentityKeyRecord(
+                ed25519PublicKey = curveIdentityKeyPair.publicKey,
+                ed25519PrivateKey = curveIdentityKeyPair.privateKey,
+                kyberPublicKey = kyberIk.publicKey,
+                kyberPrivateKey = kyberIk.privateKey,
+                createdAt = now,
+                continuitySignature = continuitySigBytes,
+                mldsaPublicKey = bundle.pqcIdentityKeyPair.publicKey,
+                mldsaPrivateKey = bundle.pqcIdentityKeyPair.privateKey
+            )
+        )
+        SessionManager.getInstance(context).setPendingContinuityUpload(
+            continuitySigBytes != null && !uploadInitPrekeys
+        )
+
+        val records = mutableListOf<PrekeyRecord>()
+        records.add(
+            PrekeyRecord(
+                keyId = bundle.signedPrekeyId,
+                keyType = "SIGNED_PREKEY",
+                curve25519PublicKey = bundle.signedPrekeyPair.publicKey,
+                curve25519PrivateKey = bundle.signedPrekeyPair.privateKey,
+                kyberPublicKey = ByteArray(0),
+                kyberPrivateKey = ByteArray(0),
+                signature = bundle.signedPrekeySignature,
+                isConsumed = false,
+                createdAt = now,
+                pqcSignature = bundle.signedPrekeyPqcSignature
+            )
+        )
+        records.add(
+            PrekeyRecord(
+                keyId = bundle.signedPrekeyId,
+                keyType = "KYBER_SIGNED_PREKEY",
+                curve25519PublicKey = ByteArray(0),
+                curve25519PrivateKey = ByteArray(0),
+                kyberPublicKey = bundle.kyberSignedPrekeyPair.publicKey,
+                kyberPrivateKey = bundle.kyberSignedPrekeyPair.privateKey,
+                signature = bundle.kyberSignedPrekeySignature,
+                isConsumed = false,
+                createdAt = now,
+                pqcSignature = bundle.kyberSignedPrekeyPqcSignature
+            )
+        )
+        bundle.oneTimePrekeys.forEach { otpk ->
+            records.add(
+                PrekeyRecord(
+                    keyId = otpk.id,
+                    keyType = "OTPK",
+                    curve25519PublicKey = otpk.curve25519KeyPair.publicKey,
+                    curve25519PrivateKey = otpk.curve25519KeyPair.privateKey,
+                    kyberPublicKey = otpk.kyberKeyPair.publicKey,
+                    kyberPrivateKey = otpk.kyberKeyPair.privateKey,
+                    signature = null,
+                    isConsumed = false,
+                    createdAt = now
+                )
+            )
+        }
+        PrekeyDao(db).savePrekeys(records)
+    }
+}

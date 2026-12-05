@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+
+    <!-- Fail-Closed Global Baseline: Zero cleartext traffic (HTTP / localhost / 10.0.2.2 prohibited) -->
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+        <certificateTransparency enabled="true" />
+    </base-config>
+
+    <!-- Production Domain: Strict HTTPS, System CAs & Certificate Transparency -->
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">api.lithoq.org</domain>
+        <certificateTransparency enabled="true" />
+    </domain-config>
+
+</network-security-config>

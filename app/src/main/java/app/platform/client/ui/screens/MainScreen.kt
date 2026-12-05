@@ -1,0 +1,755 @@
+package app.platform.client.ui.screens
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.core.content.ContextCompat
+import app.platform.client.ui.theme.LithoqMetrics
+import app.platform.client.ui.theme.LithoqMotion
+import app.platform.client.ui.theme.responsiveMaxWidth
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Chat
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.viewmodel.compose.viewModel
+import app.platform.client.ui.navigation.LithoqBottomBar
+import app.platform.client.ui.navigation.LithoqTab
+import app.platform.client.ui.screens.chat.ChatItem
+import app.platform.client.ui.screens.chat.ChatConversationScreen
+import app.platform.client.ui.screens.chat.ChatsTabContent
+import app.platform.client.ui.screens.chat.components.CallsTabContent
+import app.platform.client.ui.screens.chat.components.ContactsTabContent
+import app.platform.client.ui.screens.chat.components.group.GroupMemberItem
+import app.platform.client.ui.screens.profile.UserProfileOverlay
+import app.platform.client.ui.screens.chat.components.group.GroupRole
+import app.platform.client.ui.screens.chat.components.MainModals
+import app.platform.client.ui.screens.chat.components.MediaLinkScreen
+import app.platform.client.ui.screens.chat.components.MessageMuteNotificationsScreen
+import app.platform.client.ui.screens.components.MainViewModel
+import app.platform.client.ui.screens.chat.components.group.ContactListScreen
+import app.platform.client.ui.screens.chat.components.group.GroupDetailsScreen
+import app.platform.client.ui.screens.components.LinkedDevicesScreen
+import app.platform.client.ui.screens.profile.ProfileScreen
+import app.platform.client.ui.screens.settings.SettingsScreen
+import app.platform.client.ui.screens.settings.components.SettingsBottomSheet
+import app.platform.client.ui.screens.settings.components.SettingsCalloutBanner
+import java.util.UUID
+
+private enum class MainViewport(val depth: Int) {
+    HOME(0),
+    SETTINGS(1),
+    LINKED_DEVICES(2),
+    CHAT(2)
+}
+
+/**
+ * MainScreen: Clean, high-level coordinator shell.
+ * Connects Top Canopy, Bottom Island Navigation Bar, FAB, and tab screens with MainViewModel.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun MainScreen(
+    pendingOpenConversationId: String? = null,
+    onConsumePendingConversationId: () -> Unit = {},
+    onLogoutClick: () -> Unit = {},
+    viewModel: MainViewModel = viewModel()
+) {
+    val context = LocalContext.current
+    val uiState by viewModel.uiState.collectAsState()
+    val metrics = LithoqMetrics
+
+    LaunchedEffect(Unit) {
+        viewModel.loadConversations(context)
+    }
+
+    val contactsPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            viewModel.discoverContacts(context)
+        } else {
+            viewModel.handleContactsPermissionDenied()
+        }
+    }
+
+    val triggerContactsDiscovery: () -> Unit = {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED) {
+            viewModel.discoverContacts(context)
+        } else {
+            contactsPermissionLauncher.launch(Manifest.permission.READ_CONTACTS)
+        }
+    }
+
+    LaunchedEffect(pendingOpenConversationId) {
+        val targetId = pendingOpenConversationId?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
+        viewModel.openChatById(context, targetId)
+        onConsumePendingConversationId()
+    }
+
+    // Palette: Clean High-Contrast White + Light Arctic Teal Canopy (#EBF5F8 -> #F2F8FA) + Ocean Teal (#1E758C)
+    val canopyBg = Color(0xFFEFF7F9)
+    val canopyBorder = Color(0xFFD8E8EC)
+    val cardWhite = Color(0xFFFFFFFF)
+    val primaryTeal = Color(0xFF1E758C)
+    val textPrimary = Color(0xFF0F172A)
+    val textSecondary = Color(0xFF64748B)
+
+    // Group Creation Flow States & Full-Screen Subviews
+    var isContactListOpen by remember { mutableStateOf(false) }
+    var isGroupDetailsOpen by remember { mutableStateOf(false) }
+    var selectedGroupMembers by remember { mutableStateOf<List<GroupMemberItem>>(emptyList()) }
+    var isSettingsOpen by remember { mutableStateOf(false) }
+    var isLinkedDevicesOpen by remember { mutableStateOf(false) }
+    var blockedContactIdentifiers by remember { mutableStateOf<Set<String>>(emptySet()) }
+
+    LaunchedEffect(isContactListOpen, uiState.chats) {
+        if (isContactListOpen) {
+            try {
+                val repoIds = app.platform.client.repository.MessageRepository()
+                    .getBlockedIdentifiersSet(context)
+                val chatBlockedIds = uiState.chats
+                    .filter { !it.isGroup && it.isBlocked }
+                    .flatMap { chat ->
+                        listOfNotNull(
+                            chat.id.trim().lowercase().takeIf { it.isNotBlank() },
+                            chat.username.trim().removePrefix("@").lowercase().takeIf { it.isNotBlank() }
+                        )
+                    }
+                blockedContactIdentifiers = repoIds + chatBlockedIds
+            } catch (_: Throwable) {}
+        }
+    }
+
+    val availableContacts = remember(uiState.chats, uiState.contacts) {
+        val fromChats = uiState.chats
+            .filter { !it.isGroup && !it.id.startsWith("peer_", ignoreCase = true) }
+            .map { chat ->
+                GroupMemberItem(
+                    id = chat.id,
+                    name = chat.name,
+                    username = if (chat.username.isNotBlank()) chat.username else "@${chat.name.lowercase().replace(" ", "")}",
+                    role = GroupRole.MEMBER,
+                    initials = chat.initials.ifBlank { chat.name.take(2).uppercase() }
+                )
+            }
+        val fromDiscovered = uiState.contacts.mapNotNull { contact ->
+            val resolvedAccountId = contact.accountId.trim().takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val cleanHandle = contact.sovereignId.substringBefore(" • ").trim().let { h ->
+                when {
+                    h.startsWith("@") -> h
+                    h.isNotBlank() -> "@$h"
+                    else -> "@${resolvedAccountId.lowercase()}"
+                }
+            }
+            val alreadyInChats = fromChats.any {
+                it.id.equals(resolvedAccountId, ignoreCase = true) ||
+                    it.username.equals(cleanHandle, ignoreCase = true)
+            }
+            if (alreadyInChats) {
+                null
+            } else {
+                GroupMemberItem(
+                    id = resolvedAccountId,
+                    name = contact.name,
+                    username = cleanHandle,
+                    role = GroupRole.MEMBER,
+                    initials = contact.name.take(2).uppercase()
+                )
+            }
+        }
+        fromChats + fromDiscovered
+    }
+
+    // Remember last non-null chat so slide-out back animations stay populated while exiting
+    var lastRenderedChat by remember { mutableStateOf<ChatItem?>(null) }
+    LaunchedEffect(uiState.activeChat) {
+        if (uiState.activeChat != null) {
+            lastRenderedChat = uiState.activeChat
+        }
+    }
+
+    val currentViewport = when {
+        uiState.activeChat != null -> MainViewport.CHAT
+        isLinkedDevicesOpen -> MainViewport.LINKED_DEVICES
+        isSettingsOpen -> MainViewport.SETTINGS
+        else -> MainViewport.HOME
+    }
+
+    AnimatedContent(
+        targetState = currentViewport,
+        transitionSpec = {
+            LithoqMotion.sharedAxisX(isForward = targetState.depth >= initialState.depth)
+        },
+        label = "MainScreenNavigation"
+    ) { viewport ->
+        when (viewport) {
+            MainViewport.CHAT -> {
+                val chatToShow = uiState.activeChat ?: lastRenderedChat
+                if (chatToShow != null) {
+                    ChatConversationScreen(
+                        chat = chatToShow,
+                        onBackClick = { viewModel.closeChat() },
+                        onPeerBlockStateChanged = { peerId, nowBlocked ->
+                            viewModel.syncPeerBlockState(peerId, nowBlocked, context)
+                        },
+                        onOpenPeerChatFromProfile = { peerId, name, username ->
+                            viewModel.openOrStartPeerChat(context, peerId, name, username)
+                        },
+                        onGroupLeft = { groupId ->
+                            viewModel.onGroupLeft(context, groupId)
+                        },
+                        initialFocusedMessageId = uiState.pendingFocusedMessageId,
+                        onConsumeInitialFocusedMessage = { viewModel.consumePendingFocusedMessage() }
+                    )
+                }
+            }
+            MainViewport.LINKED_DEVICES -> {
+                LinkedDevicesScreen(
+                    onBackClick = { isLinkedDevicesOpen = false }
+                )
+            }
+            MainViewport.SETTINGS -> {
+                SettingsScreen(
+                    onBackClick = { isSettingsOpen = false },
+                    onOpenLinkedDevices = { isLinkedDevicesOpen = true },
+                    onLogoutComplete = {
+                        isSettingsOpen = false
+                        onLogoutClick()
+                    },
+                    onUserBlockChanged = { peerId, nowBlocked ->
+                        viewModel.syncPeerBlockState(peerId, nowBlocked, context)
+                    },
+                    onOpenBlockedUserChat = { peerId, name, username ->
+                        isSettingsOpen = false
+                        viewModel.openOrStartPeerChat(context, peerId, name, username)
+                    }
+                )
+            }
+            MainViewport.HOME -> {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    Scaffold(
+            topBar = {
+                if (uiState.selectedTab != LithoqTab.PROFILE) {
+                    Surface(color = canopyBg, modifier = Modifier.fillMaxWidth()) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            TopAppBar(
+                                title = {
+                                    Box(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = "LITHOQ",
+                                            fontWeight = FontWeight.Black,
+                                            fontSize = 20.sp,
+                                            letterSpacing = 2.5.sp,
+                                            color = textPrimary,
+                                            fontFamily = FontFamily.Monospace
+                                        )
+                                    }
+                                },
+                                navigationIcon = {
+                                    IconButton(
+                                        onClick = { viewModel.openSearch() },
+                                        modifier = Modifier
+                                            .padding(start = 12.dp)
+                                            .size(40.dp)
+                                            .clip(CircleShape)
+                                            .background(cardWhite.copy(alpha = 0.9f))
+                                            .border(0.8.dp, canopyBorder, CircleShape)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Search,
+                                            contentDescription = "Search",
+                                            tint = primaryTeal,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                },
+                                actions = {
+                                    IconButton(
+                                        onClick = { isSettingsOpen = true },
+                                        modifier = Modifier
+                                            .padding(end = 12.dp)
+                                            .size(40.dp)
+                                            .clip(CircleShape)
+                                            .background(cardWhite.copy(alpha = 0.9f))
+                                            .border(0.8.dp, canopyBorder, CircleShape)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Settings,
+                                            contentDescription = "Settings",
+                                            tint = textSecondary,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                },
+                                colors = TopAppBarDefaults.topAppBarColors(containerColor = canopyBg)
+                            )
+                            HorizontalDivider(color = canopyBorder.copy(alpha = 0.9f))
+                        }
+                    }
+                }
+            },
+            bottomBar = {
+                LithoqBottomBar(
+                    selectedTab = uiState.selectedTab,
+                    totalUnread = uiState.chats.sumOf { it.unreadCount },
+                    onTabSelect = { viewModel.selectTab(it) }
+                )
+            },
+            floatingActionButton = {
+                if (uiState.selectedTab != LithoqTab.PROFILE) {
+                    if (uiState.selectedTab == LithoqTab.CHATS) {
+                        Column(
+                            horizontalAlignment = Alignment.End,
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.padding(bottom = 12.dp)
+                        ) {
+                            // Upper '+' FAB (Create Group)
+                            SmallFloatingActionButton(
+                                onClick = { isContactListOpen = true },
+                                containerColor = cardWhite,
+                                contentColor = primaryTeal,
+                                shape = CircleShape,
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .border(1.dp, Color(0xFFCBD5E1), CircleShape)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Add,
+                                    contentDescription = "New Group",
+                                    tint = primaryTeal,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+
+                            // Lower Main Chat FAB
+                            FloatingActionButton(
+                                onClick = { viewModel.openNewChat() },
+                                containerColor = primaryTeal,
+                                contentColor = Color.White,
+                                shape = CircleShape,
+                                modifier = Modifier.size(56.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.Chat,
+                                    contentDescription = "New Encrypted Chat"
+                                )
+                            }
+                        }
+                    } else {
+                        FloatingActionButton(
+                            onClick = {
+                                when (uiState.selectedTab) {
+                                    LithoqTab.CALLS -> Toast.makeText(context, "Start New Secure Call", Toast.LENGTH_SHORT).show()
+                                    LithoqTab.CONTACTS -> if (!uiState.isDiscoveringContacts) triggerContactsDiscovery()
+                                    else -> {}
+                                }
+                            },
+                            containerColor = primaryTeal,
+                            contentColor = Color.White,
+                            shape = CircleShape,
+                            modifier = Modifier.padding(bottom = 12.dp)
+                        ) {
+                            when (uiState.selectedTab) {
+                                LithoqTab.CALLS -> Icon(Icons.Default.Call, contentDescription = "New Secure Call")
+                                LithoqTab.CONTACTS -> Icon(Icons.Default.PersonSearch, contentDescription = "Discover Contacts")
+                                else -> {}
+                            }
+                        }
+                    }
+                }
+            },
+            containerColor = Color.White
+        ) { innerPadding ->
+            val contentModifier = if (uiState.selectedTab == LithoqTab.PROFILE) {
+                Modifier
+                    .fillMaxSize()
+                    .padding(bottom = innerPadding.calculateBottomPadding())
+                    .background(Color.White)
+            } else {
+                Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+                    .background(Color.White)
+            }
+            Column(
+                modifier = contentModifier
+            ) {
+                uiState.reactivatedBannerMessage?.let { bannerMsg ->
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .let { if (uiState.selectedTab == LithoqTab.PROFILE) it.statusBarsPadding() else it }
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                        shape = androidx.compose.foundation.shape.RoundedCornerShape(14.dp),
+                        color = Color(0xFFECFDF5),
+                        border = BorderStroke(1.dp, Color(0xFFA7F3D0))
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.CheckCircle,
+                                contentDescription = null,
+                                tint = Color(0xFF059669),
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Text(
+                                text = bannerMsg,
+                                modifier = Modifier.weight(1f),
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color(0xFF065F46),
+                                lineHeight = 16.sp
+                            )
+                            IconButton(
+                                onClick = { viewModel.dismissReactivatedBanner() },
+                                modifier = Modifier.size(24.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Dismiss",
+                                    tint = Color(0xFF059669),
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                uiState.pendingChatRestoreStatus?.let { restoreStatus ->
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .let { if (uiState.selectedTab == LithoqTab.PROFILE) it.statusBarsPadding() else it }
+                            .clickable { viewModel.setChatDecryptDialogVisible(true) }
+                            .padding(horizontal = 16.dp, vertical = 6.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        color = Color(0xFFEFF6FF),
+                        border = BorderStroke(1.dp, Color(0xFF93C5FD))
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Lock,
+                                contentDescription = null,
+                                tint = primaryTeal,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Encrypted Chat Backup Found (${restoreStatus.conversationCount} chats, ${restoreStatus.messageCount} msgs)",
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color(0xFF0F172A)
+                                )
+                                Text(
+                                    text = "Tap to enter your 6-digit Backup PIN to download and decrypt chats onto this phone.",
+                                    fontSize = 11.5.sp,
+                                    color = Color(0xFF475569)
+                                )
+                            }
+                            IconButton(
+                                onClick = { viewModel.dismissPendingChatRestoreBanner() },
+                                modifier = Modifier.size(24.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Dismiss",
+                                    tint = primaryTeal,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Box(modifier = Modifier.weight(1f)) {
+                    AnimatedContent(
+                        targetState = uiState.selectedTab,
+                        transitionSpec = {
+                            LithoqMotion.tabTransition(
+                                isForward = targetState.ordinal >= initialState.ordinal
+                            )
+                        },
+                        label = "TabTransition"
+                    ) { targetTab ->
+                        when (targetTab) {
+                            LithoqTab.CHATS -> ChatsTabContent(
+                                chats = uiState.chats,
+                                onChatClick = { viewModel.openChat(it) },
+                                onOpenActions = { viewModel.openActions(it) },
+                                onPinMoreClick = { viewModel.openNewChat() }
+                            )
+                            LithoqTab.CALLS -> CallsTabContent()
+                            LithoqTab.CONTACTS -> ContactsTabContent(
+                                contacts = uiState.contacts,
+                                isDiscoveringContacts = uiState.isDiscoveringContacts,
+                                searchQuery = uiState.contactsSearchQuery,
+                                onSearchQueryChange = { viewModel.onContactsSearchQueryChanged(context, it) },
+                                onClearSearch = { viewModel.clearContactsSearch() },
+                                isSearching = uiState.isContactsSearching,
+                                lookupResult = uiState.contactsLookupResult,
+                                lookupError = uiState.contactsLookupError,
+                                discoveryMessage = uiState.contactDiscoveryMessage,
+                                onDismissDiscoveryMessage = { viewModel.clearContactDiscoveryMessage() },
+                                onAddSearchedPeer = { profile, openChatImmediately ->
+                                    viewModel.addOrChatContactFromSearch(context, profile, openChatImmediately)
+                                },
+                                onDiscoverContacts = triggerContactsDiscovery,
+                                onContactClick = { contact ->
+                                    val cleanHandle = contact.sovereignId.substringBefore(" • ").trim()
+                                    val targetId = contact.accountId.ifBlank {
+                                        cleanHandle.removePrefix("@")
+                                    }
+                                    val handle = if (cleanHandle.startsWith("@")) cleanHandle else ""
+                                    viewModel.openPeerProfile(
+                                        peerId = targetId,
+                                        displayName = contact.name,
+                                        username = handle
+                                    )
+                                }
+                            )
+                            LithoqTab.PROFILE -> ProfileScreen(
+                                onNavigateToSettings = { isSettingsOpen = true },
+                                onLogoutClick = onLogoutClick
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Step 1: Contact List Screen for Group Creation (Slides in from Right)
+        ContactListScreen(
+            isOpen = isContactListOpen,
+            onDismiss = { isContactListOpen = false },
+            onNextClick = { selected ->
+                selectedGroupMembers = selected
+                isGroupDetailsOpen = true
+            },
+            contacts = availableContacts,
+            blockedIdentifiers = blockedContactIdentifiers
+        )
+
+        // Step 2: Group Details Screen with Bottom-to-Up Creating Dialog Sheet
+        GroupDetailsScreen(
+            isOpen = isGroupDetailsOpen,
+            onDismiss = { isGroupDetailsOpen = false },
+            selectedMembers = selectedGroupMembers,
+            onCreateGroup = { name, desc, initials, cleanAvatarBytes, rotateDays ->
+                val newGroupId = "group_${UUID.randomUUID().toString().take(8)}"
+                val ownerMember = GroupMemberItem(
+                    id = "self",
+                    name = "You",
+                    username = "@you",
+                    role = GroupRole.OWNER,
+                    initials = "ME",
+                    avatarBg = Color(0xFFEFF7F9),
+                    avatarColor = Color(0xFF1E758C)
+                )
+                val realGroupMembers = listOf(ownerMember) + selectedGroupMembers.map {
+                    it.copy(role = GroupRole.MEMBER)
+                }
+
+                val newGroupChat = ChatItem(
+                    id = newGroupId,
+                    name = name,
+                    username = "@${name.lowercase().replace(" ", "_")}",
+                    initials = initials,
+                    isGroup = true,
+                    lastMessage = "Group created",
+                    time = "Just now",
+                    unreadCount = 0,
+                    isVerified = true,
+                    groupMembers = realGroupMembers
+                )
+                viewModel.addNewChatPeer(
+                    peer = newGroupChat,
+                    context = context,
+                    groupAvatarCleanBytes = cleanAvatarBytes,
+                    groupAvatarRotateDays = rotateDays
+                )
+                isGroupDetailsOpen = false
+                isContactListOpen = false
+                Toast.makeText(context, "Group \"$name\" created successfully", Toast.LENGTH_SHORT).show()
+            }
+        )
+    }
+            }
+        }
+    }
+
+    // Global Search Screen (Dual-Mode MediaLinkScreen across SQLCipher chats, media, links, docs & audio)
+    MediaLinkScreen(
+        isOpen = uiState.isSearchModalOpen && uiState.activeChat == null,
+        conversationId = null,
+        availableChats = uiState.chats,
+        onClose = { viewModel.closeSearch() },
+        onOpenConversation = { selectedChat ->
+            viewModel.closeSearch()
+            viewModel.openChat(selectedChat)
+        },
+        onJumpToMessage = { convId, msgId ->
+            viewModel.openChatAtMessage(context, convId, msgId)
+        }
+    )
+
+    // Modal Sheets
+    MainModals(
+        uiState = uiState,
+        viewModel = viewModel,
+        context = context
+    )
+
+    // Dedicated Right-to-Left Chat Notifications & Mute Schedule Screen
+    val notifTarget = uiState.chatNotificationsTarget
+    MessageMuteNotificationsScreen(
+        isOpen = notifTarget != null,
+        conversationId = notifTarget?.id.orEmpty(),
+        chatName = notifTarget?.name.orEmpty(),
+        chatSubtitle = notifTarget?.username.orEmpty(),
+        onClose = { viewModel.closeChatNotificationsScreen() },
+        onMuteStateChanged = { muted ->
+            notifTarget?.let { viewModel.updateChatMuteState(it.id, muted) }
+        }
+    )
+
+    val activeProfileTarget = uiState.activeUserProfileTarget
+    UserProfileOverlay(
+        isOpen = activeProfileTarget != null,
+        peerId = activeProfileTarget?.peerId.orEmpty(),
+        initialDisplayName = activeProfileTarget?.displayName.orEmpty(),
+        initialUsername = activeProfileTarget?.username.orEmpty(),
+        initialIsBlocked = activeProfileTarget?.isBlocked ?: false,
+        onClose = { viewModel.closePeerProfile() },
+        onMessageClick = { peerId, name, username ->
+            viewModel.openOrStartPeerChat(context, peerId, name, username)
+        },
+        onAudioCallClick = { _, name ->
+            Toast.makeText(context, "Starting encrypted audio call with $name", Toast.LENGTH_SHORT).show()
+        },
+        onVideoCallClick = { _, name ->
+            Toast.makeText(context, "Starting encrypted video call with $name", Toast.LENGTH_SHORT).show()
+        },
+        onOpenGroupClick = { grp ->
+            viewModel.closePeerProfile()
+            viewModel.openChatById(context, grp.groupId)
+        },
+        onBlockStateChanged = { peerId, nowBlocked ->
+            viewModel.syncPeerBlockState(peerId, nowBlocked, context)
+        },
+        onMuteStateChanged = { peerId, muted ->
+            viewModel.updateChatMuteState(peerId, muted)
+        },
+        onJumpToChatMessage = { convId, msgId, _, _ ->
+            viewModel.openChatAtMessage(context, convId, msgId)
+        }
+    )
+
+    // New Phone Encrypted Chats Download & 6-Digit PIN Decrypt Prompt (Bottom-to-Up)
+    SettingsBottomSheet(
+        isOpen = uiState.showChatDecryptDialog,
+        onDismiss = { if (!uiState.isDecryptingChats) viewModel.setChatDecryptDialogVisible(false) },
+        title = "Decrypt Encrypted Chats",
+        subtitle = "Restore archived conversations onto this device",
+        icon = Icons.Default.Download,
+        isDismissBlocked = uiState.isDecryptingChats
+    ) {
+        Text(
+            text = "Enter your 6-digit Chat Backup PIN to download and decrypt your previous conversations onto this device.",
+            fontSize = 12.5.sp,
+            color = textSecondary,
+            lineHeight = 17.sp
+        )
+        OutlinedTextField(
+            value = uiState.chatDecryptPinInput,
+            onValueChange = { viewModel.onChatDecryptPinChanged(it) },
+            label = { Text("6-Digit Backup PIN") },
+            placeholder = { Text("000000") },
+            singleLine = true,
+            enabled = !uiState.isDecryptingChats,
+            isError = uiState.chatDecryptError != null,
+            textStyle = LocalTextStyle.current.copy(
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                fontSize = 20.sp,
+                letterSpacing = 5.sp,
+                textAlign = TextAlign.Center
+            ),
+            visualTransformation = PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp)
+        )
+        uiState.chatDecryptError?.let { err ->
+            SettingsCalloutBanner(
+                message = err,
+                containerColor = Color(0xFFFEF2F2),
+                borderColor = Color(0xFFFECACA),
+                textColor = Color(0xFFDC2626)
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            OutlinedButton(
+                onClick = { viewModel.setChatDecryptDialogVisible(false) },
+                enabled = !uiState.isDecryptingChats,
+                modifier = Modifier.weight(1f).heightIn(min = metrics.smallButtonMinHeight),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Text("Later", color = textSecondary, fontWeight = FontWeight.SemiBold)
+            }
+            Button(
+                onClick = { viewModel.downloadAndDecryptChatsOnNewPhone(context) },
+                enabled = !uiState.isDecryptingChats && uiState.chatDecryptPinInput.length == 6,
+                modifier = Modifier.weight(1.4f).heightIn(min = metrics.smallButtonMinHeight),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = primaryTeal)
+            ) {
+                Text(
+                    text = if (uiState.isDecryptingChats) "Decrypting..." else "Download & Decrypt",
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+    }
+}

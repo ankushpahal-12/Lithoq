@@ -1,0 +1,3333 @@
+package app.platform.client.ui.screens.chat
+
+import android.content.Context
+import android.net.Uri
+import android.widget.Toast
+import androidx.compose.ui.graphics.Color
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import app.platform.client.core.audio.InAppSecureAudioPlayer
+import app.platform.client.core.audio.InMemoryVoiceRecorder
+import app.platform.client.core.crypto.AvatarSyncManager
+import app.platform.client.core.crypto.SovereignAvatarCrypto
+import app.platform.client.core.database.dao.ConversationDao
+import app.platform.client.core.database.dao.GroupDao
+import app.platform.client.core.database.dao.GroupMemberDao
+import app.platform.client.core.database.dao.GroupPolicyRecord
+import app.platform.client.core.database.engine.LithoqDatabase
+import app.platform.client.core.security.suicide.DuressSecurityManager
+import app.platform.client.core.network.NetworkModule
+import app.platform.client.core.network.api.FileTransferException
+import app.platform.client.core.network.api.FileTransferFailureReason
+import app.platform.client.core.network.api.FileTransferRateLimiter
+import app.platform.client.core.network.api.MediaTransferProgress
+import app.platform.client.core.network.api.SovereignChunkCrypto
+import app.platform.client.core.network.api.TransferDirection
+import app.platform.client.core.network.api.TransferStatus
+import app.platform.client.core.network.model.NetworkResult
+import app.platform.client.core.notifications.BlockedGroupMessageMode
+import app.platform.client.core.notifications.BlockedGroupPolicyManager
+import app.platform.client.core.notifications.ChatNotificationSettingsManager
+import app.platform.client.core.notifications.PushNotificationCoordinator
+import app.platform.client.core.security.antiforensic.SecureZeroizer
+import app.platform.client.core.security.privacy.DisplayPrivacyShield
+import app.platform.client.core.security.privacy.SenderFileAliasStore
+import app.platform.client.core.security.privacy.SovereignFileSanitizer
+import app.platform.client.core.security.storage.SovereignMediaCache
+import app.platform.client.core.session.SessionManager
+import app.platform.client.repository.ContactRepository
+import app.platform.client.repository.MessageRepository
+import app.platform.client.ui.screens.chat.components.ChatFileHelper
+import app.platform.client.ui.screens.chat.components.FileTransferErrorMapper
+import app.platform.client.ui.screens.chat.components.FileTransferUiError
+import app.platform.client.ui.screens.chat.components.group.GroupMemberItem
+import app.platform.client.ui.screens.chat.components.group.GroupRole
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+
+class ChatViewModel(
+    private val messageRepository: MessageRepository = MessageRepository()
+) : ViewModel() {
+
+    private val _uiState = MutableStateFlow(ChatUiState())
+    val uiState: StateFlow<ChatUiState> = _uiState.asStateFlow()
+
+    private var currentChat: ChatItem? = null
+    private val voiceRecorder = InMemoryVoiceRecorder(viewModelScope)
+    private val secureAudioPlayer = InAppSecureAudioPlayer(viewModelScope)
+    private val demoThreads = mutableMapOf<String, List<ChatMessage>>()
+    private val demoBlockedPeers = mutableSetOf<String>()
+    private val demoDisappearingTimers = mutableMapOf<String, Long>()
+    private val demoGroupPolicies = mutableMapOf<String, GroupPolicyRecord>()
+    private var demoAudioJob: Job? = null
+    private var policyObserverJob: Job? = null
+
+    private fun normalizedDemoBlockedSet(): Set<String> {
+        val out = HashSet<String>()
+        demoBlockedPeers.forEach { raw ->
+            val cleaned = raw.trim().removePrefix("@").lowercase()
+            if (cleaned.isNotBlank()) out.add(cleaned)
+        }
+        return out
+    }
+
+    private fun isMessageFromBlockedSender(blockedIds: Set<String>, msg: ChatMessage): Boolean {
+        if (msg.isFromMe || blockedIds.isEmpty()) return false
+        val idNorm = msg.senderAccountId.trim().lowercase()
+        val handleNorm = msg.senderUsername.trim().removePrefix("@").lowercase()
+        val nameHandleNorm = msg.senderName.trim().removePrefix("@").lowercase()
+        return (idNorm.isNotBlank() && blockedIds.contains(idNorm)) ||
+            (handleNorm.isNotBlank() && blockedIds.contains(handleNorm)) ||
+            (nameHandleNorm.isNotBlank() && msg.senderName.trim().startsWith("@") && blockedIds.contains(nameHandleNorm))
+    }
+
+    private data class StagedUploadSession(
+        val tempId: String,
+        val peerId: String,
+        val stagedFile: File,
+        val totalPlainBytes: Long,
+        val mimeType: String,
+        val fileName: String,
+        val blurredThumbB64Url: String = "",
+        val durationMs: Long = 0L,
+        val waveformB64Url: String = "",
+        val viewOnce: Boolean = false,
+        val strictFlattenPdf: Boolean = false,
+        val checkpoint: MessageRepository.UploadResumeCheckpoint = MessageRepository.UploadResumeCheckpoint()
+    )
+
+    private val activeTransferJobs = ConcurrentHashMap<String, Job>()
+    private val resumableUploads = ConcurrentHashMap<String, StagedUploadSession>()
+    private val lastTransferErrors = ConcurrentHashMap<String, FileTransferUiError>()
+
+    private fun isUiTestMode(context: Context?): Boolean {
+        val chatId = currentChat?.id ?: _uiState.value.peerId
+        if (chatId.startsWith("demo_")) return true
+        if (context == null) return false
+        val sm = SessionManager.getInstance(context)
+        val accountId = sm.getAccountId()
+        val token = sm.getAccessToken()
+        return accountId == "TEST-8842-DEM9" || (token != null && token.startsWith("test_"))
+    }
+
+    init {
+        viewModelScope.launch {
+            voiceRecorder.durationMs.collect { dur ->
+                if (_uiState.value.isRecordingVoice) {
+                    _uiState.update { it.copy(recordingDurationMs = dur) }
+                }
+            }
+        }
+        viewModelScope.launch {
+            voiceRecorder.amplitude.collect { amp ->
+                if (_uiState.value.isRecordingVoice) {
+                    _uiState.update { it.copy(recordingAmplitude = amp) }
+                }
+            }
+        }
+        viewModelScope.launch {
+            secureAudioPlayer.state.collect { ps ->
+                _uiState.update {
+                    it.copy(
+                        playingMessageId = ps.activeMessageId,
+                        isAudioPlaying = ps.isPlaying,
+                        audioPositionMs = ps.positionMs,
+                        audioDurationMs = ps.durationMs,
+                        audioPlaybackSpeed = ps.speed
+                    )
+                }
+            }
+        }
+        viewModelScope.launch {
+            PushNotificationCoordinator.conversationMuteChangedEvents.collect { (convId, muted) ->
+                if (convId == _uiState.value.peerId) {
+                    _uiState.update { it.copy(isMuted = muted) }
+                }
+            }
+        }
+    }
+
+    fun updateChatMuteState(isMuted: Boolean) {
+        _uiState.update { it.copy(isMuted = isMuted) }
+    }
+
+    fun initConversation(
+        chat: ChatItem,
+        context: Context? = null,
+        initialFocusedMessageId: String? = null
+    ) {
+        if (context != null) {
+            ChatFileHelper.purgeAllViewOnceEphemeral(context)
+        }
+        if (currentChat?.id != null && currentChat?.id != chat.id) {
+            clearConversationTransfers()
+        }
+        currentChat = chat
+
+        val dynamicSafetyNumber = if (chat.safetyNumber.isNotBlank() && !chat.safetyNumber.startsWith("38491")) {
+            chat.safetyNumber
+        } else if (context != null) {
+            messageRepository.calculateSafetyNumber(context, chat.id)
+        } else {
+            generateDynamicSafetyNumber(chat.id)
+        }
+
+        val resolvedGroupMembers = if (chat.groupMembers.isNotEmpty()) {
+            chat.groupMembers
+        } else if (chat.isGroup) {
+            listOf(
+                GroupMemberItem(
+                    id = "self",
+                    name = "You",
+                    username = "@you",
+                    role = GroupRole.OWNER,
+                    initials = "ME",
+                    avatarBg = Color(0xFFEFF7F9),
+                    avatarColor = Color(0xFF1E758C)
+                )
+            )
+        } else {
+            emptyList()
+        }
+
+        val statusSubtitle = if (chat.isGroup) {
+            val memberCount = resolvedGroupMembers.size.coerceAtLeast(1)
+            "$memberCount member${if (memberCount == 1) "" else "s"}"
+        } else {
+            "Online • End-to-End Encrypted"
+        }
+
+        val hideAvatars = context != null && DuressSecurityManager.isDuressModeActive(context)
+        _uiState.update {
+            it.copy(
+                peerId = chat.id,
+                peerName = chat.name,
+                peerUsername = chat.username.ifBlank { "@${chat.name.lowercase().replace(" ", "")}" },
+                peerAvatarUrl = if (chat.isBlocked || hideAvatars) null else chat.avatarUrl,
+                peerInitials = chat.initials.ifBlank { chat.name.take(2).uppercase() },
+                isGroup = chat.isGroup,
+                isOnline = true,
+                statusSubtitle = statusSubtitle,
+                messages = emptyList(),
+                inputText = "",
+                isAttachmentSheetOpen = false,
+                isSafetyNumberModalOpen = false,
+                safetyNumber = dynamicSafetyNumber,
+                isSafetyNumberVerified = chat.isVerified,
+                groupMembers = resolvedGroupMembers,
+                groupPolicies = demoGroupPolicies[chat.id] ?: GroupPolicyRecord(groupId = chat.id),
+                selectedMessageForActions = null,
+                isMessageActionsOpen = false,
+                replyingToMessage = null,
+                pinnedMessage = null,
+                infoMessage = null,
+                forwardingMessage = null,
+                isThreeDotMenuOpen = false,
+                isSearchActive = false,
+                searchQuery = "",
+                searchMatchIndex = 0,
+                isStarredMessagesOpen = false,
+                focusedMessageId = initialFocusedMessageId?.takeIf { it.isNotBlank() },
+                isContactInfoOpen = false,
+                isBlocked = demoBlockedPeers.contains(chat.id) || chat.isBlocked,
+                disappearingSeconds = demoDisappearingTimers[chat.id] ?: chat.disappearingSeconds,
+                isMuted = if (context != null) ChatNotificationSettingsManager.isChatMutedNow(context, chat.id) || chat.isMuted else chat.isMuted,
+                isDisappearingModalOpen = false,
+                isMediaLightboxOpen = false,
+                downloadingTicketIds = emptySet(),
+                mediaTransfers = emptyMap(),
+                activeFileError = null,
+                keyChangeWarning = null,
+                continuityNotice = null,
+                ktGossipAlert = null,
+                blockedGroupMode = if (context != null) BlockedGroupPolicyManager.getMode(context) else BlockedGroupMessageMode.FOLD_RED,
+                blockedGroupIdentifiers = if (isUiTestMode(context)) normalizedDemoBlockedSet() else emptySet()
+            )
+        }
+
+        if (context != null) {
+            policyObserverJob?.cancel()
+            policyObserverJob = viewModelScope.launch {
+                BlockedGroupPolicyManager.observeMode(context).collect { mode ->
+                    _uiState.update { it.copy(blockedGroupMode = mode) }
+                }
+            }
+        }
+
+        if (isUiTestMode(context)) {
+            val demoMsgs = demoThreads.getOrPut(chat.id) {
+                DemoTestChatData.getInitialMessages(chat.id)
+            }
+            val demoPinned = demoMsgs.firstOrNull { it.isPinned }
+            val demoMedia = demoMsgs.filter { it.text.startsWith("[MEDIA:") || it.messageType == "MEDIA" }
+            _uiState.update {
+                it.copy(
+                    messages = demoMsgs,
+                    pinnedMessage = demoPinned,
+                    conversationMediaMessages = demoMedia,
+                    qrCodePayload = "lithoq://verify?id=${chat.id}&sn=${dynamicSafetyNumber.replace(" ", "")}"
+                )
+            }
+            return
+        }
+
+        // If running within active Android application context, query local SQLCipher DB & start real-time socket
+        if (context != null) {
+            // Start real-time binary WebSocket connection
+            messageRepository.startRealtimeSocket(context)
+
+            viewModelScope.launch {
+                try {
+                    val (resolvedConvId, resolvedPeerId) = if (!chat.isGroup && chat.id.startsWith("peer_", ignoreCase = true)) {
+                        val healed = messageRepository.healLegacyPeerConversation(
+                            context = context,
+                            conversationId = chat.id,
+                            peerAccountId = chat.id
+                        )
+                        if (healed.first != chat.id && healed.first.isNotBlank()) {
+                            currentChat = currentChat?.copy(id = healed.first) ?: chat.copy(id = healed.first)
+                            _uiState.update { it.copy(peerId = healed.first) }
+                        }
+                        healed
+                    } else {
+                        chat.id to chat.id
+                    }
+
+                    // Ensure conversation record exists and load real safety number and verification status
+                    val conv = messageRepository.getOrCreateConversation(
+                        context = context,
+                        conversationId = resolvedConvId,
+                        peerAccountId = resolvedPeerId,
+                        peerUsername = chat.username.ifBlank { "@${chat.name.lowercase().replace(" ", "")}" },
+                        peerDisplayName = chat.name
+                    )
+
+                    _uiState.update {
+                        it.copy(
+                            safetyNumber = conv.safetyNumber,
+                            isSafetyNumberVerified = conv.isVerified,
+                            isMuted = ChatNotificationSettingsManager.isChatMutedNow(context, resolvedConvId) || conv.isMuted
+                        )
+                    }
+
+                    val isBlocked = messageRepository.isUserBlocked(context, resolvedPeerId)
+                    val blockedIdentifiers = messageRepository.getBlockedIdentifiersSet(context)
+                    val disappearingTimer = messageRepository.getDisappearingTimer(context, resolvedConvId)
+                    val persistedMessages = messageRepository.getMessages(context, resolvedConvId)
+                    val pinned = messageRepository.getPinnedMessage(context, resolvedConvId)
+                    val mediaMessages = messageRepository.getMediaMessages(context, resolvedConvId)
+
+                    _uiState.update { 
+                        it.copy(
+                            messages = persistedMessages, 
+                            pinnedMessage = pinned,
+                            isBlocked = isBlocked,
+                            blockedGroupIdentifiers = blockedIdentifiers,
+                            blockedGroupMode = BlockedGroupPolicyManager.getMode(context),
+                            disappearingSeconds = disappearingTimer,
+                            conversationMediaMessages = mediaMessages,
+                            focusedMessageId = it.focusedMessageId ?: initialFocusedMessageId?.takeIf { id -> id.isNotBlank() }
+                        ) 
+                    }
+
+                    // Poll for any in-flight frames in the ephemeral blind dead-drop
+                    val inbound = messageRepository.pollInboundMessages(
+                        context = context,
+                        peerAccountId = resolvedPeerId,
+                        conversationId = resolvedConvId
+                    )
+                    if (inbound.isNotEmpty()) {
+                        _uiState.update { it.copy(messages = it.messages + inbound) }
+                    }
+
+                    // Surface persisted key-change warnings, ML-DSA-44 continuity notices, and KT gossip alerts
+                    refreshTrustAndGossipStatus(context, resolvedPeerId)
+
+                    // Mark conversation as read in SQLCipher and dispatch READ receipt over HTTP
+                    messageRepository.markConversationAsRead(context, resolvedConvId, resolvedPeerId)
+
+                    // Audit OTR Plausible Deniability MAC keys
+                    try {
+                        val epochHour = app.platform.client.core.crypto.ratchet.BlindMailboxManager.currentEpochHour()
+                        val mailboxBytes = app.platform.client.core.crypto.ratchet.BlindMailboxManager.computeMailboxId(
+                            resolvedPeerId.toByteArray(Charsets.UTF_8),
+                            epochHour
+                        )
+                        val mailboxHex = app.platform.client.core.crypto.ratchet.BlindMailboxManager.toHex(mailboxBytes)
+                        val disclosedKeys = messageRepository.getDisclosedMacKeysForAudit(context, mailboxHex)
+                        _uiState.update { it.copy(disclosedMacKeysCount = disclosedKeys.size) }
+                    } catch (_: Exception) {}
+                } catch (_: Exception) {
+                    // Silently fall back to cached / preview messages
+                }
+            }
+
+            // If group, load real persisted members, policies, and verified circular icon from SQLCipher
+            if (chat.isGroup) {
+                viewModelScope.launch {
+                    try {
+                        val persistedMembers = messageRepository.getGroupMembers(context, chat.id)
+                        val persistedPolicies = messageRepository.getGroupPolicies(context, chat.id)
+                        val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
+                        val persistedGroup = GroupDao(db).getGroup(chat.id)
+                        val hideNow = DuressSecurityManager.isDuressModeActive(context)
+                        _uiState.update { state ->
+                            state.copy(
+                                groupMembers = if (persistedMembers.isNotEmpty()) persistedMembers else state.groupMembers,
+                                groupPolicies = persistedPolicies,
+                                peerAvatarUrl = if (hideNow) null else persistedGroup?.groupAvatarUri ?: state.peerAvatarUrl
+                            )
+                        }
+                        if (!hideNow && !isUiTestMode(context)) {
+                            val freshFile = AvatarSyncManager.ensureCachedAvatarFresh(
+                                context = context,
+                                scope = SovereignAvatarCrypto.AvatarScope.GROUP,
+                                targetId = chat.id
+                            )
+                            if (freshFile != null) {
+                                _uiState.update { state -> state.copy(peerAvatarUrl = freshFile.absolutePath) }
+                            }
+                        }
+                    } catch (_: Exception) {}
+                }
+            } else {
+                fetchSafetyNumberFromServer(context, chat.id)
+                if (!chat.isBlocked && !isUiTestMode(context)) {
+                    viewModelScope.launch {
+                        try {
+                            AvatarSyncManager.refreshPeerAvatarPointerIfPermitted(context, chat.id)
+                            val hideNow = DuressSecurityManager.isDuressModeActive(context)
+                            val freshFile = if (!hideNow) {
+                                AvatarSyncManager.ensureCachedAvatarFresh(
+                                    context = context,
+                                    scope = SovereignAvatarCrypto.AvatarScope.USER,
+                                    targetId = chat.id
+                                )
+                            } else null
+                            val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
+                            val refreshedConv = ConversationDao(db).getConversation(chat.id)
+                            _uiState.update { state ->
+                                state.copy(
+                                    peerAvatarUrl = if (hideNow || state.isBlocked) {
+                                        null
+                                    } else {
+                                        freshFile?.absolutePath ?: refreshedConv?.peerAvatarLocalPath
+                                    }
+                                )
+                            }
+                        } catch (_: Exception) {}
+                    }
+                }
+            }
+
+            // Real-time WebSocket listener for instant push delivery (<2ms)
+            viewModelScope.launch {
+                try {
+                    messageRepository.observeRealtimeMessages(context).collect { incomingMsg ->
+                        _uiState.update { state ->
+                            val existing = state.messages.find { it.id == incomingMsg.id }
+                            if (existing != null && existing.isFromMe) {
+                                // Update delivery / read ticks!
+                                val updated = state.messages.map { msg ->
+                                    if (msg.id == incomingMsg.id) {
+                                        msg.copy(
+                                            isDelivered = incomingMsg.isDelivered,
+                                            isRead = incomingMsg.isRead
+                                        )
+                                    } else {
+                                        msg
+                                    }
+                                }
+                                state.copy(messages = updated)
+                            } else if (state.messages.none { it.id == incomingMsg.id } && incomingMsg.text.isNotBlank()) {
+                                val isQuarantined = incomingMsg.status == "QUARANTINED" ||
+                                    isMessageFromBlockedSender(state.blockedGroupIdentifiers, incomingMsg)
+                                viewModelScope.launch {
+                                    if (!isQuarantined) {
+                                        messageRepository.markConversationAsRead(context, chat.id, chat.id)
+                                    }
+                                    if (
+                                        chat.isGroup &&
+                                        incomingMsg.senderAccountId.isNotBlank() &&
+                                        !incomingMsg.senderAccountId.startsWith("group_") &&
+                                        _uiState.value.groupMembers.none {
+                                            it.id.equals(incomingMsg.senderAccountId, ignoreCase = true)
+                                        }
+                                    ) {
+                                        val refreshedMembers = messageRepository.getGroupMembers(context, chat.id)
+                                        if (refreshedMembers.isNotEmpty()) {
+                                            _uiState.update { cur ->
+                                                cur.copy(
+                                                    groupMembers = refreshedMembers,
+                                                    statusSubtitle = "${refreshedMembers.size} member${if (refreshedMembers.size == 1) "" else "s"}"
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                state.copy(messages = state.messages + incomingMsg)
+                            } else {
+                                state
+                            }
+                        }
+                        refreshTrustAndGossipStatus(context, chat.id)
+                    }
+                } catch (_: Exception) {}
+            }
+        }
+    }
+
+    fun onInputTextChanged(text: String) {
+        _uiState.update { it.copy(inputText = text) }
+    }
+
+    fun sendMessage(context: Context? = null) {
+        val text = _uiState.value.inputText.trim()
+        if (text.isBlank() || _uiState.value.isBlocked) return
+
+        val now = System.currentTimeMillis()
+        val timeFormat = SimpleDateFormat("h:mm a", Locale.getDefault())
+        val currentTime = timeFormat.format(Date(now))
+        val tempId = "temp_${UUID.randomUUID()}"
+
+        val replyTo = _uiState.value.replyingToMessage
+        val disappearingSec = _uiState.value.disappearingSeconds
+        val expiresAt = if (disappearingSec > 0L) now + disappearingSec * 1000L else 0L
+
+        val optimisticMessage = ChatMessage(
+            id = tempId,
+            text = text,
+            senderName = "Me",
+            isFromMe = true,
+            timestamp = currentTime,
+            timestampMillis = now,
+            status = "SENDING",
+            isDelivered = false,
+            isRead = false,
+            isEncrypted = true,
+            replyToId = replyTo?.id,
+            replyToText = replyTo?.text,
+            replyToSender = replyTo?.senderName,
+            expiresAt = expiresAt
+        )
+
+        // Instantly update UI for zero latency feeling and clear reply bar
+        _uiState.update {
+            it.copy(
+                messages = it.messages + optimisticMessage,
+                inputText = "",
+                replyingToMessage = null
+            )
+        }
+
+        val peerId = currentChat?.id ?: _uiState.value.peerId
+
+        if (isUiTestMode(context)) {
+            val currentList = _uiState.value.messages
+            if (peerId.isNotBlank()) {
+                demoThreads[peerId] = currentList
+            }
+            viewModelScope.launch {
+                delay(280)
+                _uiState.update { state ->
+                    val delivered = state.messages.map { msg ->
+                        if (msg.id == tempId) msg.copy(isDelivered = true, status = "DELIVERED") else msg
+                    }
+                    if (peerId.isNotBlank()) demoThreads[peerId] = delivered
+                    state.copy(messages = delivered)
+                }
+                delay(350)
+                _uiState.update { state ->
+                    val read = state.messages.map { msg ->
+                        if (msg.id == tempId) msg.copy(isDelivered = true, isRead = true, status = "READ") else msg
+                    }
+                    if (peerId.isNotBlank()) demoThreads[peerId] = read
+                    state.copy(messages = read)
+                }
+            }
+            return
+        }
+
+        if (context != null && peerId.isNotBlank()) {
+            viewModelScope.launch {
+                var effectivePeerId = peerId
+                if (!_uiState.value.isGroup && effectivePeerId.startsWith("peer_", ignoreCase = true)) {
+                    val healed = messageRepository.healLegacyPeerConversation(context, effectivePeerId, effectivePeerId)
+                    if (healed.second != effectivePeerId && healed.second.isNotBlank()) {
+                        effectivePeerId = healed.second
+                        currentChat = currentChat?.copy(id = effectivePeerId)
+                        _uiState.update { it.copy(peerId = effectivePeerId) }
+                    }
+                }
+                val result = messageRepository.sendMessage(
+                    context = context,
+                    conversationId = effectivePeerId,
+                    peerAccountId = effectivePeerId,
+                    text = text,
+                    replyToId = replyTo?.id
+                )
+
+                result.onSuccess { deliveredMsg ->
+                    _uiState.update { state ->
+                        val updated = state.messages.map { msg ->
+                            if (msg.id == tempId) deliveredMsg else msg
+                        }
+                        state.copy(messages = updated)
+                    }
+                }.onFailure {
+                    // Mark as sent locally even if remote push buffer is offline
+                    _uiState.update { state ->
+                        val updated = state.messages.map { msg ->
+                            if (msg.id == tempId) msg.copy(isDelivered = true, status = "SENT") else msg
+                        }
+                        state.copy(messages = updated)
+                    }
+                }
+            }
+        } else {
+            // Local fallback simulation (e.g., in Compose Previews)
+            _uiState.update { state ->
+                val updated = state.messages.map { msg ->
+                    if (msg.id == tempId) msg.copy(isDelivered = true, status = "SENT") else msg
+                }
+                state.copy(messages = updated)
+            }
+        }
+    }
+
+    fun openMessageActions(message: ChatMessage) {
+        _uiState.update {
+            it.copy(
+                selectedMessageForActions = message,
+                isMessageActionsOpen = true
+            )
+        }
+    }
+
+    fun closeMessageActions() {
+        _uiState.update {
+            it.copy(
+                selectedMessageForActions = null,
+                isMessageActionsOpen = false
+            )
+        }
+    }
+
+    fun startReply(message: ChatMessage) {
+        _uiState.update {
+            it.copy(
+                replyingToMessage = message,
+                isMessageActionsOpen = false,
+                selectedMessageForActions = null
+            )
+        }
+    }
+
+    fun cancelReply() {
+        _uiState.update { it.copy(replyingToMessage = null) }
+    }
+
+    fun startForward(message: ChatMessage, context: Context? = null) {
+        if (SovereignChunkCrypto.isViewOnceDescriptor(message.text)) {
+            closeMessageActions()
+            return
+        }
+        _uiState.update {
+            it.copy(
+                forwardingMessage = message,
+                isMessageActionsOpen = false,
+                selectedMessageForActions = null
+            )
+        }
+        if (isUiTestMode(context)) {
+            val activePeerId = currentChat?.id ?: _uiState.value.peerId
+            _uiState.update {
+                it.copy(availableChatsForForward = DemoTestChatData.demoChats.filter { c -> c.id != activePeerId })
+            }
+            return
+        }
+        if (context != null) {
+            viewModelScope.launch {
+                try {
+                    val chats = messageRepository.getConversations(context)
+                    _uiState.update { it.copy(availableChatsForForward = chats) }
+                } catch (_: Exception) {}
+            }
+        }
+    }
+
+    fun cancelForward() {
+        _uiState.update { it.copy(forwardingMessage = null) }
+    }
+
+    fun forwardMessageToChats(context: Context, targetChatIds: List<String>, message: ChatMessage) {
+        cancelForward()
+        if (SovereignChunkCrypto.isViewOnceDescriptor(message.text)) return
+        val forwardedContent = SovereignChunkCrypto.anonymizeMediaDescriptor(message.text)
+        if (isUiTestMode(context)) {
+            val now = System.currentTimeMillis()
+            val timeStr = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date(now))
+            for (targetId in targetChatIds) {
+                val existing = demoThreads.getOrPut(targetId) { DemoTestChatData.getInitialMessages(targetId, now) }
+                val fwdMsg = ChatMessage(
+                    id = "demo_fwd_${UUID.randomUUID().toString().take(8)}",
+                    text = forwardedContent,
+                    senderName = "Me",
+                    isFromMe = true,
+                    timestamp = timeStr,
+                    timestampMillis = now,
+                    status = "READ",
+                    isDelivered = true,
+                    isRead = true
+                )
+                demoThreads[targetId] = existing + fwdMsg
+            }
+            return
+        }
+        viewModelScope.launch {
+            for (targetId in targetChatIds) {
+                try {
+                    messageRepository.sendMessage(
+                        context = context,
+                        conversationId = targetId,
+                        peerAccountId = targetId,
+                        text = forwardedContent
+                    )
+                } catch (_: Exception) {}
+            }
+        }
+    }
+
+    fun toggleStar(context: Context, message: ChatMessage) {
+        closeMessageActions()
+        if (SovereignChunkCrypto.isViewOnceDescriptor(message.text)) return
+        val peerId = currentChat?.id ?: _uiState.value.peerId
+        val newStarred = !message.isStarred
+        _uiState.update { state ->
+            val updated = state.messages.map {
+                if (it.id == message.id) it.copy(isStarred = newStarred) else it
+            }
+            if (isUiTestMode(context) && peerId.isNotBlank()) demoThreads[peerId] = updated
+            state.copy(messages = updated)
+        }
+        if (isUiTestMode(context)) return
+        viewModelScope.launch {
+            try {
+                messageRepository.toggleStarMessage(context, message.id, newStarred)
+            } catch (_: Exception) {}
+        }
+    }
+
+    fun togglePin(context: Context, message: ChatMessage) {
+        closeMessageActions()
+        if (SovereignChunkCrypto.isViewOnceDescriptor(message.text)) return
+        val conversationId = currentChat?.id ?: _uiState.value.peerId
+        val newPinned = !message.isPinned
+        _uiState.update { state ->
+            val updated = state.messages.map {
+                if (it.id == message.id) it.copy(isPinned = newPinned) else if (newPinned) it.copy(isPinned = false) else it
+            }
+            if (isUiTestMode(context) && conversationId.isNotBlank()) demoThreads[conversationId] = updated
+            state.copy(
+                messages = updated,
+                pinnedMessage = if (newPinned) message.copy(isPinned = true) else null
+            )
+        }
+        if (isUiTestMode(context)) return
+        viewModelScope.launch {
+            try {
+                messageRepository.togglePinMessage(context, conversationId, message.id, newPinned)
+            } catch (_: Exception) {}
+        }
+    }
+
+    fun deleteMessage(context: Context, message: ChatMessage, forEveryone: Boolean) {
+        closeMessageActions()
+        discardUploadSession(message.id)
+        val conversationId = currentChat?.id ?: _uiState.value.peerId
+        _uiState.update { state ->
+            val updated = state.messages.filter { it.id != message.id }
+            if (isUiTestMode(context) && conversationId.isNotBlank()) demoThreads[conversationId] = updated
+            state.copy(
+                messages = updated,
+                pinnedMessage = if (state.pinnedMessage?.id == message.id) null else state.pinnedMessage,
+                replyingToMessage = if (state.replyingToMessage?.id == message.id) null else state.replyingToMessage
+            )
+        }
+        if (isUiTestMode(context)) return
+        viewModelScope.launch {
+            try {
+                messageRepository.deleteMessage(context, conversationId, message.id, forEveryone)
+            } catch (_: Exception) {}
+        }
+    }
+
+    fun dismissFileError() {
+        _uiState.update { it.copy(activeFileError = null) }
+    }
+
+    fun showMicPermissionError() {
+        _uiState.update {
+            it.copy(
+                activeFileError = FileTransferErrorMapper.buildUiError(
+                    reason = FileTransferFailureReason.CHAT_RESTRICTED_OR_MIC_DENIED,
+                    direction = TransferDirection.UPLOAD,
+                    isMicPermissionDenied = true
+                )
+            )
+        }
+    }
+
+    fun openTransferErrorForKey(transferKey: String, fileName: String = "") {
+        val saved = lastTransferErrors[transferKey]
+        val error = saved ?: run {
+            val progress = _uiState.value.mediaTransfers[transferKey]
+            FileTransferErrorMapper.buildUiError(
+                reason = FileTransferFailureReason.CONNECTION_LOST_OR_TIMEOUT,
+                direction = progress?.direction ?: TransferDirection.UPLOAD,
+                fileName = fileName.ifBlank { progress?.fileName.orEmpty() },
+                transferredBytes = progress?.bytesTransferred ?: 0L,
+                totalBytes = progress?.totalBytes ?: 0L,
+                transferKey = transferKey
+            )
+        }
+        _uiState.update { it.copy(activeFileError = error) }
+    }
+
+    fun cancelTransfer(transferKey: String) {
+        activeTransferJobs.remove(transferKey)?.cancel()
+        _uiState.update { state ->
+            val current = state.mediaTransfers[transferKey]
+            val updatedMap = if (current != null) {
+                state.mediaTransfers + (transferKey to current.copy(
+                    status = TransferStatus.PAUSED,
+                    retryInSeconds = 0,
+                    canResume = true
+                ))
+            } else {
+                state.mediaTransfers
+            }
+            val updatedMsgs = if (transferKey.startsWith("temp_")) {
+                state.messages.map { msg -> if (msg.id == transferKey) msg.copy(status = "FAILED") else msg }
+            } else {
+                state.messages
+            }
+            state.copy(
+                downloadingTicketIds = state.downloadingTicketIds - transferKey,
+                mediaTransfers = updatedMap,
+                messages = updatedMsgs
+            )
+        }
+    }
+
+    fun resumeTransfer(context: Context, transferKey: String) {
+        if (!FileTransferRateLimiter.tryAcquireActionTap("resume:$transferKey")) {
+            return
+        }
+        val activeCooldown = FileTransferRateLimiter.maxCooldownSeconds(
+            "global_file",
+            "status:$transferKey",
+            if (resumableUploads.containsKey(transferKey)) "init" else "status:$transferKey",
+            if (resumableUploads.containsKey(transferKey)) "voucher" else "global_file"
+        )
+        if (activeCooldown > 0) {
+            val progress = _uiState.value.mediaTransfers[transferKey]
+            val direction = if (resumableUploads.containsKey(transferKey)) {
+                TransferDirection.UPLOAD
+            } else {
+                progress?.direction ?: TransferDirection.DOWNLOAD
+            }
+            val descriptor = if (direction == TransferDirection.DOWNLOAD) {
+                _uiState.value.messages.firstOrNull { msg ->
+                    msg.id == transferKey || SovereignChunkCrypto.decodeDescriptor(msg.text)?.blobId == transferKey
+                }?.text ?: _uiState.value.activeFileError?.rawDescriptor
+            } else {
+                null
+            }
+            _uiState.update {
+                it.copy(
+                    activeFileError = FileTransferErrorMapper.buildUiError(
+                        reason = FileTransferFailureReason.SERVER_BUSY_OR_RATE_LIMITED,
+                        direction = direction,
+                        fileName = progress?.fileName ?: _uiState.value.activeFileError?.fileName.orEmpty(),
+                        transferredBytes = progress?.bytesTransferred ?: 0L,
+                        totalBytes = progress?.totalBytes ?: 0L,
+                        transferKey = transferKey,
+                        rawDescriptor = descriptor,
+                        retryAfterSeconds = activeCooldown
+                    )
+                )
+            }
+            return
+        }
+
+        dismissFileError()
+        val stagedSession = resumableUploads[transferKey]
+        if (stagedSession != null) {
+            launchUploadSession(context, stagedSession)
+            return
+        }
+        val descriptor = _uiState.value.messages.firstOrNull { msg ->
+            msg.id == transferKey || SovereignChunkCrypto.decodeDescriptor(msg.text)?.blobId == transferKey
+        }?.text ?: _uiState.value.activeFileError?.rawDescriptor
+        if (!descriptor.isNullOrBlank()) {
+            downloadMediaToCacheOnly(context, descriptor)
+        }
+    }
+
+    fun removeFailedUploadMessage(tempId: String) {
+        discardUploadSession(tempId)
+        _uiState.update { state ->
+            state.copy(
+                messages = state.messages.filter { it.id != tempId },
+                activeFileError = if (state.activeFileError?.transferKey == tempId) null else state.activeFileError
+            )
+        }
+    }
+
+    private fun discardUploadSession(tempId: String) {
+        activeTransferJobs.remove(tempId)?.cancel()
+        lastTransferErrors.remove(tempId)
+        resumableUploads.remove(tempId)?.let { session ->
+            session.checkpoint.wipeSecrets()
+            ChatFileHelper.discardUploadStagingFile(tempId, session.stagedFile)
+        }
+        _uiState.update { state ->
+            state.copy(mediaTransfers = state.mediaTransfers - tempId)
+        }
+    }
+
+    private fun clearConversationTransfers() {
+        activeTransferJobs.values.forEach { it.cancel() }
+        activeTransferJobs.clear()
+        resumableUploads.forEach { (tempId, session) ->
+            session.checkpoint.wipeSecrets()
+            ChatFileHelper.discardUploadStagingFile(tempId, session.stagedFile)
+        }
+        resumableUploads.clear()
+        lastTransferErrors.clear()
+    }
+
+    private fun updateTransferProgress(progress: MediaTransferProgress) {
+        _uiState.update { state ->
+            val nextTransfers = if (progress.status == TransferStatus.COMPLETED) {
+                state.mediaTransfers - progress.transferKey
+            } else {
+                state.mediaTransfers + (progress.transferKey to progress)
+            }
+            val nextDownloading = when {
+                progress.direction != TransferDirection.DOWNLOAD -> state.downloadingTicketIds
+                progress.status == TransferStatus.ACTIVE ||
+                    progress.status == TransferStatus.AUTO_RETRYING ||
+                    progress.status == TransferStatus.PREPARING ->
+                    state.downloadingTicketIds + progress.transferKey
+                else -> state.downloadingTicketIds - progress.transferKey
+            }
+            state.copy(
+                mediaTransfers = nextTransfers,
+                downloadingTicketIds = nextDownloading
+            )
+        }
+    }
+
+    private fun checkCanSendAttachment(fileName: String, mimeType: String): Boolean {
+        val state = _uiState.value
+        val restricted = state.isBlocked || (
+            state.isGroup &&
+                state.groupPolicies.sendMessagesRole == "ADMINS" &&
+                state.groupMembers.none {
+                    (it.id == "self" || it.role == GroupRole.OWNER) &&
+                        (it.role == GroupRole.OWNER || it.role == GroupRole.ADMIN)
+                }
+            )
+        if (restricted) {
+            _uiState.update {
+                it.copy(
+                    activeFileError = FileTransferErrorMapper.buildUiError(
+                        reason = FileTransferFailureReason.CHAT_RESTRICTED_OR_MIC_DENIED,
+                        direction = TransferDirection.UPLOAD,
+                        fileName = fileName,
+                        mimeType = mimeType
+                    )
+                )
+            }
+            return false
+        }
+        return true
+    }
+
+    private fun launchUploadSession(context: Context, session: StagedUploadSession) {
+        val tempId = session.tempId
+        activeTransferJobs.remove(tempId)?.cancel()
+
+        _uiState.update { state ->
+            val updatedMsgs = state.messages.map { msg ->
+                if (msg.id == tempId) msg.copy(status = "SENDING") else msg
+            }
+            val prevDone = state.mediaTransfers[tempId]?.bytesTransferred ?: 0L
+            state.copy(
+                messages = updatedMsgs,
+                mediaTransfers = state.mediaTransfers + (
+                    tempId to MediaTransferProgress(
+                        transferKey = tempId,
+                        direction = TransferDirection.UPLOAD,
+                        status = TransferStatus.ACTIVE,
+                        bytesTransferred = prevDone.coerceIn(0L, session.totalPlainBytes),
+                        totalBytes = session.totalPlainBytes,
+                        fileName = session.fileName,
+                        canResume = true
+                    )
+                    )
+            )
+        }
+
+        val job = viewModelScope.launch {
+            try {
+                val result = messageRepository.sendMediaFileResumable(
+                    context = context,
+                    conversationId = session.peerId,
+                    peerAccountId = session.peerId,
+                    transferKey = tempId,
+                    stagedFile = session.stagedFile,
+                    totalPlainBytes = session.totalPlainBytes,
+                    mimeType = session.mimeType,
+                    fileName = session.fileName,
+                    blurredThumbB64Url = session.blurredThumbB64Url,
+                    durationMs = session.durationMs,
+                    waveformB64Url = session.waveformB64Url,
+                    viewOnce = session.viewOnce,
+                    strictFlattenPdf = session.strictFlattenPdf,
+                    checkpoint = session.checkpoint,
+                    onProgress = { progress -> updateTransferProgress(progress) }
+                )
+
+                result.onSuccess { deliveredMsg ->
+                    resumableUploads.remove(tempId)
+                    lastTransferErrors.remove(tempId)
+                    _uiState.update { state ->
+                        state.copy(
+                            messages = state.messages.map { msg -> if (msg.id == tempId) deliveredMsg else msg },
+                            mediaTransfers = state.mediaTransfers - tempId,
+                            isViewOnceUploadEnabled = if (session.viewOnce) false else state.isViewOnceUploadEnabled,
+                            activeFileError = if (state.activeFileError?.transferKey == tempId) null else state.activeFileError
+                        )
+                    }
+                }.onFailure { err ->
+                    val currentProgress = _uiState.value.mediaTransfers[tempId]
+                    val uiErr = FileTransferErrorMapper.fromThrowable(
+                        throwable = err,
+                        direction = TransferDirection.UPLOAD,
+                        fileName = session.fileName,
+                        transferredBytes = currentProgress?.bytesTransferred ?: 0L,
+                        totalBytes = session.totalPlainBytes,
+                        transferKey = tempId,
+                        mimeType = session.mimeType
+                    )
+                    lastTransferErrors[tempId] = uiErr
+                    _uiState.update { state ->
+                        val cur = state.mediaTransfers[tempId]
+                        state.copy(
+                            messages = state.messages.map { msg -> if (msg.id == tempId) msg.copy(status = "FAILED") else msg },
+                            mediaTransfers = if (cur != null) {
+                                state.mediaTransfers + (tempId to cur.copy(
+                                    status = TransferStatus.FAILED,
+                                    retryInSeconds = 0,
+                                    canResume = true
+                                ))
+                            } else {
+                                state.mediaTransfers
+                            },
+                            activeFileError = uiErr
+                        )
+                    }
+                }
+            } catch (_: CancellationException) {
+                _uiState.update { state ->
+                    val cur = state.mediaTransfers[tempId]
+                    state.copy(
+                        messages = state.messages.map { msg -> if (msg.id == tempId) msg.copy(status = "FAILED") else msg },
+                        mediaTransfers = if (cur != null) {
+                            state.mediaTransfers + (tempId to cur.copy(
+                                status = TransferStatus.PAUSED,
+                                retryInSeconds = 0,
+                                canResume = true
+                            ))
+                        } else {
+                            state.mediaTransfers
+                        }
+                    )
+                }
+            } finally {
+                activeTransferJobs.remove(tempId)
+            }
+        }
+        activeTransferJobs[tempId] = job
+    }
+
+    fun openMessageInfo(message: ChatMessage) {
+        _uiState.update {
+            it.copy(
+                infoMessage = message,
+                isMessageActionsOpen = false,
+                selectedMessageForActions = null
+            )
+        }
+    }
+
+    fun closeMessageInfo() {
+        _uiState.update { it.copy(infoMessage = null) }
+    }
+
+    /**
+     * Out-of-Band Encrypted Media Transfer.
+     * Sanitizes, encrypts, and uploads attachment bytes with live chunk progress and pause/resume.
+     */
+    fun sendMediaAttachment(
+        context: Context,
+        rawBytes: ByteArray,
+        mimeType: String,
+        fileName: String = "attachment"
+    ) {
+        val peerId = currentChat?.id ?: _uiState.value.peerId
+        if (peerId.isBlank()) return
+        val useViewOnce = _uiState.value.isViewOnceUploadEnabled
+        val useStrictPdf = _uiState.value.isStrictFlattenPdfEnabled &&
+            SovereignFileSanitizer.isPdfMimeOrExtension(mimeType, fileName)
+        setAttachmentSheetVisible(false)
+        if (!checkCanSendAttachment(fileName, mimeType)) return
+
+        val now = System.currentTimeMillis()
+        val timeFormat = SimpleDateFormat("h:mm a", Locale.getDefault())
+        val currentTime = timeFormat.format(Date(now))
+        val tempId = "temp_${UUID.randomUUID()}"
+
+        val optimisticMessage = ChatMessage(
+            id = tempId,
+            text = "[MEDIA:$mimeType:pending:token:key:hash:$fileName]",
+            senderName = "Me",
+            isFromMe = true,
+            timestamp = currentTime,
+            timestampMillis = now,
+            status = "SENDING",
+            isDelivered = false,
+            isRead = false,
+            isEncrypted = true
+        )
+
+        _uiState.update {
+            it.copy(
+                messages = it.messages + optimisticMessage,
+                mediaTransfers = it.mediaTransfers + (
+                    tempId to MediaTransferProgress(
+                        transferKey = tempId,
+                        direction = TransferDirection.UPLOAD,
+                        status = TransferStatus.PREPARING,
+                        bytesTransferred = 0L,
+                        totalBytes = rawBytes.size.toLong().coerceAtLeast(1L),
+                        fileName = fileName,
+                        canResume = false
+                    )
+                    )
+            )
+        }
+
+        if (isUiTestMode(context)) {
+            _uiState.update { state ->
+                val updated = state.messages.map { msg ->
+                    if (msg.id == tempId) msg.copy(isDelivered = true, isRead = true, status = "READ") else msg
+                }
+                demoThreads[peerId] = updated
+                state.copy(
+                    messages = updated,
+                    mediaTransfers = state.mediaTransfers - tempId,
+                    isViewOnceUploadEnabled = if (useViewOnce) false else state.isViewOnceUploadEnabled
+                )
+            }
+            return
+        }
+
+        val prepJob = viewModelScope.launch {
+            try {
+                val prepared = withContext(Dispatchers.IO) {
+                    if (rawBytes.isEmpty()) {
+                        throw FileTransferException(FileTransferFailureReason.EMPTY_OR_UNREADABLE, "Cannot send empty media file.")
+                    }
+                    if (rawBytes.size.toLong() > SovereignChunkCrypto.MAX_FILE_BYTES) {
+                        throw FileTransferException(FileTransferFailureReason.FILE_TOO_LARGE, "File exceeds 100 MB limit.")
+                    }
+                    when {
+                        ChatFileHelper.isAudioMime(mimeType) -> {
+                            val san = ChatFileHelper.sanitizeAudioAndExtractMetadata(rawBytes, mimeType)
+                            val plainLen = san.cleanBytes.size.toLong()
+                            val file = ChatFileHelper.stageBytesToUploadFile(context, tempId, san.cleanBytes)
+                            if (san.cleanBytes !== rawBytes) SecureZeroizer.wipe(san.cleanBytes)
+                            StagedUploadSession(
+                                tempId = tempId,
+                                peerId = peerId,
+                                stagedFile = file,
+                                totalPlainBytes = plainLen,
+                                mimeType = san.outputMimeType,
+                                fileName = fileName,
+                                durationMs = if (useViewOnce) 0L else san.durationMs,
+                                waveformB64Url = if (useViewOnce) "" else san.waveformB64Url,
+                                viewOnce = useViewOnce
+                            )
+                        }
+                        ChatFileHelper.isRasterImageMime(mimeType) -> {
+                            val san = ChatFileHelper.sanitizeImageAndBuildPreview(rawBytes, mimeType)
+                            val plainLen = san.cleanBytes.size.toLong()
+                            val file = ChatFileHelper.stageBytesToUploadFile(context, tempId, san.cleanBytes)
+                            if (san.cleanBytes !== rawBytes) SecureZeroizer.wipe(san.cleanBytes)
+                            StagedUploadSession(
+                                tempId = tempId,
+                                peerId = peerId,
+                                stagedFile = file,
+                                totalPlainBytes = plainLen,
+                                mimeType = san.outputMimeType,
+                                fileName = fileName,
+                                blurredThumbB64Url = if (useViewOnce) "" else san.blurredThumbB64Url,
+                                viewOnce = useViewOnce
+                            )
+                        }
+                        useStrictPdf -> {
+                            val flattened = ChatFileHelper.strictFlattenPdfBytes(
+                                context = context,
+                                rawPdfBytes = rawBytes,
+                                maxOutputBytes = SovereignChunkCrypto.MAX_FILE_BYTES
+                            )
+                            val plainLen = flattened.size.toLong()
+                            val file = ChatFileHelper.stageBytesToUploadFile(context, tempId, flattened)
+                            SecureZeroizer.wipe(flattened)
+                            StagedUploadSession(
+                                tempId = tempId,
+                                peerId = peerId,
+                                stagedFile = file,
+                                totalPlainBytes = plainLen,
+                                mimeType = "application/pdf",
+                                fileName = fileName,
+                                viewOnce = useViewOnce,
+                                strictFlattenPdf = true
+                            )
+                        }
+                        else -> {
+                            val clean = SovereignFileSanitizer.sanitizeContainerBytes(rawBytes, mimeType, fileName)
+                            val plainLen = clean.size.toLong()
+                            val file = ChatFileHelper.stageBytesToUploadFile(context, tempId, clean)
+                            if (clean !== rawBytes) SecureZeroizer.wipe(clean)
+                            StagedUploadSession(
+                                tempId = tempId,
+                                peerId = peerId,
+                                stagedFile = file,
+                                totalPlainBytes = plainLen,
+                                mimeType = mimeType,
+                                fileName = fileName,
+                                viewOnce = useViewOnce
+                            )
+                        }
+                    }
+                }
+                resumableUploads[tempId] = prepared
+                launchUploadSession(context, prepared)
+            } catch (_: CancellationException) {
+                removeFailedUploadMessage(tempId)
+            } catch (t: Throwable) {
+                val uiErr = FileTransferErrorMapper.fromThrowable(
+                    throwable = t,
+                    direction = TransferDirection.UPLOAD,
+                    fileName = fileName,
+                    totalBytes = rawBytes.size.toLong().coerceAtLeast(0L),
+                    mimeType = mimeType
+                )
+                removeFailedUploadMessage(tempId)
+                _uiState.update { it.copy(activeFileError = uiErr) }
+            }
+        }
+        activeTransferJobs[tempId] = prepJob
+    }
+
+    /**
+     * Captures and sends a camera picture cleanly with zero EXIF/GPS tags + blurred E2EE preview.
+     */
+    fun sendCameraPhoto(
+        context: Context,
+        bitmap: android.graphics.Bitmap
+    ) {
+        val stream = java.io.ByteArrayOutputStream()
+        bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 88, stream)
+        val bytes = stream.toByteArray()
+        val fileName = ChatFileHelper.buildAnonymousFileName("pending", "image/jpeg")
+        sendMediaAttachment(context, bytes, "image/jpeg", fileName)
+    }
+
+    /**
+     * Handles single or batch gallery/document/audio URI selection cleanly:
+     * - Single selection when batch sheet is closed sends immediately via [sendMediaUri].
+     * - Multi-selection (or additions while batch sheet is open) queues up to 10 files into
+     *   [ChatUiState.pendingBatchAttachments] for review before ordered encrypted upload.
+     */
+    fun enqueuePickedMediaUris(
+        context: Context,
+        uris: List<Uri>,
+        fallbackMimeType: String
+    ) {
+        if (uris.isEmpty()) return
+        val uniqueUris = uris.distinct()
+        val existing = _uiState.value.pendingBatchAttachments
+
+        if (uniqueUris.size == 1 && existing.isEmpty() && !_uiState.value.isBatchSheetOpen) {
+            val singleUri = uniqueUris.first()
+            val resolvedMime = context.contentResolver.getType(singleUri) ?: fallbackMimeType
+            val fileName = ChatFileHelper.getFileNameFromUri(context, singleUri)
+                ?: ChatFileHelper.buildAnonymousFileName("pending", resolvedMime)
+            sendMediaUri(context, singleUri, resolvedMime, fileName)
+            return
+        }
+
+        setAttachmentSheetVisible(false)
+        viewModelScope.launch {
+            val built = withContext(Dispatchers.IO) {
+                uniqueUris.map { picked ->
+                    val mime = context.contentResolver.getType(picked) ?: fallbackMimeType
+                    val name = ChatFileHelper.getFileNameFromUri(context, picked)
+                        ?: ChatFileHelper.buildAnonymousFileName("pending", mime)
+                    val size = ChatFileHelper.queryUriByteSize(context, picked)
+                    val err = BatchMediaQueuePlanner.validateFileBounds(size)
+                    PendingBatchAttachment(
+                        id = "batch_${UUID.randomUUID()}",
+                        uri = picked,
+                        fileName = name,
+                        mimeType = mime,
+                        knownSizeBytes = size,
+                        validationError = err
+                    )
+                }
+            }
+            val merged = BatchMediaQueuePlanner.mergePendingBatch(
+                existing = _uiState.value.pendingBatchAttachments,
+                incoming = built,
+                idSelector = { it.uri.toString() }
+            )
+            _uiState.update {
+                it.copy(
+                    pendingBatchAttachments = merged.items,
+                    isBatchSheetOpen = merged.items.isNotEmpty()
+                )
+            }
+            if (merged.droppedOverflowCount > 0) {
+                android.widget.Toast.makeText(
+                    context,
+                    "Up to ${BatchMediaQueuePlanner.MAX_BATCH_FILES} files per encrypted batch (${merged.droppedOverflowCount} skipped).",
+                    android.widget.Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
+    fun removePendingBatchAttachment(id: String) {
+        _uiState.update { state ->
+            val remaining = state.pendingBatchAttachments.filterNot { it.id == id }
+            state.copy(
+                pendingBatchAttachments = remaining,
+                isBatchSheetOpen = remaining.isNotEmpty()
+            )
+        }
+    }
+
+    fun clearPendingBatch() {
+        _uiState.update {
+            it.copy(
+                pendingBatchAttachments = emptyList(),
+                isBatchSheetOpen = false
+            )
+        }
+    }
+
+    fun confirmAndSendBatch(context: Context) {
+        val state = _uiState.value
+        val validItems = state.pendingBatchAttachments.filter { it.validationError == null }
+        if (validItems.isEmpty()) {
+            clearPendingBatch()
+            return
+        }
+        val peerId = currentChat?.id ?: state.peerId
+        if (peerId.isBlank()) return
+        val firstValid = validItems.first()
+        if (!checkCanSendAttachment(firstValid.fileName, firstValid.mimeType)) return
+
+        val useViewOnce = state.isViewOnceUploadEnabled
+        val baseFlattenPdf = state.isStrictFlattenPdfEnabled
+        _uiState.update {
+            it.copy(
+                pendingBatchAttachments = emptyList(),
+                isBatchSheetOpen = false,
+                isAttachmentSheetOpen = false
+            )
+        }
+
+        val baseNow = System.currentTimeMillis()
+        val timeFormat = SimpleDateFormat("h:mm a", Locale.getDefault())
+        val queuedEntries = validItems.mapIndexed { idx, item ->
+            val ts = baseNow + idx
+            val tempId = "temp_${UUID.randomUUID()}"
+            val optimisticMsg = ChatMessage(
+                id = tempId,
+                text = "[MEDIA:${item.mimeType}:pending:token:key:hash:${item.fileName}]",
+                senderName = "Me",
+                isFromMe = true,
+                timestamp = timeFormat.format(Date(ts)),
+                timestampMillis = ts,
+                status = "SENDING",
+                isDelivered = false,
+                isRead = false,
+                isEncrypted = true
+            )
+            val initProgress = MediaTransferProgress(
+                transferKey = tempId,
+                direction = TransferDirection.UPLOAD,
+                status = TransferStatus.PREPARING,
+                bytesTransferred = 0L,
+                totalBytes = item.knownSizeBytes.coerceAtLeast(0L),
+                fileName = item.fileName,
+                canResume = false
+            )
+            Triple(item, optimisticMsg, initProgress)
+        }
+
+        _uiState.update { st ->
+            st.copy(
+                messages = st.messages + queuedEntries.map { it.second },
+                mediaTransfers = st.mediaTransfers + queuedEntries.associate { it.second.id to it.third }
+            )
+        }
+
+        if (isUiTestMode(context)) {
+            _uiState.update { st ->
+                val doneIds = queuedEntries.map { it.second.id }.toSet()
+                val updatedMsgs = st.messages.map { msg ->
+                    if (msg.id in doneIds) msg.copy(isDelivered = true, isRead = true, status = "READ") else msg
+                }
+                demoThreads[peerId] = updatedMsgs
+                var nextTransfers = st.mediaTransfers
+                doneIds.forEach { nextTransfers = nextTransfers - it }
+                st.copy(
+                    messages = updatedMsgs,
+                    mediaTransfers = nextTransfers,
+                    isViewOnceUploadEnabled = if (useViewOnce) false else st.isViewOnceUploadEnabled
+                )
+            }
+            return
+        }
+
+        val scrubSemaphore = Semaphore(2)
+        queuedEntries.forEach { (item, optimisticMsg, _) ->
+            val tempId = optimisticMsg.id
+            val useStrictPdf = baseFlattenPdf && SovereignFileSanitizer.isPdfMimeOrExtension(item.mimeType, item.fileName)
+            val job = viewModelScope.launch {
+                try {
+                    val prepared = scrubSemaphore.withPermit {
+                        withContext(Dispatchers.IO) {
+                            prepareStagedSessionFromUri(
+                                context = context,
+                                peerId = peerId,
+                                tempId = tempId,
+                                uri = item.uri,
+                                mimeType = item.mimeType,
+                                fileName = item.fileName,
+                                useViewOnce = useViewOnce,
+                                useStrictPdf = useStrictPdf
+                            )
+                        }
+                    }
+                    resumableUploads[tempId] = prepared
+                    launchUploadSession(context, prepared)
+                } catch (_: CancellationException) {
+                    removeFailedUploadMessage(tempId)
+                } catch (t: Throwable) {
+                    val uiErr = FileTransferErrorMapper.fromThrowable(
+                        throwable = t,
+                        direction = TransferDirection.UPLOAD,
+                        fileName = item.fileName,
+                        totalBytes = item.knownSizeBytes.coerceAtLeast(0L),
+                        mimeType = item.mimeType
+                    )
+                    removeFailedUploadMessage(tempId)
+                    _uiState.update { it.copy(activeFileError = uiErr) }
+                }
+            }
+            activeTransferJobs[tempId] = job
+        }
+    }
+
+    private fun prepareStagedSessionFromUri(
+        context: Context,
+        peerId: String,
+        tempId: String,
+        uri: Uri,
+        mimeType: String,
+        fileName: String,
+        useViewOnce: Boolean,
+        useStrictPdf: Boolean
+    ): StagedUploadSession {
+        val uriBytesSize = ChatFileHelper.queryUriByteSize(context, uri)
+        if (uriBytesSize > SovereignChunkCrypto.MAX_FILE_BYTES) {
+            throw FileTransferException(
+                FileTransferFailureReason.FILE_TOO_LARGE,
+                "File exceeds 100 MB limit."
+            )
+        }
+        return if (ChatFileHelper.isRasterImageMime(mimeType)) {
+            val sanitized = ChatFileHelper.sanitizeImageFromUri(context, uri, mimeType)
+                ?: throw FileTransferException(
+                    FileTransferFailureReason.UNSUPPORTED_OR_CORRUPT_MEDIA,
+                    "Unable to safely decode and sanitize selected image."
+                )
+            val file = ChatFileHelper.stageBytesToUploadFile(context, tempId, sanitized.cleanBytes)
+            val plainBytesLen = sanitized.cleanBytes.size.toLong()
+            SecureZeroizer.wipe(sanitized.cleanBytes)
+            StagedUploadSession(
+                tempId = tempId,
+                peerId = peerId,
+                stagedFile = file,
+                totalPlainBytes = plainBytesLen,
+                mimeType = sanitized.outputMimeType,
+                fileName = fileName,
+                blurredThumbB64Url = if (useViewOnce) "" else sanitized.blurredThumbB64Url,
+                viewOnce = useViewOnce
+            )
+        } else if (ChatFileHelper.isAudioMime(mimeType) && uriBytesSize <= SovereignChunkCrypto.MAX_FILE_BYTES) {
+            val rawBytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                ?: throw FileTransferException(
+                    FileTransferFailureReason.EMPTY_OR_UNREADABLE,
+                    "Unable to read selected audio"
+                )
+            if (rawBytes.isEmpty()) {
+                throw FileTransferException(FileTransferFailureReason.EMPTY_OR_UNREADABLE, "Empty audio file")
+            }
+            val sanitizedAudio = ChatFileHelper.sanitizeAudioAndExtractMetadata(rawBytes, mimeType)
+            if (sanitizedAudio.cleanBytes !== rawBytes) {
+                SecureZeroizer.wipe(rawBytes)
+            }
+            val file = ChatFileHelper.stageBytesToUploadFile(context, tempId, sanitizedAudio.cleanBytes)
+            val plainBytesLen = sanitizedAudio.cleanBytes.size.toLong()
+            SecureZeroizer.wipe(sanitizedAudio.cleanBytes)
+            StagedUploadSession(
+                tempId = tempId,
+                peerId = peerId,
+                stagedFile = file,
+                totalPlainBytes = plainBytesLen,
+                mimeType = sanitizedAudio.outputMimeType,
+                fileName = fileName,
+                durationMs = if (useViewOnce) 0L else sanitizedAudio.durationMs,
+                waveformB64Url = if (useViewOnce) "" else sanitizedAudio.waveformB64Url,
+                viewOnce = useViewOnce
+            )
+        } else {
+            val payload = ChatFileHelper.prepareSanitizedContainerUpload(
+                context = context,
+                uri = uri,
+                mimeType = mimeType,
+                originalFileName = fileName,
+                knownSizeBytes = uriBytesSize,
+                maxBytes = SovereignChunkCrypto.MAX_FILE_BYTES,
+                strictFlattenPdf = useStrictPdf
+            )
+            val totalPlain = payload.totalPlainBytes
+            val stagedFile = ChatFileHelper.stagePayloadToUploadFile(context, tempId, payload)
+            StagedUploadSession(
+                tempId = tempId,
+                peerId = peerId,
+                stagedFile = stagedFile,
+                totalPlainBytes = totalPlain,
+                mimeType = payload.outputMimeType,
+                fileName = fileName,
+                blurredThumbB64Url = if (useViewOnce) "" else payload.blurredThumbB64Url,
+                durationMs = if (useViewOnce) 0L else payload.durationMs,
+                viewOnce = useViewOnce,
+                strictFlattenPdf = useStrictPdf
+            )
+        }
+    }
+
+    /**
+     * Handles gallery & document URIs cleanly with pre-transfer validation, metadata scrubbing,
+     * live chunk progress bar, cancel (`✕`), auto-retry, one-tap resume (`↻`), and bottom-to-up errors.
+     */
+    fun sendMediaUri(
+        context: Context,
+        uri: Uri,
+        mimeType: String,
+        fileName: String
+    ) {
+        val peerId = currentChat?.id ?: _uiState.value.peerId
+        if (peerId.isBlank()) return
+        val useViewOnce = _uiState.value.isViewOnceUploadEnabled
+        val useStrictPdf = _uiState.value.isStrictFlattenPdfEnabled &&
+            SovereignFileSanitizer.isPdfMimeOrExtension(mimeType, fileName)
+        setAttachmentSheetVisible(false)
+        if (!checkCanSendAttachment(fileName, mimeType)) return
+
+        val knownSize = ChatFileHelper.queryUriByteSize(context, uri)
+        if (knownSize > SovereignChunkCrypto.MAX_FILE_BYTES) {
+            _uiState.update {
+                it.copy(
+                    activeFileError = FileTransferErrorMapper.buildUiError(
+                        reason = FileTransferFailureReason.FILE_TOO_LARGE,
+                        direction = TransferDirection.UPLOAD,
+                        fileName = fileName,
+                        totalBytes = knownSize,
+                        mimeType = mimeType
+                    )
+                )
+            }
+            return
+        }
+
+        val now = System.currentTimeMillis()
+        val timeFormat = SimpleDateFormat("h:mm a", Locale.getDefault())
+        val currentTime = timeFormat.format(Date(now))
+        val tempId = "temp_${UUID.randomUUID()}"
+
+        val optimisticMessage = ChatMessage(
+            id = tempId,
+            text = "[MEDIA:$mimeType:pending:token:key:hash:$fileName]",
+            senderName = "Me",
+            isFromMe = true,
+            timestamp = currentTime,
+            timestampMillis = now,
+            status = "SENDING",
+            isDelivered = false,
+            isRead = false,
+            isEncrypted = true
+        )
+
+        _uiState.update {
+            it.copy(
+                messages = it.messages + optimisticMessage,
+                mediaTransfers = it.mediaTransfers + (
+                    tempId to MediaTransferProgress(
+                        transferKey = tempId,
+                        direction = TransferDirection.UPLOAD,
+                        status = TransferStatus.PREPARING,
+                        bytesTransferred = 0L,
+                        totalBytes = if (knownSize > 0L) knownSize else 0L,
+                        fileName = fileName,
+                        canResume = false
+                    )
+                    )
+            )
+        }
+
+        if (isUiTestMode(context)) {
+            _uiState.update { state ->
+                val updated = state.messages.map { msg ->
+                    if (msg.id == tempId) msg.copy(isDelivered = true, isRead = true, status = "READ") else msg
+                }
+                demoThreads[peerId] = updated
+                state.copy(
+                    messages = updated,
+                    mediaTransfers = state.mediaTransfers - tempId,
+                    isViewOnceUploadEnabled = if (useViewOnce) false else state.isViewOnceUploadEnabled
+                )
+            }
+            return
+        }
+
+        val prepJob = viewModelScope.launch {
+            try {
+                val prepared = withContext(Dispatchers.IO) {
+                    prepareStagedSessionFromUri(
+                        context = context,
+                        peerId = peerId,
+                        tempId = tempId,
+                        uri = uri,
+                        mimeType = mimeType,
+                        fileName = fileName,
+                        useViewOnce = useViewOnce,
+                        useStrictPdf = useStrictPdf
+                    )
+                }
+                resumableUploads[tempId] = prepared
+                launchUploadSession(context, prepared)
+            } catch (_: CancellationException) {
+                removeFailedUploadMessage(tempId)
+            } catch (t: Throwable) {
+                val uiErr = FileTransferErrorMapper.fromThrowable(
+                    throwable = t,
+                    direction = TransferDirection.UPLOAD,
+                    fileName = fileName,
+                    totalBytes = if (knownSize > 0L) knownSize else 0L,
+                    mimeType = mimeType
+                )
+                removeFailedUploadMessage(tempId)
+                _uiState.update { it.copy(activeFileError = uiErr) }
+            }
+        }
+        activeTransferJobs[tempId] = prepJob
+    }
+
+    fun downloadMediaToCacheOnly(context: Context, rawDescriptor: String) {
+        downloadAndOpenMedia(context, rawDescriptor) { _, _ -> }
+    }
+
+    /**
+     * Downloads, verifies, decrypts N-chunk media cleanly into encrypted `.lqm` storage with
+     * live progress, cancel (`✕`), auto-retry, resumable retries (`↻`), and bottom-to-up errors.
+     */
+    fun downloadAndOpenMedia(
+        context: Context,
+        rawDescriptor: String,
+        onOpenFile: (java.io.File, String) -> Unit
+    ) {
+        val parsed = SovereignChunkCrypto.decodeDescriptor(rawDescriptor) ?: return
+        val mimeType = parsed.mimeType
+        val ticketId = parsed.blobId
+        val fileName = parsed.fileName
+        val displayNames = ChatFileHelper.resolveDisplayNames(context, rawDescriptor, isFromMe = false)
+        val totalSize = parsed.envelope?.sz ?: 0L
+
+        if (isUiTestMode(context) || ticketId.startsWith("demo_")) {
+            android.widget.Toast.makeText(
+                context,
+                "UI Test preview attachment: ${displayNames.primaryName}",
+                android.widget.Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+
+        val localFile = try {
+            ChatFileHelper.resolveEncryptedMediaCacheFile(context, ticketId, fileName)
+        } catch (se: SecurityException) {
+            _uiState.update {
+                it.copy(
+                    activeFileError = FileTransferErrorMapper.fromThrowable(
+                        throwable = se,
+                        direction = TransferDirection.DOWNLOAD,
+                        fileName = displayNames.primaryName,
+                        totalBytes = totalSize,
+                        transferKey = ticketId,
+                        rawDescriptor = rawDescriptor,
+                        mimeType = mimeType
+                    )
+                )
+            }
+            return
+        }
+
+        if (SovereignMediaCache.isHealthyLqmFile(localFile)) {
+            onOpenFile(localFile, mimeType)
+            return
+        }
+
+        if (_uiState.value.downloadingTicketIds.contains(ticketId)) return
+        if (!FileTransferRateLimiter.tryAcquireActionTap("dl:$ticketId")) return
+
+        val dlCooldown = FileTransferRateLimiter.maxCooldownSeconds("global_file", "status:$ticketId")
+        if (dlCooldown > 0) {
+            val current = _uiState.value.mediaTransfers[ticketId]
+            _uiState.update {
+                it.copy(
+                    activeFileError = FileTransferErrorMapper.buildUiError(
+                        reason = FileTransferFailureReason.SERVER_BUSY_OR_RATE_LIMITED,
+                        direction = TransferDirection.DOWNLOAD,
+                        fileName = displayNames.primaryName,
+                        transferredBytes = current?.bytesTransferred ?: 0L,
+                        totalBytes = totalSize,
+                        transferKey = ticketId,
+                        rawDescriptor = rawDescriptor,
+                        mimeType = mimeType,
+                        retryAfterSeconds = dlCooldown
+                    )
+                )
+            }
+            return
+        }
+
+        val (partFile, _) = ChatFileHelper.resolveDownloadPartFiles(context, ticketId)
+        val existingBytes = if (partFile.exists()) SovereignMediaCache.readPlainLength(partFile).coerceAtLeast(0L) else 0L
+        updateTransferProgress(
+            MediaTransferProgress(
+                transferKey = ticketId,
+                direction = TransferDirection.DOWNLOAD,
+                status = TransferStatus.ACTIVE,
+                bytesTransferred = existingBytes.coerceIn(0L, totalSize.coerceAtLeast(existingBytes)),
+                totalBytes = totalSize,
+                fileName = displayNames.primaryName,
+                canResume = true
+            )
+        )
+
+        val job = viewModelScope.launch {
+            try {
+                val res = messageRepository.downloadAndDecryptToFileChecked(
+                    context = context,
+                    rawDescriptor = rawDescriptor,
+                    targetFile = localFile,
+                    onProgress = { progress ->
+                        updateTransferProgress(progress.copy(fileName = displayNames.primaryName))
+                    }
+                )
+
+                res.onSuccess { downloadedFile ->
+                    lastTransferErrors.remove(ticketId)
+                    if (downloadedFile.exists() && downloadedFile.length() > 0L) {
+                        onOpenFile(downloadedFile, mimeType)
+                    }
+                }.onFailure { err ->
+                    val current = _uiState.value.mediaTransfers[ticketId]
+                    val uiErr = FileTransferErrorMapper.fromThrowable(
+                        throwable = err,
+                        direction = TransferDirection.DOWNLOAD,
+                        fileName = displayNames.primaryName,
+                        transferredBytes = current?.bytesTransferred ?: 0L,
+                        totalBytes = totalSize,
+                        transferKey = ticketId,
+                        rawDescriptor = rawDescriptor,
+                        mimeType = mimeType
+                    )
+                    lastTransferErrors[ticketId] = uiErr
+                    _uiState.update { state ->
+                        val cur = state.mediaTransfers[ticketId]
+                        val keepResume = cur != null && cur.bytesTransferred > 0L &&
+                            uiErr.reason != FileTransferFailureReason.FILE_EXPIRED_OR_CONSUMED &&
+                            uiErr.reason != FileTransferFailureReason.SAFETY_CHECK_FAILED
+                        state.copy(
+                            downloadingTicketIds = state.downloadingTicketIds - ticketId,
+                            mediaTransfers = if (keepResume) {
+                                state.mediaTransfers + (ticketId to cur.copy(
+                                    status = TransferStatus.PAUSED,
+                                    retryInSeconds = 0,
+                                    canResume = true
+                                ))
+                            } else {
+                                state.mediaTransfers - ticketId
+                            },
+                            activeFileError = uiErr
+                        )
+                    }
+                }
+            } catch (_: CancellationException) {
+                val (pFile, _) = ChatFileHelper.resolveDownloadPartFiles(context, ticketId)
+                val savedBytes = if (pFile.exists()) SovereignMediaCache.readPlainLength(pFile).coerceAtLeast(0L) else 0L
+                _uiState.update { state ->
+                    state.copy(
+                        downloadingTicketIds = state.downloadingTicketIds - ticketId,
+                        mediaTransfers = if (savedBytes > 0L) {
+                            state.mediaTransfers + (
+                                ticketId to MediaTransferProgress(
+                                    transferKey = ticketId,
+                                    direction = TransferDirection.DOWNLOAD,
+                                    status = TransferStatus.PAUSED,
+                                    bytesTransferred = savedBytes.coerceIn(0L, totalSize.coerceAtLeast(savedBytes)),
+                                    totalBytes = totalSize,
+                                    fileName = displayNames.primaryName,
+                                    canResume = true
+                                )
+                                )
+                        } else {
+                            state.mediaTransfers - ticketId
+                        }
+                    )
+                }
+            } finally {
+                activeTransferJobs.remove(ticketId)
+            }
+        }
+        activeTransferJobs[ticketId] = job
+    }
+
+    fun showFileOpenErrorIfNeeded(
+        context: Context,
+        file: File,
+        mimeType: String,
+        displayFileName: String = file.name,
+        blobId: String = file.parentFile?.name.orEmpty()
+    ) {
+        viewModelScope.launch {
+            val exportFile = try {
+                withContext(Dispatchers.IO) {
+                    ChatFileHelper.exportTransientFileForIntent(
+                        context = context,
+                        cachedFile = file,
+                        blobOrTicketId = blobId.ifBlank { "media" },
+                        displayFileName = displayFileName
+                    )
+                }
+            } catch (t: Throwable) {
+                val uiErr = FileTransferErrorMapper.fromThrowable(
+                    throwable = t,
+                    direction = TransferDirection.DOWNLOAD,
+                    fileName = displayFileName,
+                    totalBytes = file.length(),
+                    mimeType = mimeType
+                )
+                _uiState.update { it.copy(activeFileError = uiErr) }
+                return@launch
+            }
+            ChatFileHelper.openDecryptedFileChecked(context, exportFile, mimeType).onFailure {
+                val uiErr = FileTransferErrorMapper.buildUiError(
+                    reason = FileTransferFailureReason.NO_VIEWER_APP,
+                    direction = TransferDirection.DOWNLOAD,
+                    fileName = displayFileName,
+                    totalBytes = exportFile.length(),
+                    localFilePath = exportFile.absolutePath,
+                    mimeType = mimeType
+                )
+                _uiState.update { it.copy(activeFileError = uiErr) }
+            }
+        }
+    }
+
+    fun setSafetyNumberModalVisible(visible: Boolean, context: Context? = null) {
+        _uiState.update { it.copy(isSafetyNumberModalOpen = visible) }
+        if (visible && !_uiState.value.isGroup && context != null) {
+            fetchSafetyNumberFromServer(context)
+        }
+    }
+
+    fun fetchSafetyNumberFromServer(context: Context, targetPeerId: String? = null) {
+        if (isUiTestMode(context)) {
+            _uiState.update { it.copy(isSafetyNumberLoading = false) }
+            return
+        }
+        val peerId = targetPeerId ?: currentChat?.id ?: _uiState.value.peerId
+        if (peerId.isBlank() || _uiState.value.isGroup) return
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSafetyNumberLoading = true) }
+            try {
+                // First evaluate prekey bundle against pinned identity + ML-DSA-44 continuity proof
+                val trustEval = messageRepository.refreshPeerTrustState(context, peerId)
+                refreshTrustAndGossipStatus(context, peerId)
+
+                val result = NetworkModule.execute(context) { api ->
+                    api.getSafetyNumber(recipientIdentifier = peerId)
+                }
+                if (result is NetworkResult.Success) {
+                    val resp = result.data
+                    val resolvedVerified = trustEval?.isConversationVerified ?: _uiState.value.isSafetyNumberVerified
+                    _uiState.update {
+                        it.copy(
+                            safetyNumber = resp.safetyNumber,
+                            qrCodePayload = resp.qrCodePayload,
+                            isSafetyNumberVerified = resolvedVerified,
+                            isSafetyNumberLoading = false
+                        )
+                    }
+                    // Persist canonical 60-digit safety number while preserving trust-reset verification status
+                    try {
+                        val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
+                        ConversationDao(db).updateSafetyNumberAndVerification(
+                            conversationId = peerId,
+                            safetyNumber = resp.safetyNumber,
+                            isVerified = resolvedVerified
+                        )
+                    } catch (_: Exception) {}
+                } else {
+                    _uiState.update { it.copy(isSafetyNumberLoading = false) }
+                }
+            } catch (_: Exception) {
+                _uiState.update { it.copy(isSafetyNumberLoading = false) }
+            }
+        }
+    }
+
+    private suspend fun refreshTrustAndGossipStatus(context: Context, peerId: String) {
+        if (peerId.isBlank()) return
+        try {
+            val status = messageRepository.getPeerTrustUiStatus(context, peerId)
+            _uiState.update { state ->
+                state.copy(
+                    keyChangeWarning = status.keyChangeWarning,
+                    continuityNotice = status.continuityNotice,
+                    ktGossipAlert = status.ktGossipAlert,
+                    safetyNumber = if (!status.safetyNumber.isNullOrBlank()) status.safetyNumber else state.safetyNumber,
+                    isSafetyNumberVerified = status.isVerified
+                )
+            }
+        } catch (_: Exception) {}
+    }
+
+    fun dismissContinuityNotice(context: Context) {
+        val peerId = currentChat?.id ?: _uiState.value.peerId
+        _uiState.update { it.copy(continuityNotice = null) }
+        if (peerId.isNotBlank()) {
+            viewModelScope.launch {
+                try {
+                    messageRepository.dismissContinuityNotice(context, peerId)
+                } catch (_: Exception) {}
+            }
+        }
+    }
+
+    fun verifySafetyNumber(context: Context? = null, verified: Boolean = true) {
+        val peerId = currentChat?.id ?: _uiState.value.peerId
+        _uiState.update {
+            it.copy(
+                isSafetyNumberVerified = verified,
+                isSafetyNumberModalOpen = false,
+                keyChangeWarning = if (verified) null else it.keyChangeWarning,
+                continuityNotice = if (verified) null else it.continuityNotice
+            )
+        }
+        if (context != null && peerId.isNotBlank()) {
+            viewModelScope.launch {
+                try {
+                    messageRepository.setSafetyNumberVerified(context, peerId, verified)
+                } catch (_: Exception) {}
+            }
+        }
+    }
+
+    fun verifyWithScannedPayload(context: Context, scannedPayload: String): Boolean {
+        val currentPayload = _uiState.value.qrCodePayload
+        val peerId = currentChat?.id ?: _uiState.value.peerId
+
+        val isValid = when {
+            scannedPayload.isBlank() -> false
+            currentPayload.isNotBlank() && (scannedPayload.trim() == currentPayload.trim() || scannedPayload.contains(currentPayload)) -> true
+            scannedPayload.contains(peerId, ignoreCase = true) -> true
+            scannedPayload.replace(" ", "") == _uiState.value.safetyNumber.replace(" ", "") -> true
+            else -> false
+        }
+
+        if (isValid) {
+            verifySafetyNumber(context, true)
+            return true
+        }
+        return false
+    }
+
+    fun setAttachmentSheetVisible(visible: Boolean) {
+        _uiState.update { it.copy(isAttachmentSheetOpen = visible) }
+    }
+
+    fun setViewOnceUploadEnabled(enabled: Boolean) {
+        _uiState.update { it.copy(isViewOnceUploadEnabled = enabled) }
+    }
+
+    fun setStrictFlattenPdfEnabled(enabled: Boolean) {
+        _uiState.update { it.copy(isStrictFlattenPdfEnabled = enabled) }
+    }
+
+    fun openProtectedMediaItem(context: Context, rawDescriptor: String) {
+        if (SovereignChunkCrypto.isBurnedViewOnceText(rawDescriptor)) return
+        val targetMsg = _uiState.value.messages.firstOrNull { it.text == rawDescriptor }
+        val parsed = SovereignChunkCrypto.decodeDescriptor(rawDescriptor) ?: return
+
+        if (SovereignChunkCrypto.isViewOnceSealed(rawDescriptor)) {
+            if (targetMsg?.isFromMe == true) return
+            if (DisplayPrivacyShield.isExternalOrVirtualDisplayActive(context)) {
+                _uiState.update {
+                    it.copy(
+                        activeFileError = FileTransferErrorMapper.buildUiError(
+                            reason = FileTransferFailureReason.SAFETY_CHECK_FAILED,
+                            direction = TransferDirection.DOWNLOAD,
+                            fileName = "View-once ${SovereignChunkCrypto.viewOnceCategoryLabel(parsed.mimeType)}",
+                            totalBytes = parsed.envelope?.sz ?: 0L,
+                            transferKey = parsed.blobId,
+                            rawDescriptor = rawDescriptor,
+                            mimeType = parsed.mimeType
+                        ).copy(
+                            title = "External Display Blocked",
+                            subtitle = "Disconnect screen mirroring to view",
+                            calloutMessage = "A screen mirror, HDMI, or virtual display is active. Disconnect it before opening view-once media.",
+                            tips = listOf("Turn off casting, HDMI, or screen mirroring and tap Retry.")
+                        )
+                    )
+                }
+                return
+            }
+            openViewOnceInProtectedViewer(context, targetMsg, rawDescriptor, parsed)
+            return
+        }
+
+        val isPdf = SovereignFileSanitizer.isPdfMimeOrExtension(parsed.mimeType, parsed.fileName)
+        if (isPdf) {
+            if (targetMsg != null) {
+                _uiState.update {
+                    it.copy(
+                        isMediaLightboxOpen = true,
+                        activeSingleViewerMessage = targetMsg,
+                        viewOnceLocalFilePath = null
+                    )
+                }
+                downloadMediaToCacheOnly(context, rawDescriptor)
+            } else {
+                val displayName = ChatFileHelper.resolveDisplayNames(context, rawDescriptor, isFromMe = false).primaryName
+                downloadAndOpenMedia(context, rawDescriptor) { file, mime ->
+                    showFileOpenErrorIfNeeded(context, file, mime, displayName)
+                }
+            }
+            return
+        }
+
+        if (parsed.mimeType.contains("image", ignoreCase = true) || parsed.mimeType.contains("video", ignoreCase = true)) {
+            openMediaLightboxByDescriptor(rawDescriptor)
+            downloadMediaToCacheOnly(context, rawDescriptor)
+        } else {
+            val displayName = ChatFileHelper.resolveDisplayNames(context, rawDescriptor, isFromMe = false).primaryName
+            downloadAndOpenMedia(context, rawDescriptor) { file, mime ->
+                showFileOpenErrorIfNeeded(context, file, mime, displayName)
+            }
+        }
+    }
+
+    private fun openViewOnceInProtectedViewer(
+        context: Context,
+        targetMsg: ChatMessage?,
+        rawDescriptor: String,
+        parsed: app.platform.client.core.network.api.ParsedMediaDescriptor
+    ) {
+        val msg = targetMsg ?: return
+        val ticketId = parsed.blobId
+        val labelName = "View-once ${SovereignChunkCrypto.viewOnceCategoryLabel(parsed.mimeType)}"
+        val totalSize = parsed.envelope?.sz ?: 0L
+
+        if (isUiTestMode(context) || ticketId.startsWith("demo_")) {
+            _uiState.update {
+                it.copy(
+                    isMediaLightboxOpen = true,
+                    activeSingleViewerMessage = msg,
+                    viewOnceLocalFilePath = null
+                )
+            }
+            return
+        }
+
+        val ephemFile = try {
+            ChatFileHelper.resolveViewOnceEphemeralFile(context, ticketId, parsed.fileName)
+        } catch (se: SecurityException) {
+            _uiState.update {
+                it.copy(
+                    activeFileError = FileTransferErrorMapper.fromThrowable(
+                        throwable = se,
+                        direction = TransferDirection.DOWNLOAD,
+                        fileName = labelName,
+                        totalBytes = totalSize,
+                        transferKey = ticketId,
+                        rawDescriptor = rawDescriptor,
+                        mimeType = parsed.mimeType
+                    )
+                )
+            }
+            return
+        }
+
+        if (ephemFile.exists() && ephemFile.length() > 0L) {
+            _uiState.update {
+                it.copy(
+                    isMediaLightboxOpen = true,
+                    activeSingleViewerMessage = msg,
+                    viewOnceLocalFilePath = ephemFile.absolutePath
+                )
+            }
+            return
+        }
+
+        if (_uiState.value.downloadingTicketIds.contains(ticketId)) return
+        if (!FileTransferRateLimiter.tryAcquireActionTap("dl:$ticketId")) return
+
+        val dlCooldown = FileTransferRateLimiter.maxCooldownSeconds("global_file", "status:$ticketId")
+        if (dlCooldown > 0) {
+            val current = _uiState.value.mediaTransfers[ticketId]
+            _uiState.update {
+                it.copy(
+                    activeFileError = FileTransferErrorMapper.buildUiError(
+                        reason = FileTransferFailureReason.SERVER_BUSY_OR_RATE_LIMITED,
+                        direction = TransferDirection.DOWNLOAD,
+                        fileName = labelName,
+                        transferredBytes = current?.bytesTransferred ?: 0L,
+                        totalBytes = totalSize,
+                        transferKey = ticketId,
+                        rawDescriptor = rawDescriptor,
+                        mimeType = parsed.mimeType,
+                        retryAfterSeconds = dlCooldown
+                    )
+                )
+            }
+            return
+        }
+
+        _uiState.update {
+            it.copy(
+                isMediaLightboxOpen = true,
+                activeSingleViewerMessage = msg,
+                viewOnceLocalFilePath = null,
+                downloadingTicketIds = it.downloadingTicketIds + ticketId
+            )
+        }
+        updateTransferProgress(
+            MediaTransferProgress(
+                transferKey = ticketId,
+                direction = TransferDirection.DOWNLOAD,
+                status = TransferStatus.ACTIVE,
+                bytesTransferred = 0L,
+                totalBytes = totalSize,
+                fileName = labelName,
+                canResume = true
+            )
+        )
+
+        val job = viewModelScope.launch {
+            try {
+                val res = messageRepository.downloadAndDecryptToFileChecked(
+                    context = context,
+                    rawDescriptor = rawDescriptor,
+                    targetFile = ephemFile,
+                    onProgress = { progress ->
+                        updateTransferProgress(progress.copy(fileName = labelName))
+                    }
+                )
+                res.onSuccess { downloaded ->
+                    lastTransferErrors.remove(ticketId)
+                    if (DisplayPrivacyShield.isExternalOrVirtualDisplayActive(context)) {
+                        ChatFileHelper.purgeViewOnceEphemeralForBlob(context, ticketId)
+                        _uiState.update {
+                            it.copy(
+                                isMediaLightboxOpen = false,
+                                activeSingleViewerMessage = null,
+                                viewOnceLocalFilePath = null,
+                                downloadingTicketIds = it.downloadingTicketIds - ticketId
+                            )
+                        }
+                        return@onSuccess
+                    }
+                    _uiState.update {
+                        it.copy(
+                            downloadingTicketIds = it.downloadingTicketIds - ticketId,
+                            viewOnceLocalFilePath = downloaded.absolutePath
+                        )
+                    }
+                }.onFailure { err ->
+                    val current = _uiState.value.mediaTransfers[ticketId]
+                    val uiErr = FileTransferErrorMapper.fromThrowable(
+                        throwable = err,
+                        direction = TransferDirection.DOWNLOAD,
+                        fileName = labelName,
+                        transferredBytes = current?.bytesTransferred ?: 0L,
+                        totalBytes = totalSize,
+                        transferKey = ticketId,
+                        rawDescriptor = rawDescriptor,
+                        mimeType = parsed.mimeType
+                    )
+                    lastTransferErrors[ticketId] = uiErr
+                    _uiState.update { state ->
+                        state.copy(
+                            isMediaLightboxOpen = false,
+                            activeSingleViewerMessage = null,
+                            viewOnceLocalFilePath = null,
+                            downloadingTicketIds = state.downloadingTicketIds - ticketId,
+                            activeFileError = uiErr
+                        )
+                    }
+                }
+            } catch (_: CancellationException) {
+                ChatFileHelper.purgeViewOnceEphemeralForBlob(context, ticketId)
+                _uiState.update {
+                    it.copy(
+                        isMediaLightboxOpen = false,
+                        activeSingleViewerMessage = null,
+                        viewOnceLocalFilePath = null,
+                        downloadingTicketIds = it.downloadingTicketIds - ticketId
+                    )
+                }
+            } finally {
+                activeTransferJobs.remove(ticketId)
+            }
+        }
+        activeTransferJobs[ticketId] = job
+    }
+
+    fun onViewOnceContentReady(context: Context, message: ChatMessage) {
+        if (!SovereignChunkCrypto.isViewOnceSealed(message.text)) return
+        val peerId = currentChat?.id ?: _uiState.value.peerId
+        if (isUiTestMode(context)) {
+            val parsed = SovereignChunkCrypto.decodeDescriptor(message.text)
+            val redacted = SovereignChunkCrypto.encodeViewOnceBurned(
+                parsed?.mimeType ?: "application/octet-stream",
+                parsed?.blobId ?: "demo_burn"
+            )
+            _uiState.update { state ->
+                val updated = state.messages.map { m ->
+                    if (m.id == message.id) m.copy(text = redacted, messageType = "VIEW_ONCE_BURNED") else m
+                }
+                if (peerId.isNotBlank()) demoThreads[peerId] = updated
+                state.copy(messages = updated)
+            }
+            return
+        }
+        viewModelScope.launch {
+            val redacted = messageRepository.markViewOnceOpenedAndBurn(context, message.id, message.text)
+            _uiState.update { state ->
+                val updated = state.messages.map { m ->
+                    if (m.id == message.id) m.copy(text = redacted, messageType = "VIEW_ONCE_BURNED") else m
+                }
+                state.copy(messages = updated)
+            }
+        }
+    }
+
+    fun updateGroupAdmins(newAdmins: Set<String>, context: Context? = null) {
+        val groupId = _uiState.value.peerId
+        _uiState.update { state ->
+            val updated = state.groupMembers.map { member ->
+                if (member.role == GroupRole.OWNER) {
+                    member
+                } else if (newAdmins.contains(member.id)) {
+                    member.copy(role = GroupRole.ADMIN)
+                } else {
+                    member.copy(role = GroupRole.MEMBER)
+                }
+            }
+            state.copy(groupMembers = updated)
+        }
+        if (context != null && groupId.isNotBlank() && !isUiTestMode(context)) {
+            viewModelScope.launch {
+                try {
+                    messageRepository.updateGroupAdmins(context, groupId, newAdmins)
+                } catch (_: Exception) {}
+            }
+        }
+    }
+
+    fun updateGroupPolicies(newPolicies: GroupPolicyRecord, context: Context? = null) {
+        val groupId = _uiState.value.peerId
+        if (groupId.isNotBlank()) demoGroupPolicies[groupId] = newPolicies
+        _uiState.update { it.copy(groupPolicies = newPolicies) }
+        if (context != null && groupId.isNotBlank() && !isUiTestMode(context)) {
+            viewModelScope.launch {
+                try {
+                    messageRepository.updateGroupPolicies(context, groupId, newPolicies)
+                } catch (_: Exception) {}
+            }
+        }
+    }
+
+    fun updateGroupMembers(updatedMembers: List<GroupMemberItem>) {
+        _uiState.update { it.copy(groupMembers = updatedMembers) }
+    }
+
+    fun loadEligibleGroupAddCandidates(context: Context) {
+        val groupId = _uiState.value.peerId
+        if (groupId.isBlank() || !_uiState.value.isGroup) return
+
+        viewModelScope.launch {
+            val candidates = withContext(Dispatchers.IO) {
+                val myAccountId = SessionManager.getInstance(context).getAccountId()?.trim().orEmpty()
+                val existingIds = _uiState.value.groupMembers.map { it.id.trim().lowercase() }.toMutableSet()
+                val existingHandles = _uiState.value.groupMembers
+                    .mapNotNull { it.username.trim().removePrefix("@").lowercase().takeIf { h -> h.isNotBlank() } }
+                    .toMutableSet()
+
+                if (isUiTestMode(context)) {
+                    val pool = DemoTestChatData.demoChats
+                        .filter { !it.isGroup }
+                        .map { chat ->
+                            GroupMemberItem(
+                                id = chat.id,
+                                name = chat.name,
+                                username = chat.username,
+                                role = GroupRole.MEMBER,
+                                initials = chat.initials.ifBlank { chat.name.take(2).uppercase() }
+                            )
+                        }
+                    return@withContext pool.filter { candidate ->
+                        val cid = candidate.id.trim().lowercase()
+                        val ch = candidate.username.trim().removePrefix("@").lowercase()
+                        cid != "self" && !cid.equals(myAccountId, ignoreCase = true) &&
+                            !existingIds.contains(cid) && !existingHandles.contains(ch)
+                    }
+                }
+
+                val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
+                GroupMemberDao(db).getMembersForGroup(groupId).forEach { m ->
+                    existingIds.add(m.accountId.trim().lowercase())
+                    val handle = m.username.trim().removePrefix("@").lowercase()
+                    if (handle.isNotBlank()) existingHandles.add(handle)
+                }
+
+                val merged = LinkedHashMap<String, GroupMemberItem>()
+                ConversationDao(db).getAllConversations()
+                    .filter {
+                        !it.conversationId.startsWith("group_") &&
+                            !it.peerAccountId.startsWith("group_") &&
+                            !it.peerAccountId.startsWith("peer_", ignoreCase = true) &&
+                            it.peerAccountId.isNotBlank()
+                    }
+                    .forEach { conv ->
+                        val cid = conv.peerAccountId.trim()
+                        val handle = conv.peerUsername.trim().let { h ->
+                            when {
+                                h.startsWith("@") -> h
+                                h.isNotBlank() -> "@$h"
+                                else -> "@${cid.lowercase()}"
+                            }
+                        }
+                        val normId = cid.lowercase()
+                        val normHandle = handle.removePrefix("@").lowercase()
+                        if (normId != "self" &&
+                            !normId.equals(myAccountId, ignoreCase = true) &&
+                            !existingIds.contains(normId) &&
+                            !existingHandles.contains(normHandle)
+                        ) {
+                            merged.putIfAbsent(
+                                normId,
+                                GroupMemberItem(
+                                    id = cid,
+                                    name = conv.peerDisplayName.ifBlank { handle.removePrefix("@") },
+                                    username = handle,
+                                    role = GroupRole.MEMBER,
+                                    initials = conv.peerDisplayName.take(2).uppercase().ifBlank { cid.take(2).uppercase() }
+                                )
+                            )
+                        }
+                    }
+
+                ContactRepository().getLocalContacts(context).forEach { contact ->
+                    val cid = contact.accountId.trim()
+                    if (cid.isBlank()) return@forEach
+                    val cleanHandle = contact.sovereignId.substringBefore(" • ").trim().let { h ->
+                        when {
+                            h.startsWith("@") -> h
+                            h.isNotBlank() -> "@$h"
+                            else -> "@${cid.lowercase()}"
+                        }
+                    }
+                    val normId = cid.lowercase()
+                    val normHandle = cleanHandle.removePrefix("@").lowercase()
+                    if (normId != "self" &&
+                        !normId.equals(myAccountId, ignoreCase = true) &&
+                        !existingIds.contains(normId) &&
+                        !existingHandles.contains(normHandle) &&
+                        merged.values.none { it.username.removePrefix("@").equals(normHandle, ignoreCase = true) }
+                    ) {
+                        merged.putIfAbsent(
+                            normId,
+                            GroupMemberItem(
+                                id = cid,
+                                name = contact.name,
+                                username = cleanHandle,
+                                role = GroupRole.MEMBER,
+                                initials = contact.name.take(2).uppercase().ifBlank { cid.take(2).uppercase() }
+                            )
+                        )
+                    }
+                }
+
+                merged.values.sortedBy { it.name.lowercase() }
+            }
+            _uiState.update { it.copy(eligibleGroupAddCandidates = candidates) }
+        }
+    }
+
+    fun addGroupMembers(context: Context, selectedMembers: List<GroupMemberItem>) {
+        val groupId = _uiState.value.peerId
+        if (groupId.isBlank() || !_uiState.value.isGroup || selectedMembers.isEmpty()) return
+
+        if (isUiTestMode(context)) {
+            val existingIds = _uiState.value.groupMembers.map { it.id.lowercase() }.toSet()
+            val added = selectedMembers.filterNot { existingIds.contains(it.id.lowercase()) }
+                .map { it.copy(role = GroupRole.MEMBER) }
+            if (added.isNotEmpty()) {
+                val updated = _uiState.value.groupMembers + added
+                _uiState.update {
+                    it.copy(
+                        groupMembers = updated,
+                        statusSubtitle = "${updated.size.coerceAtLeast(1)} member${if (updated.size == 1) "" else "s"}"
+                    )
+                }
+                Toast.makeText(context, "Added ${added.size} member${if (added.size == 1) "" else "s"}", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            val res = messageRepository.addMembersToGroupSquad(
+                context = context,
+                groupId = groupId,
+                newMembers = selectedMembers
+            )
+            res.onSuccess { updatedRoster ->
+                val updatedMessages = runCatching {
+                    messageRepository.getMessages(context, groupId)
+                }.getOrNull()
+                _uiState.update { state ->
+                    state.copy(
+                        groupMembers = updatedRoster,
+                        statusSubtitle = "${updatedRoster.size.coerceAtLeast(1)} member${if (updatedRoster.size == 1) "" else "s"}",
+                        messages = updatedMessages ?: state.messages
+                    )
+                }
+                Toast.makeText(
+                    context,
+                    "Added ${selectedMembers.size} member${if (selectedMembers.size == 1) "" else "s"}",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }.onFailure { err ->
+                Toast.makeText(
+                    context,
+                    err.message ?: "Unable to add members to group.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    fun leaveGroup(context: Context, onLeft: () -> Unit) {
+        val groupId = _uiState.value.peerId
+        if (groupId.isBlank() || !_uiState.value.isGroup || isUiTestMode(context)) {
+            stopAudioPlayback()
+            cancelVoiceRecording()
+            onLeft()
+            return
+        }
+        viewModelScope.launch {
+            try {
+                messageRepository.leaveGroupWithEpochRotation(context, groupId)
+            } finally {
+                stopAudioPlayback()
+                cancelVoiceRecording()
+                onLeft()
+            }
+        }
+    }
+
+    fun uploadGroupAvatar(context: Context, cleanImageBytes: ByteArray, rotateDays: Int = 0) {
+        val groupId = _uiState.value.peerId
+        if (groupId.isBlank() || !_uiState.value.isGroup) return
+        val bytesCopy = cleanImageBytes.copyOf()
+        val cooldown = FileTransferRateLimiter.remainingCooldownSeconds("avatar_upload")
+        if (cooldown > 0) {
+            SecureZeroizer.wipe(bytesCopy)
+            _uiState.update {
+                it.copy(
+                    activeFileError = FileTransferErrorMapper.formatAvatarRateLimitError(
+                        retryAfterSeconds = cooldown,
+                        direction = TransferDirection.UPLOAD,
+                        fileLabel = "Group icon"
+                    )
+                )
+            }
+            return
+        }
+        if (!FileTransferRateLimiter.tryAcquireActionTap("avatar_upload")) {
+            SecureZeroizer.wipe(bytesCopy)
+            return
+        }
+        viewModelScope.launch {
+            try {
+                if (isUiTestMode(context)) {
+                    val file = ChatFileHelper.persistVerifiedAvatarToCache(context, "group_$groupId", bytesCopy)
+                    _uiState.update { it.copy(peerAvatarUrl = file?.absolutePath) }
+                    return@launch
+                }
+                val res = AvatarSyncManager.uploadAndBroadcastGroupAvatar(
+                    context = context,
+                    groupId = groupId,
+                    cleanImageBytes = bytesCopy,
+                    rotateDays = rotateDays
+                )
+                res.onSuccess { updatedGroup ->
+                    _uiState.update { it.copy(peerAvatarUrl = updatedGroup.groupAvatarUri) }
+                }.onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            activeFileError = FileTransferErrorMapper.fromAvatarThrowable(
+                                throwable = err,
+                                direction = TransferDirection.UPLOAD,
+                                fileLabel = "Group icon"
+                            )
+                        )
+                    }
+                }
+            } finally {
+                SecureZeroizer.wipe(bytesCopy)
+            }
+        }
+    }
+
+    fun removeGroupAvatar(context: Context) {
+        val groupId = _uiState.value.peerId
+        if (groupId.isBlank() || !_uiState.value.isGroup) return
+        viewModelScope.launch {
+            if (isUiTestMode(context)) {
+                _uiState.update { it.copy(peerAvatarUrl = null) }
+                return@launch
+            }
+            val res = AvatarSyncManager.removeGroupAvatar(context, groupId)
+            res.onSuccess {
+                _uiState.update { it.copy(peerAvatarUrl = null) }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        activeFileError = FileTransferErrorMapper.fromAvatarThrowable(
+                            throwable = err,
+                            direction = TransferDirection.UPLOAD,
+                            fileLabel = "Group icon removal"
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun removeGroupMember(context: Context, targetAccountId: String, rotateGroupIcon: Boolean = true) {
+        val groupId = _uiState.value.peerId
+        if (groupId.isBlank() || !_uiState.value.isGroup || targetAccountId.isBlank()) return
+        _uiState.update { state ->
+            val updated = state.groupMembers.filterNot { it.id == targetAccountId }
+            state.copy(
+                groupMembers = updated,
+                statusSubtitle = "${updated.size.coerceAtLeast(1)} member${if (updated.size == 1) "" else "s"}"
+            )
+        }
+        if (isUiTestMode(context)) return
+        viewModelScope.launch {
+            val res = messageRepository.removeGroupMemberWithEpochRotation(
+                context = context,
+                groupId = groupId,
+                targetAccountId = targetAccountId,
+                rotateGroupIcon = rotateGroupIcon
+            )
+            res.onSuccess {
+                val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
+                val updatedGroup = GroupDao(db).getGroup(groupId)
+                val refreshedMembers = messageRepository.getGroupMembers(context, groupId)
+                _uiState.update { state ->
+                    state.copy(
+                        groupMembers = if (refreshedMembers.isNotEmpty()) refreshedMembers else state.groupMembers,
+                        peerAvatarUrl = updatedGroup?.groupAvatarUri ?: state.peerAvatarUrl
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        activeFileError = FileTransferErrorMapper.fromAvatarThrowable(
+                            throwable = err,
+                            direction = TransferDirection.UPLOAD,
+                            fileLabel = "Member removal & icon rotation"
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun showAvatarScrubError(message: String, fileLabel: String = "Group icon") {
+        _uiState.update {
+            it.copy(
+                activeFileError = FileTransferErrorMapper.fromAvatarThrowable(
+                    throwable = IllegalArgumentException(message),
+                    direction = TransferDirection.UPLOAD,
+                    fileLabel = fileLabel
+                )
+            )
+        }
+    }
+
+    fun toggleThreeDotMenu(isOpen: Boolean? = null) {
+        _uiState.update { it.copy(isThreeDotMenuOpen = isOpen ?: !it.isThreeDotMenuOpen) }
+    }
+
+    fun openSearch() {
+        _uiState.update {
+            it.copy(
+                isSearchActive = true,
+                isThreeDotMenuOpen = false,
+                searchQuery = "",
+                searchMatchIndex = 0
+            )
+        }
+    }
+
+    fun closeSearch() {
+        _uiState.update {
+            it.copy(
+                isSearchActive = false,
+                searchQuery = "",
+                searchMatchIndex = 0,
+                focusedMessageId = null
+            )
+        }
+    }
+
+    fun updateSearchQuery(query: String) {
+        val matches = if (query.isBlank()) {
+            emptyList()
+        } else {
+            _uiState.value.messages.filter { it.text.contains(query, ignoreCase = true) }
+        }
+        val firstMatchId = matches.firstOrNull()?.id
+        _uiState.update {
+            it.copy(
+                searchQuery = query,
+                searchMatchIndex = 0,
+                focusedMessageId = firstMatchId
+            )
+        }
+    }
+
+    fun nextSearchMatch() {
+        val query = _uiState.value.searchQuery
+        if (query.isBlank()) return
+        val matches = _uiState.value.messages.filter { it.text.contains(query, ignoreCase = true) }
+        if (matches.isEmpty()) return
+
+        val nextIndex = (_uiState.value.searchMatchIndex + 1) % matches.size
+        _uiState.update {
+            it.copy(
+                searchMatchIndex = nextIndex,
+                focusedMessageId = matches[nextIndex].id
+            )
+        }
+    }
+
+    fun previousSearchMatch() {
+        val query = _uiState.value.searchQuery
+        if (query.isBlank()) return
+        val matches = _uiState.value.messages.filter { it.text.contains(query, ignoreCase = true) }
+        if (matches.isEmpty()) return
+
+        val prevIndex = (_uiState.value.searchMatchIndex - 1 + matches.size) % matches.size
+        _uiState.update {
+            it.copy(
+                searchMatchIndex = prevIndex,
+                focusedMessageId = matches[prevIndex].id
+            )
+        }
+    }
+
+    fun openStarredMessages(context: Context) {
+        val peerId = currentChat?.id ?: _uiState.value.peerId
+        _uiState.update { it.copy(isThreeDotMenuOpen = false, isStarredMessagesOpen = true) }
+        if (isUiTestMode(context)) {
+            _uiState.update { state ->
+                state.copy(starredMessages = state.messages.filter { it.isStarred })
+            }
+            return
+        }
+        viewModelScope.launch {
+            try {
+                val starred = messageRepository.getStarredMessages(context, peerId)
+                _uiState.update { it.copy(starredMessages = starred) }
+            } catch (_: Exception) {}
+        }
+    }
+
+    fun closeStarredMessages() {
+        _uiState.update { it.copy(isStarredMessagesOpen = false) }
+    }
+
+    fun unstarMessage(context: Context, message: ChatMessage) {
+        val peerId = currentChat?.id ?: _uiState.value.peerId
+        if (isUiTestMode(context)) {
+            _uiState.update { state ->
+                val updatedMessages = state.messages.map {
+                    if (it.id == message.id) it.copy(isStarred = false) else it
+                }
+                if (peerId.isNotBlank()) demoThreads[peerId] = updatedMessages
+                val updatedStarred = state.starredMessages.filter { it.id != message.id }
+                state.copy(messages = updatedMessages, starredMessages = updatedStarred)
+            }
+            return
+        }
+        viewModelScope.launch {
+            try {
+                messageRepository.toggleStarMessage(context, message.id, false)
+                _uiState.update { state ->
+                    val updatedMessages = state.messages.map {
+                        if (it.id == message.id) it.copy(isStarred = false) else it
+                    }
+                    val updatedStarred = state.starredMessages.filter { it.id != message.id }
+                    state.copy(messages = updatedMessages, starredMessages = updatedStarred)
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
+    fun jumpToMessageFromStarred(message: ChatMessage) {
+        _uiState.update {
+            it.copy(
+                isStarredMessagesOpen = false,
+                focusedMessageId = message.id
+            )
+        }
+    }
+
+    fun jumpToMessageById(messageId: String) {
+        val cleanId = messageId.trim()
+        if (cleanId.isBlank()) return
+        _uiState.update {
+            it.copy(
+                isStarredMessagesOpen = false,
+                isContactInfoOpen = false,
+                focusedMessageId = cleanId
+            )
+        }
+    }
+
+    fun clearFocusedMessage() {
+        _uiState.update { it.copy(focusedMessageId = null) }
+    }
+
+    fun setContactInfoVisible(visible: Boolean) {
+        _uiState.update { it.copy(isContactInfoOpen = visible) }
+    }
+
+    fun toggleBlockUser(context: Context) {
+        val peerId = currentChat?.id ?: _uiState.value.peerId
+        if (peerId.isBlank()) return
+        val currentlyBlocked = _uiState.value.isBlocked
+        val peerName = _uiState.value.peerName
+        val peerUsername = _uiState.value.peerUsername
+        val hideAvatars = DuressSecurityManager.isDuressModeActive(context)
+        if (isUiTestMode(context)) {
+            if (currentlyBlocked) demoBlockedPeers.remove(peerId) else demoBlockedPeers.add(peerId)
+            val nowBlocked = !currentlyBlocked
+            currentChat = currentChat?.copy(isBlocked = nowBlocked)
+            _uiState.update {
+                it.copy(
+                    isBlocked = nowBlocked,
+                    blockedGroupIdentifiers = normalizedDemoBlockedSet(),
+                    peerAvatarUrl = if (nowBlocked || hideAvatars) null else currentChat?.avatarUrl
+                )
+            }
+            return
+        }
+        viewModelScope.launch {
+            try {
+                if (currentlyBlocked) {
+                    val ok = messageRepository.unblockUser(context, peerId, peerUsername)
+                    if (ok) {
+                        currentChat = currentChat?.copy(isBlocked = false)
+                        _uiState.update {
+                            it.copy(
+                                isBlocked = false,
+                                peerAvatarUrl = if (hideAvatars) null else currentChat?.avatarUrl
+                            )
+                        }
+                        refreshBlockedGroupState(context)
+                    }
+                } else {
+                    val ok = messageRepository.blockUser(context, peerId, peerName, peerUsername)
+                    if (ok) {
+                        currentChat = currentChat?.copy(isBlocked = true)
+                        _uiState.update {
+                            it.copy(
+                                isBlocked = true,
+                                peerAvatarUrl = null
+                            )
+                        }
+                        refreshBlockedGroupState(context)
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
+    fun refreshBlockedGroupState(context: Context) {
+        val convId = currentChat?.id ?: _uiState.value.peerId
+        val mode = BlockedGroupPolicyManager.getMode(context)
+        if (isUiTestMode(context)) {
+            _uiState.update {
+                it.copy(
+                    blockedGroupIdentifiers = normalizedDemoBlockedSet(),
+                    blockedGroupMode = mode
+                )
+            }
+            return
+        }
+        viewModelScope.launch {
+            try {
+                val blockedIds = messageRepository.getBlockedIdentifiersSet(context)
+                val refreshedMessages = if (convId.isNotBlank()) {
+                    messageRepository.getMessages(context, convId)
+                } else null
+                val refreshedPinned = if (convId.isNotBlank()) {
+                    messageRepository.getPinnedMessage(context, convId)
+                } else null
+                val refreshedMedia = if (convId.isNotBlank()) {
+                    messageRepository.getMediaMessages(context, convId)
+                } else null
+                _uiState.update { state ->
+                    state.copy(
+                        blockedGroupIdentifiers = blockedIds,
+                        blockedGroupMode = mode,
+                        messages = refreshedMessages ?: state.messages,
+                        pinnedMessage = if (convId.isNotBlank()) refreshedPinned else state.pinnedMessage,
+                        conversationMediaMessages = refreshedMedia ?: state.conversationMediaMessages
+                    )
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
+    fun syncBlockStateFromProfile(peerId: String, nowBlocked: Boolean, context: Context? = null) {
+        val currentPeerId = currentChat?.id ?: _uiState.value.peerId
+        val hideAvatars = context != null && DuressSecurityManager.isDuressModeActive(context)
+        if (nowBlocked) {
+            demoBlockedPeers.add(peerId)
+        } else {
+            demoBlockedPeers.remove(peerId)
+        }
+
+        // Optimistically update group block identifier set even when blocking a member inside a shared group
+        val matchingMember = _uiState.value.groupMembers.firstOrNull {
+            it.id.equals(peerId, ignoreCase = true) ||
+                it.username.removePrefix("@").equals(peerId.removePrefix("@"), ignoreCase = true)
+        }
+        val affectedNorms = buildList {
+            peerId.trim().removePrefix("@").lowercase().takeIf { it.isNotBlank() }?.let { add(it) }
+            matchingMember?.id?.trim()?.lowercase()?.takeIf { it.isNotBlank() }?.let { add(it) }
+            matchingMember?.username?.trim()?.removePrefix("@")?.lowercase()?.takeIf { it.isNotBlank() }?.let { add(it) }
+        }
+
+        if (currentPeerId == peerId) {
+            currentChat = currentChat?.copy(isBlocked = nowBlocked)
+            _uiState.update { state ->
+                val nextIds = if (nowBlocked) {
+                    state.blockedGroupIdentifiers + affectedNorms
+                } else {
+                    state.blockedGroupIdentifiers - affectedNorms.toSet()
+                }
+                state.copy(
+                    isBlocked = nowBlocked,
+                    peerAvatarUrl = if (nowBlocked || hideAvatars) null else currentChat?.avatarUrl,
+                    blockedGroupIdentifiers = nextIds
+                )
+            }
+        } else {
+            _uiState.update { state ->
+                val nextIds = if (nowBlocked) {
+                    state.blockedGroupIdentifiers + affectedNorms
+                } else {
+                    state.blockedGroupIdentifiers - affectedNorms.toSet()
+                }
+                state.copy(blockedGroupIdentifiers = nextIds)
+            }
+        }
+
+        if (context != null) {
+            refreshBlockedGroupState(context)
+        }
+    }
+
+    fun setDisappearingModalVisible(visible: Boolean) {
+        _uiState.update { it.copy(isDisappearingModalOpen = visible) }
+    }
+
+    fun setDisappearingTimer(context: Context, seconds: Long) {
+        val conversationId = currentChat?.id ?: _uiState.value.peerId
+        if (conversationId.isBlank()) return
+        _uiState.update { it.copy(disappearingSeconds = seconds, isDisappearingModalOpen = false) }
+        if (isUiTestMode(context)) {
+            demoDisappearingTimers[conversationId] = seconds
+            val now = System.currentTimeMillis()
+            val label = when (seconds) {
+                0L -> "You turned off disappearing messages."
+                86_400L -> "You set disappearing messages to 24 hours."
+                604_800L -> "You set disappearing messages to 7 days."
+                else -> "You set disappearing messages to ${seconds / 86_400L} days."
+            }
+            val sysMsg = ChatMessage(
+                id = "demo_timer_${UUID.randomUUID().toString().take(8)}",
+                text = label,
+                senderName = "System",
+                isFromMe = false,
+                timestamp = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date(now)),
+                timestampMillis = now,
+                messageType = "SYSTEM"
+            )
+            _uiState.update { state ->
+                val updated = state.messages + sysMsg
+                demoThreads[conversationId] = updated
+                state.copy(messages = updated)
+            }
+            return
+        }
+        viewModelScope.launch {
+            try {
+                val sysMessage = messageRepository.updateDisappearingTimer(context, conversationId, seconds)
+                _uiState.update { state ->
+                    state.copy(messages = state.messages + sysMessage)
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun resolveLiveMediaMessages(): List<ChatMessage> {
+        val liveMedia = _uiState.value.messages.filter {
+            (it.text.startsWith("[MEDIA:") || it.messageType == "MEDIA") &&
+                !SovereignChunkCrypto.isViewOnceDescriptor(it.text)
+        }
+        val persistedSafe = _uiState.value.conversationMediaMessages.filterNot {
+            SovereignChunkCrypto.isViewOnceDescriptor(it.text)
+        }
+        return liveMedia.ifEmpty { persistedSafe }
+    }
+
+    fun openMediaLightbox(index: Int = 0, overrideMediaList: List<ChatMessage>? = null) {
+        val mediaList = overrideMediaList?.filterNot {
+            SovereignChunkCrypto.isViewOnceDescriptor(it.text)
+        }?.takeIf { it.isNotEmpty() } ?: resolveLiveMediaMessages()
+        _uiState.update {
+            it.copy(
+                isMediaLightboxOpen = true,
+                lightboxMediaIndex = index.coerceIn(0, (mediaList.size - 1).coerceAtLeast(0)),
+                activeSingleViewerMessage = null,
+                viewOnceLocalFilePath = null,
+                conversationMediaMessages = mediaList
+            )
+        }
+    }
+
+    fun openMediaLightboxByDescriptor(descriptor: String) {
+        if (SovereignChunkCrypto.isViewOnceDescriptor(descriptor)) return
+        val mediaList = resolveLiveMediaMessages()
+        val targetIdx = mediaList.indexOfFirst { it.text == descriptor }.coerceAtLeast(0)
+        _uiState.update {
+            it.copy(
+                isMediaLightboxOpen = true,
+                lightboxMediaIndex = targetIdx,
+                activeSingleViewerMessage = null,
+                viewOnceLocalFilePath = null,
+                conversationMediaMessages = mediaList
+            )
+        }
+    }
+
+    fun closeMediaLightbox(context: Context? = null) {
+        val singleMsg = _uiState.value.activeSingleViewerMessage
+        val viewOncePath = _uiState.value.viewOnceLocalFilePath
+        if (context != null) {
+            ChatFileHelper.purgeTransientExternalExports(context)
+            if (singleMsg != null && SovereignChunkCrypto.isViewOnceDescriptor(singleMsg.text)) {
+                val blobId = SovereignChunkCrypto.decodeDescriptor(singleMsg.text)?.blobId
+                    ?: SovereignChunkCrypto.parseBurnedViewOnceBlobId(singleMsg.text)
+                if (blobId.isNotBlank()) {
+                    ChatFileHelper.purgeViewOnceEphemeralForBlob(context, blobId)
+                }
+            }
+            if (!viewOncePath.isNullOrBlank()) {
+                ChatFileHelper.wipeAndDeleteFile(File(viewOncePath))
+                ChatFileHelper.purgeAllViewOnceEphemeral(context)
+            }
+        }
+        _uiState.update {
+            it.copy(
+                isMediaLightboxOpen = false,
+                activeSingleViewerMessage = null,
+                viewOnceLocalFilePath = null
+            )
+        }
+    }
+
+    // =========================================================================
+    // Asynchronous E2EE Voice Notes & In-App Sandboxed Audio Playback
+    // =========================================================================
+
+    fun startVoiceRecording(context: Context, locked: Boolean = false): Boolean {
+        if (_uiState.value.isBlocked) return false
+        secureAudioPlayer.stopAndWipe()
+        val started = voiceRecorder.start()
+        if (started) {
+            _uiState.update {
+                it.copy(
+                    isRecordingVoice = true,
+                    isRecordingLocked = locked,
+                    recordingDurationMs = 0L,
+                    recordingAmplitude = 0f
+                )
+            }
+        }
+        return started
+    }
+
+    fun setRecordingLocked(locked: Boolean) {
+        if (_uiState.value.isRecordingVoice) {
+            _uiState.update { it.copy(isRecordingLocked = locked) }
+        }
+    }
+
+    fun cancelVoiceRecording() {
+        voiceRecorder.cancelAndWipe()
+        _uiState.update {
+            it.copy(
+                isRecordingVoice = false,
+                isRecordingLocked = false,
+                recordingDurationMs = 0L,
+                recordingAmplitude = 0f
+            )
+        }
+    }
+
+    fun stopAndSendVoiceRecording(context: Context) {
+        val peerId = currentChat?.id ?: _uiState.value.peerId
+        if (!_uiState.value.isRecordingVoice || peerId.isBlank()) {
+            cancelVoiceRecording()
+            return
+        }
+
+        _uiState.update {
+            it.copy(
+                isRecordingVoice = false,
+                isRecordingLocked = false,
+                recordingDurationMs = 0L,
+                recordingAmplitude = 0f
+            )
+        }
+
+        viewModelScope.launch {
+            val recorded = voiceRecorder.stopAndBuild() ?: run {
+                _uiState.update {
+                    it.copy(
+                        activeFileError = FileTransferErrorMapper.buildUiError(
+                            reason = FileTransferFailureReason.EMPTY_OR_UNREADABLE,
+                            direction = TransferDirection.UPLOAD,
+                            fileName = "Voice note",
+                            mimeType = "audio/mp4"
+                        )
+                    )
+                }
+                return@launch
+            }
+            val now = System.currentTimeMillis()
+            val timeFormat = SimpleDateFormat("h:mm a", Locale.getDefault())
+            val currentTime = timeFormat.format(Date(now))
+            val tempId = "temp_${UUID.randomUUID()}"
+            val voiceFileName = ChatFileHelper.buildAnonymousFileName("pending", recorded.mimeType, now)
+
+            val optimisticMessage = ChatMessage(
+                id = tempId,
+                text = "[MEDIA:${recorded.mimeType}:pending:token:key:hash:$voiceFileName]",
+                senderName = "Me",
+                isFromMe = true,
+                timestamp = currentTime,
+                timestampMillis = now,
+                status = "SENDING",
+                isDelivered = false,
+                isRead = false,
+                isEncrypted = true
+            )
+            _uiState.update { it.copy(messages = it.messages + optimisticMessage) }
+
+            if (isUiTestMode(context)) {
+                SecureZeroizer.wipe(recorded.m4aBytes)
+                _uiState.update { state ->
+                    val updated = state.messages.map { msg ->
+                        if (msg.id == tempId) msg.copy(isDelivered = true, isRead = true, status = "READ") else msg
+                    }
+                    demoThreads[peerId] = updated
+                    state.copy(messages = updated)
+                }
+                return@launch
+            }
+
+            try {
+                val voicePlainBytesLen = recorded.m4aBytes.size.toLong()
+                val stagedFile = withContext(Dispatchers.IO) {
+                    ChatFileHelper.stageBytesToUploadFile(context, tempId, recorded.m4aBytes)
+                }
+                val session = StagedUploadSession(
+                    tempId = tempId,
+                    peerId = peerId,
+                    stagedFile = stagedFile,
+                    totalPlainBytes = voicePlainBytesLen,
+                    mimeType = recorded.mimeType,
+                    fileName = voiceFileName,
+                    durationMs = recorded.durationMs,
+                    waveformB64Url = recorded.waveformB64Url
+                )
+                resumableUploads[tempId] = session
+                launchUploadSession(context, session)
+            } catch (t: Throwable) {
+                val uiErr = FileTransferErrorMapper.fromThrowable(
+                    throwable = t,
+                    direction = TransferDirection.UPLOAD,
+                    fileName = voiceFileName,
+                    mimeType = recorded.mimeType
+                )
+                removeFailedUploadMessage(tempId)
+                _uiState.update { it.copy(activeFileError = uiErr) }
+            } finally {
+                SecureZeroizer.wipe(recorded.m4aBytes)
+            }
+        }
+    }
+
+    fun toggleAudioPlayback(context: Context, messageId: String, rawDescriptor: String) {
+        if (isUiTestMode(context)) {
+            if (_uiState.value.playingMessageId == messageId) {
+                val nowPlaying = !_uiState.value.isAudioPlaying
+                _uiState.update { it.copy(isAudioPlaying = nowPlaying) }
+                if (!nowPlaying) demoAudioJob?.cancel() else startDemoAudioTicker(messageId)
+                return
+            }
+            demoAudioJob?.cancel()
+            _uiState.update {
+                it.copy(
+                    playingMessageId = messageId,
+                    isAudioPlaying = true,
+                    audioPositionMs = 0L,
+                    audioDurationMs = 8_000L
+                )
+            }
+            startDemoAudioTicker(messageId)
+            return
+        }
+
+        if (_uiState.value.playingMessageId == messageId) {
+            secureAudioPlayer.togglePauseResume(messageId)
+            return
+        }
+
+        val parsed = SovereignChunkCrypto.decodeDescriptor(rawDescriptor) ?: return
+        val blobId = parsed.blobId
+        val fileName = parsed.fileName
+        val fallbackDurMs = parsed.envelope?.dur ?: 0L
+
+        val localFile = try {
+            ChatFileHelper.resolveExistingMediaCacheFile(context, blobId, fileName)
+        } catch (_: SecurityException) {
+            return
+        }
+
+        if (localFile != null) {
+            secureAudioPlayer.playFile(context, messageId, localFile, fallbackDurMs, scopeId = blobId)
+            return
+        }
+
+        if (_uiState.value.downloadingTicketIds.contains(blobId)) return
+        downloadAndOpenMedia(context, rawDescriptor) { downloadedFile, _ ->
+            secureAudioPlayer.playFile(context, messageId, downloadedFile, fallbackDurMs, scopeId = blobId)
+        }
+    }
+
+    private fun startDemoAudioTicker(messageId: String) {
+        demoAudioJob?.cancel()
+        demoAudioJob = viewModelScope.launch {
+            while (isActive) {
+                delay(150L)
+                val state = _uiState.value
+                if (state.playingMessageId != messageId || !state.isAudioPlaying) break
+                val step = (150f * state.audioPlaybackSpeed).toLong().coerceAtLeast(100L)
+                val nextPos = state.audioPositionMs + step
+                if (nextPos >= state.audioDurationMs) {
+                    _uiState.update { it.copy(isAudioPlaying = false, audioPositionMs = 0L, playingMessageId = null) }
+                    break
+                } else {
+                    _uiState.update { it.copy(audioPositionMs = nextPos) }
+                }
+            }
+        }
+    }
+
+    fun seekAudioPlayback(messageId: String, fraction: Float) {
+        if (_uiState.value.playingMessageId == messageId && _uiState.value.audioDurationMs > 0L && demoAudioJob != null) {
+            val targetPos = (_uiState.value.audioDurationMs * fraction.coerceIn(0f, 1f)).toLong()
+            _uiState.update { it.copy(audioPositionMs = targetPos) }
+            return
+        }
+        secureAudioPlayer.seekToFraction(messageId, fraction)
+    }
+
+    fun cycleAudioPlaybackSpeed() {
+        if (demoAudioJob != null && _uiState.value.playingMessageId != null) {
+            val nextSpeed = when {
+                _uiState.value.audioPlaybackSpeed < 1.2f -> 1.5f
+                _uiState.value.audioPlaybackSpeed < 1.8f -> 2.0f
+                else -> 1.0f
+            }
+            _uiState.update { it.copy(audioPlaybackSpeed = nextSpeed) }
+            return
+        }
+        secureAudioPlayer.cycleSpeed()
+    }
+
+    fun stopAudioPlayback() {
+        demoAudioJob?.cancel()
+        demoAudioJob = null
+        secureAudioPlayer.stopAndWipe()
+    }
+
+    override fun onCleared() {
+        demoAudioJob?.cancel()
+        clearConversationTransfers()
+        voiceRecorder.cancelAndWipe()
+        secureAudioPlayer.stopAndWipe()
+        super.onCleared()
+    }
+
+    private fun generateDynamicSafetyNumber(peerId: String): String {
+        return try {
+            val md = java.security.MessageDigest.getInstance("SHA-512")
+            val hash = md.digest(peerId.toByteArray(Charsets.UTF_8))
+            val numbers = hash.map { (it.toInt() and 0xFF) % 10 }
+            numbers.take(60).joinToString("").chunked(5).take(12).joinToString(" ")
+        } catch (_: Exception) {
+            "00000 00000 00000 00000 00000 00000 00000 00000 00000 00000 00000 00000"
+        }
+    }
+}
+
+internal object BatchMediaQueuePlanner {
+    const val MAX_BATCH_FILES = 10
+
+    data class BatchMergeResult<T>(
+        val items: List<T>,
+        val droppedOverflowCount: Int
+    )
+
+    fun validateFileBounds(knownSizeBytes: Long): String? {
+        return when {
+            knownSizeBytes == 0L -> "Cannot send empty file (0 B)"
+            knownSizeBytes > SovereignChunkCrypto.MAX_FILE_BYTES -> "Exceeds 100 MB encrypted limit"
+            else -> null
+        }
+    }
+
+    fun <T> mergePendingBatch(
+        existing: List<T>,
+        incoming: List<T>,
+        idSelector: (T) -> String,
+        maxItems: Int = MAX_BATCH_FILES
+    ): BatchMergeResult<T> {
+        val seenKeys = LinkedHashSet<String>()
+        val result = ArrayList<T>(minOf(existing.size + incoming.size, maxItems))
+        var overflow = 0
+
+        for (item in existing) {
+            val k = idSelector(item)
+            if (seenKeys.add(k) && result.size < maxItems) {
+                result.add(item)
+            }
+        }
+        for (item in incoming) {
+            val k = idSelector(item)
+            if (!seenKeys.add(k)) continue
+            if (result.size < maxItems) {
+                result.add(item)
+            } else {
+                overflow++
+            }
+        }
+        return BatchMergeResult(result, overflow)
+    }
+}

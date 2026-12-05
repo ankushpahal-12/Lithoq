@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Fail-Closed Release Network Security Config: zero cleartext traffic or localhost exceptions permitted -->
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+        <certificateTransparency enabled="true" />
+    </base-config>
+
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">api.lithoq.org</domain>
+        <certificateTransparency enabled="true" />
+    </domain-config>
+</network-security-config>

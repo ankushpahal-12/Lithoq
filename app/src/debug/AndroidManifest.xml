@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <application>
+        <activity android:name=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="http" android:host="10.0.2.2" android:pathPrefix="/api/v1/accounts/magic-verify" />
+                <data android:scheme="http" android:host="10.0.2.2" android:pathPrefix="/api/v1/auth/magic-login" />
+                <data android:scheme="http" android:host="10.0.2.2" android:pathPrefix="/api/v1/auth/emergency-revoke" />
+                <data android:scheme="http" android:host="10.0.2.2" android:pathPrefix="/api/v1/auth/panic-lock" />
+                <data android:scheme="http" android:host="localhost" android:pathPrefix="/api/v1/accounts/magic-verify" />
+                <data android:scheme="http" android:host="localhost" android:pathPrefix="/api/v1/auth/magic-login" />
+                <data android:scheme="http" android:host="localhost" android:pathPrefix="/api/v1/auth/emergency-revoke" />
+                <data android:scheme="http" android:host="localhost" android:pathPrefix="/api/v1/auth/panic-lock" />
+                <data android:scheme="http" android:host="127.0.0.1" android:pathPrefix="/api/v1/accounts/magic-verify" />
+                <data android:scheme="http" android:host="127.0.0.1" android:pathPrefix="/api/v1/auth/magic-login" />
+                <data android:scheme="http" android:host="127.0.0.1" android:pathPrefix="/api/v1/auth/emergency-revoke" />
+                <data android:scheme="http" android:host="127.0.0.1" android:pathPrefix="/api/v1/auth/panic-lock" />
+            </intent-filter>
+        </activity>
+    </application>
+
+</manifest>

@@ -1,0 +1,601 @@
+package app.platform.client
+
+import android.Manifest
+import android.content.Intent
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.fragment.app.FragmentActivity
+import app.platform.client.core.database.security.HardwareBiometricUnlocker
+import app.platform.client.core.database.security.UnifiedDatabaseKeyManager
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Security
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import app.platform.client.core.crypto.AvatarSyncManager
+import app.platform.client.core.crypto.prekey.PrekeyReplenishmentManager
+import app.platform.client.core.diagnostics.GlobalFaultHandler
+import app.platform.client.core.network.NetworkEnvironmentConfig
+import app.platform.client.core.network.NetworkModule
+import app.platform.client.core.session.SessionManager
+import app.platform.client.core.network.interceptor.SovereignCertificatePinner
+import app.platform.client.core.network.model.NetworkResult
+import app.platform.client.core.network.monitor.NetworkStatus
+import app.platform.client.core.network.monitor.isOffline
+import app.platform.client.core.network.security.BuildFailClosedGuard
+import app.platform.client.core.network.security.DeepLinkAction
+import app.platform.client.core.network.security.DeepLinkSecurityValidator
+import app.platform.client.core.network.transport.CensorshipResilientTransportManager
+import app.platform.client.core.notifications.PushNotificationCoordinator
+import app.platform.client.core.notifications.SovereignNotificationChannels
+import app.platform.client.core.security.database.EncryptedDatabaseManager
+import app.platform.client.core.security.privacy.DisplayPrivacyShield
+import app.platform.client.core.security.sim.SimBindingManager
+import app.platform.client.core.security.suicide.BannedDeviceManager
+import app.platform.client.core.security.suicide.DuressSecurityManager
+import app.platform.client.core.security.suicide.SuicideWiper
+import app.platform.client.repository.AccountRepository
+import app.platform.client.ui.screens.chat.components.ChatFileHelper
+import kotlinx.coroutines.launch
+import app.platform.client.ui.screens.components.BanDeviceModal
+import app.platform.client.ui.screens.components.PinUnlockOverlay
+import app.platform.client.ui.screens.components.SimLockScreen
+import app.platform.client.ui.screens.chat.components.NetworkLostBottomSheet
+import app.platform.client.ui.screens.login.LoginScreen
+import app.platform.client.ui.screens.registeration.CreateAccountScreen
+import app.platform.client.ui.screens.MainScreen
+import app.platform.client.ui.screens.WelcomeScreen
+import app.platform.client.ui.screens.restore.RestoreScreen
+import app.platform.client.ui.screens.settings.components.CorrelatedFaultBottomSheet
+import app.platform.client.ui.screens.settings.components.SettingsBottomSheet
+import app.platform.client.ui.theme.LithoqMetrics
+import app.platform.client.ui.theme.LithoqMotion
+import app.platform.client.ui.theme.LithoqTheme
+
+enum class AppDestination {
+    WELCOME,
+    LOGIN,
+    CREATE_ACCOUNT,
+    RESTORE_ACCOUNT,
+    MAIN
+}
+
+class MainActivity : FragmentActivity() {
+
+    private var pendingDeepLinkUri by mutableStateOf<android.net.Uri?>(null)
+    private var pendingNotificationChatId by mutableStateOf<String?>(null)
+
+    override fun onDestroy() {
+        SimBindingManager.stopMonitoring(applicationContext)
+        super.onDestroy()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        intent.data?.let { pendingDeepLinkUri = it }
+        intent.getStringExtra(SovereignNotificationChannels.EXTRA_OPEN_CONVERSATION_ID)
+            ?.takeIf { it.isNotBlank() }
+            ?.let { pendingNotificationChatId = it }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        if (savedInstanceState == null) {
+            pendingDeepLinkUri = intent?.data
+            pendingNotificationChatId = intent
+                ?.getStringExtra(SovereignNotificationChannels.EXTRA_OPEN_CONVERSATION_ID)
+                ?.takeIf { it.isNotBlank() }
+        }
+
+        // Install process-wide uncaught exception handler & replay any prior fatal crash safely
+        GlobalFaultHandler.install(application)
+
+        // Enforce fail-closed debug bypass lockouts in Release builds before opening storage/network
+        BuildFailClosedGuard.lockDebugBypassesInRelease()
+
+        // Initialize Silicon Display, Network & Memory Defenses
+        DisplayPrivacyShield.initialize(application)
+        DisplayPrivacyShield.secureWindow(this)
+        NetworkModule.initialize(application)
+        SimBindingManager.startMonitoring(applicationContext)
+        try {
+            EncryptedDatabaseManager.initialize(application)
+        } catch (_: Exception) {}
+
+        setContent {
+            LithoqTheme {
+                val isBanned by BannedDeviceManager.isBanned.collectAsState()
+
+                if (isBanned) {
+                    BanDeviceModal(
+                        onExitApp = {
+                            SuicideWiper.terminateProcess()
+                        }
+                    )
+                } else {
+                    val networkStatus by NetworkModule.getNetworkStatus(this@MainActivity)
+                        .collectAsState(initial = NetworkStatus.Connected(isMetered = false, hasInternet = true, isVpn = false))
+
+                    val isOffline = networkStatus.isOffline
+
+                    var currentDestination by rememberSaveable { mutableStateOf(AppDestination.WELCOME) }
+                    var isAppUnlocked by rememberSaveable {
+                        mutableStateOf(!DuressSecurityManager.isAppLockEnabled(this@MainActivity))
+                    }
+                    var decoyReloadNonce by remember { mutableIntStateOf(0) }
+                    var magicVerifyToken by rememberSaveable { mutableStateOf<String?>(null) }
+                    var magicLoginToken by rememberSaveable { mutableStateOf<String?>(null) }
+                    var emergencyDialogTitle by remember { mutableStateOf<String?>(null) }
+                    var emergencyDialogMessage by remember { mutableStateOf<String?>(null) }
+                    val accountRepository = remember { AccountRepository() }
+                    val coroutineScope = rememberCoroutineScope()
+                    var notificationPermissionPrompted by rememberSaveable { mutableStateOf(false) }
+                    val simPermissionLauncher = rememberLauncherForActivityResult(
+                        contract = ActivityResultContracts.RequestMultiplePermissions()
+                    ) { _ ->
+                        SimBindingManager.recheckNow(this@MainActivity)
+                    }
+                    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+                        contract = ActivityResultContracts.RequestPermission()
+                    ) { _ ->
+                        PushNotificationCoordinator.initializeAndSync(this@MainActivity)
+                        val sm = SessionManager.getInstance(this@MainActivity)
+                        val isDemo = NetworkEnvironmentConfig.isDebugBuild &&
+                            (sm.getAccountId() == "TEST-8842-DEM9" || sm.getAccessToken()?.startsWith("test_") == true)
+                        if (!isDemo &&
+                            !SimBindingManager.hasPhoneStatePermission(this@MainActivity) &&
+                            !SimBindingManager.hasPromptedStartupPermission(this@MainActivity)
+                        ) {
+                            SimBindingManager.markStartupPermissionPrompted(this@MainActivity)
+                            simPermissionLauncher.launch(SimBindingManager.getRequiredRuntimePermissions())
+                        }
+                    }
+
+                    LaunchedEffect(currentDestination) {
+                        if (currentDestination == AppDestination.MAIN) {
+                            CensorshipResilientTransportManager.triggerSilentBridgeSync(this@MainActivity)
+                            PushNotificationCoordinator.initializeAndSync(this@MainActivity)
+                            SimBindingManager.recheckNow(this@MainActivity)
+                            val sm = SessionManager.getInstance(this@MainActivity)
+                            val isDemo = NetworkEnvironmentConfig.isDebugBuild &&
+                                (sm.getAccountId() == "TEST-8842-DEM9" || sm.getAccessToken()?.startsWith("test_") == true)
+                            if (!notificationPermissionPrompted &&
+                                Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                !SovereignNotificationChannels.hasPostNotificationsPermission(this@MainActivity)
+                            ) {
+                                notificationPermissionPrompted = true
+                                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            } else if (!isDemo &&
+                                !SimBindingManager.hasPhoneStatePermission(this@MainActivity) &&
+                                !SimBindingManager.hasPromptedStartupPermission(this@MainActivity)
+                            ) {
+                                SimBindingManager.markStartupPermissionPrompted(this@MainActivity)
+                                simPermissionLauncher.launch(SimBindingManager.getRequiredRuntimePermissions())
+                            }
+                        }
+                    }
+
+                    LaunchedEffect(Unit) {
+                        PushNotificationCoordinator.sessionTerminationSignals.collect { signal ->
+                            isAppUnlocked = true
+                            currentDestination = AppDestination.WELCOME
+                            emergencyDialogTitle = if (signal.wipedStorage) {
+                                "Emergency Wipe Executed"
+                            } else {
+                                "Device Session Revoked"
+                            }
+                            emergencyDialogMessage = signal.reason
+                        }
+                    }
+
+                    DisposableEffect(this@MainActivity) {
+                        val observer = LifecycleEventObserver { _, event ->
+                            when (event) {
+                                Lifecycle.Event.ON_RESUME -> {
+                                    ChatFileHelper.purgeTransientExternalExports(this@MainActivity)
+                                    if (currentDestination == AppDestination.MAIN && isAppUnlocked) {
+                                        PrekeyReplenishmentManager.triggerPassiveSync(this@MainActivity)
+                                        AvatarSyncManager.triggerPassiveSync(this@MainActivity)
+                                        SimBindingManager.checkAndSyncOnResume(this@MainActivity)
+                                    }
+                                }
+                                Lifecycle.Event.ON_STOP -> {
+                                    PushNotificationCoordinator.setActiveConversation(this@MainActivity, null)
+                                    if (currentDestination == AppDestination.MAIN &&
+                                        DuressSecurityManager.isAppLockEnabled(this@MainActivity)
+                                    ) {
+                                        isAppUnlocked = false
+                                    }
+                                }
+                                else -> {}
+                            }
+                        }
+                        this@MainActivity.lifecycle.addObserver(observer)
+                        onDispose { this@MainActivity.lifecycle.removeObserver(observer) }
+                    }
+
+                    LaunchedEffect(pendingDeepLinkUri) {
+                        val uri = pendingDeepLinkUri ?: return@LaunchedEffect
+                        pendingDeepLinkUri = null
+                        val configuredHost = try {
+                            java.net.URI(NetworkModule.baseUrl).host?.takeIf { it.isNotBlank() }
+                        } catch (_: Exception) {
+                            null
+                        }
+                        val appLinkHost = try {
+                            getString(R.string.lithoq_app_link_host).trim().takeIf { it.isNotBlank() }
+                        } catch (_: Throwable) {
+                            null
+                        }
+                        val allowedHosts = listOfNotNull(appLinkHost, configuredHost)
+                            .ifEmpty { listOf(SovereignCertificatePinner.DEFAULT_PRODUCTION_DOMAIN) }
+                        val validated = allowedHosts.firstNotNullOfOrNull { hostCandidate ->
+                            DeepLinkSecurityValidator.parseAndValidate(
+                                rawUri = uri.toString(),
+                                allowedProductionHost = hostCandidate,
+                                isDebugBuild = NetworkEnvironmentConfig.isDebugBuild
+                            )
+                        } ?: return@LaunchedEffect
+                        val token = validated.token
+
+                        when (validated.action) {
+                            DeepLinkAction.MAGIC_VERIFY -> {
+                                magicVerifyToken = token
+                                currentDestination = AppDestination.CREATE_ACCOUNT
+                            }
+                            DeepLinkAction.MAGIC_LOGIN -> {
+                                magicLoginToken = token
+                                currentDestination = AppDestination.LOGIN
+                            }
+                            DeepLinkAction.EMERGENCY_REVOKE -> {
+                                coroutineScope.launch {
+                                    when (val res = accountRepository.executeEmergencyRevokeToken(this@MainActivity, token)) {
+                                        is NetworkResult.Success -> {
+                                            emergencyDialogTitle = "Device Session Revoked"
+                                            emergencyDialogMessage = res.data.message.ifBlank {
+                                                "The unrecognized device session was immediately terminated."
+                                            }
+                                        }
+                                        is NetworkResult.Failure -> {
+                                            emergencyDialogTitle = "Emergency Revoke Failed"
+                                            emergencyDialogMessage = res.message
+                                        }
+                                    }
+                                }
+                            }
+                            DeepLinkAction.PANIC_LOCK -> {
+                                coroutineScope.launch {
+                                    when (val res = accountRepository.executeEmergencyPanicLockToken(this@MainActivity, token)) {
+                                        is NetworkResult.Success -> {
+                                            currentDestination = AppDestination.WELCOME
+                                            emergencyDialogTitle = "Emergency Panic Lock Activated"
+                                            emergencyDialogMessage = listOfNotNull(
+                                                res.data.message.takeIf { it.isNotBlank() },
+                                                res.data.unlockInstructions?.takeIf { it.isNotBlank() }
+                                            ).joinToString("\n\n")
+                                        }
+                                        is NetworkResult.Failure -> {
+                                            emergencyDialogTitle = "Panic Lock Failed"
+                                            emergencyDialogMessage = res.message
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    AnimatedContent(
+                        targetState = currentDestination,
+                        transitionSpec = {
+                            val isForward = targetState != AppDestination.WELCOME &&
+                                (initialState == AppDestination.WELCOME || targetState.ordinal >= initialState.ordinal)
+                            LithoqMotion.sharedAxisX(isForward = isForward)
+                        },
+                        label = "AppNavigation"
+                    ) { destination ->
+                    when (destination) {
+                        AppDestination.WELCOME -> {
+                            WelcomeScreen(
+                                onLoginClick = { currentDestination = AppDestination.LOGIN },
+                                onRegisterClick = { currentDestination = AppDestination.CREATE_ACCOUNT },
+                                onRestoreClick = { currentDestination = AppDestination.RESTORE_ACCOUNT }
+                            )
+                        }
+
+                        AppDestination.LOGIN -> {
+                            LoginScreen(
+                                initialMagicLoginToken = magicLoginToken,
+                                onBackClick = {
+                                    magicLoginToken = null
+                                    currentDestination = AppDestination.WELCOME
+                                },
+                                onNavigateToRegister = {
+                                    magicLoginToken = null
+                                    currentDestination = AppDestination.CREATE_ACCOUNT
+                                },
+                                onNavigateToRestore = {
+                                    magicLoginToken = null
+                                    currentDestination = AppDestination.RESTORE_ACCOUNT
+                                },
+                                onLoginSuccess = {
+                                    magicLoginToken = null
+                                    currentDestination = AppDestination.MAIN
+                                }
+                            )
+                        }
+
+                        AppDestination.CREATE_ACCOUNT -> {
+                            CreateAccountScreen(
+                                initialMagicVerifyToken = magicVerifyToken,
+                                onRegistrationSuccess = {
+                                    magicVerifyToken = null
+                                    currentDestination = AppDestination.MAIN
+                                },
+                                onBackClick = {
+                                    magicVerifyToken = null
+                                    currentDestination = AppDestination.WELCOME
+                                }
+                            )
+                        }
+
+                        AppDestination.RESTORE_ACCOUNT -> {
+                            RestoreScreen(
+                                onRestoreSuccess = { currentDestination = AppDestination.MAIN },
+                                onBackClick = { currentDestination = AppDestination.WELCOME },
+                                onNavigateToRegister = { currentDestination = AppDestination.CREATE_ACCOUNT }
+                            )
+                        }
+
+                        AppDestination.MAIN -> {
+                            if (!isAppUnlocked && DuressSecurityManager.isAppLockEnabled(this@MainActivity)) {
+                                PinUnlockOverlay(
+                                    onUnlocked = { duressTriggered ->
+                                        isAppUnlocked = true
+                                        if (duressTriggered) {
+                                            decoyReloadNonce++
+                                        }
+                                    }
+                                )
+                            } else {
+                                key(decoyReloadNonce) {
+                                    MainScreen(
+                                        pendingOpenConversationId = pendingNotificationChatId,
+                                        onConsumePendingConversationId = { pendingNotificationChatId = null },
+                                        onLogoutClick = {
+                                            isAppUnlocked = true
+                                            currentDestination = AppDestination.WELCOME
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                    SettingsBottomSheet(
+                        isOpen = emergencyDialogTitle != null && emergencyDialogMessage != null,
+                        onDismiss = {
+                            emergencyDialogTitle = null
+                            emergencyDialogMessage = null
+                        },
+                        title = emergencyDialogTitle.orEmpty(),
+                        icon = Icons.Default.Security,
+                        iconTint = Color(0xFFDC2626),
+                        iconBgColor = Color(0xFFFEF2F2)
+                    ) {
+                        Text(
+                            text = emergencyDialogMessage.orEmpty(),
+                            color = Color(0xFF475569),
+                            fontSize = 13.sp,
+                            lineHeight = 19.sp
+                        )
+                        Button(
+                            onClick = {
+                                emergencyDialogTitle = null
+                                emergencyDialogMessage = null
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = LithoqMetrics.buttonMinHeight),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1E758C))
+                        ) {
+                            Text("OK", color = Color.White, fontWeight = FontWeight.Bold)
+                        }
+                    }
+
+                    // Global Sovereign Network Lost Half-Sheet Overlay
+                    NetworkLostBottomSheet(
+                        isOpen = isOffline
+                    )
+
+                    // Global Correlated Fault Bottom-to-Up Overlay (crashes, background faults & HTTP 5xx)
+                    val activeCorrelatedFault by GlobalFaultHandler.activeAlertFault.collectAsState()
+                    CorrelatedFaultBottomSheet(
+                        fault = activeCorrelatedFault,
+                        onDismiss = { GlobalFaultHandler.dismissActiveAlert() }
+                    )
+
+                    // Full-Screen Hard SIM-Ejection & SIM-Swap Gate (Google Pay / Paytm pattern)
+                    val simHardLock by SimBindingManager.hardLockState.collectAsState()
+                    var simAuthorizePin by remember { mutableStateOf("") }
+                    var simPinVisible by remember { mutableStateOf(false) }
+                    var isRebindingSim by remember { mutableStateOf(false) }
+                    var simLockError by remember { mutableStateOf<String?>(null) }
+                    val activeSimLock = simHardLock
+                    if (activeSimLock != null && currentDestination == AppDestination.MAIN) {
+                        SimLockScreen(
+                            lockState = activeSimLock,
+                            isBusy = isRebindingSim,
+                            pinInput = simAuthorizePin,
+                            isPinVisible = simPinVisible,
+                            errorMessage = simLockError,
+                            onPinChange = { updated ->
+                                simAuthorizePin = updated
+                                simLockError = null
+                            },
+                            onTogglePinVisibility = { simPinVisible = !simPinVisible },
+                            onRecheckSimClick = {
+                                isRebindingSim = true
+                                simLockError = null
+                                coroutineScope.launch {
+                                    val stillLocked = SimBindingManager.recheckNow(this@MainActivity)
+                                    val serverRes = accountRepository.verifySimBindingWithServer(this@MainActivity)
+                                    isRebindingSim = false
+                                    if (stillLocked != null && serverRes is NetworkResult.Failure) {
+                                        simLockError = serverRes.message
+                                    } else if (SimBindingManager.hardLockState.value != null) {
+                                        simLockError = "Bound SIM is still absent or mismatched."
+                                    }
+                                }
+                            },
+                            onGrantPermissionClick = {
+                                simPermissionLauncher.launch(SimBindingManager.getRequiredRuntimePermissions())
+                            },
+                            onAuthorizeNewSimClick = {
+                                if (simAuthorizePin.length < 6) {
+                                    simLockError = "Enter your 8-digit Sovereign PIN."
+                                } else {
+                                    isRebindingSim = true
+                                    simLockError = null
+                                    coroutineScope.launch {
+                                        when (val res = accountRepository.rebindSimWithPin(this@MainActivity, simAuthorizePin)) {
+                                            is NetworkResult.Success -> {
+                                                simAuthorizePin = ""
+                                                isRebindingSim = false
+                                            }
+                                            is NetworkResult.Failure -> {
+                                                simLockError = res.message
+                                                isRebindingSim = false
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            onLockAndLogoutClick = {
+                                if (!isRebindingSim) {
+                                    isRebindingSim = true
+                                    coroutineScope.launch {
+                                        accountRepository.triggerPanicLock(
+                                            context = this@MainActivity,
+                                            sovereignPin = simAuthorizePin.takeIf { it.isNotBlank() },
+                                            wipeLocalData = false
+                                        )
+                                        accountRepository.logout(this@MainActivity)
+                                        simAuthorizePin = ""
+                                        isRebindingSim = false
+                                        isAppUnlocked = true
+                                        currentDestination = AppDestination.WELCOME
+                                    }
+                                }
+                            }
+                        )
+                    }
+
+                    // StrongBox / TEE Hardware User-Auth Unlock Gate when 300s KeyStore window expires
+                    val hardwareAuthRequired by UnifiedDatabaseKeyManager.authenticationRequired.collectAsState()
+                    var hwAuthError by remember { mutableStateOf<String?>(null) }
+                    LaunchedEffect(hardwareAuthRequired) {
+                        if (hardwareAuthRequired) {
+                            hwAuthError = null
+                            HardwareBiometricUnlocker.requestUnlock(
+                                activity = this@MainActivity,
+                                onUnlocked = {
+                                    decoyReloadNonce++
+                                },
+                                onFailedOrCanceled = { msg ->
+                                    hwAuthError = msg
+                                }
+                            )
+                        }
+                    }
+                    if (hardwareAuthRequired) {
+                        androidx.compose.material3.Surface(
+                            modifier = Modifier.fillMaxSize(),
+                            color = Color(0xF5F8FAFC)
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(32.dp),
+                                verticalArrangement = Arrangement.Center,
+                                horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally
+                            ) {
+                                androidx.compose.material3.Icon(
+                                    imageVector = Icons.Default.Security,
+                                    contentDescription = "Hardware Custody Locked",
+                                    tint = Color(0xFF1E758C),
+                                    modifier = Modifier.size(56.dp)
+                                )
+                                Spacer(modifier = Modifier.height(16.dp))
+                                Text(
+                                    text = "Hardware Key Custody Locked",
+                                    fontSize = 20.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = Color(0xFF0F172A)
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Text(
+                                    text = hwAuthError
+                                        ?: "Verify your biometrics or device PIN to unlock encrypted storage.",
+                                    fontSize = 13.sp,
+                                    color = Color(0xFF475569),
+                                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                                )
+                                Spacer(modifier = Modifier.height(24.dp))
+                                Button(
+                                    onClick = {
+                                        hwAuthError = null
+                                        HardwareBiometricUnlocker.requestUnlock(
+                                            activity = this@MainActivity,
+                                            onUnlocked = { decoyReloadNonce++ },
+                                            onFailedOrCanceled = { msg -> hwAuthError = msg }
+                                        )
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = LithoqMetrics.buttonMinHeight),
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1E758C))
+                                ) {
+                                    Text("Unlock Storage", color = Color.White, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

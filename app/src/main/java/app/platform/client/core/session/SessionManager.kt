@@ -1,0 +1,233 @@
+package app.platform.client.core.session
+
+import android.content.Context
+import android.content.SharedPreferences
+import app.platform.client.core.network.api.AuthSessionResponse
+import app.platform.client.core.network.dpop.DPoPProofSigner
+import app.platform.client.core.network.interceptor.AuthTokenInterceptor
+import app.platform.client.core.security.storage.FailClosedEncryptedPrefs
+import java.util.UUID
+
+/**
+ * Silicon Hardware-Secured Session & Identity Credentials Manager.
+ *
+ * Implements AuthTokenInterceptor.TokenProvider:
+ * 1. Backed by AndroidX EncryptedSharedPreferences (AES-256-GCM + MasterKey).
+ * 2. Manages persistent hardware deviceId (UUIDv4) required by MobilePlatformGuardFilter.
+ * 3. Handles access token retrieval, refresh token storage, and session invalidation.
+ */
+class SessionManager private constructor(
+    private val context: Context
+) : AuthTokenInterceptor.TokenProvider {
+
+    companion object {
+        private const val PREFS_FILE = "lithoq_sovereign_session"
+        private const val KEY_ACCESS_TOKEN = "access_token"
+        private const val KEY_REFRESH_TOKEN = "refresh_token"
+        private const val KEY_ACCOUNT_ID = "account_id"
+        private const val KEY_USERNAME = "username"
+        private const val KEY_DEVICE_ID = "device_id"
+        private const val KEY_SESSION_ID = "session_id"
+        private const val LEGACY_KEY_RECOVERY_PIN = "recovery_pin"
+        private const val KEY_EXPIRES_AT = "expires_at"
+        private const val KEY_DISPLAY_NAME = "display_name"
+        private const val KEY_PRIMARY_CONTACT = "primary_contact"
+        private const val KEY_RECOVERY_EMAIL = "recovery_email"
+        private const val KEY_WATCHDOG_HOURS = "watchdog_hours"
+        private const val KEY_REACTIVATED_NOTICE = "reactivated_notice"
+        private const val KEY_PENDING_CONTINUITY_UPLOAD = "pending_continuity_upload"
+
+        @Volatile
+        private var instance: SessionManager? = null
+
+        fun getInstance(context: Context): SessionManager {
+            val appCtx = context.applicationContext ?: context
+            DPoPProofSigner.bindApplicationContext(appCtx)
+            return instance ?: synchronized(this) {
+                instance ?: SessionManager(appCtx).also { instance = it }
+            }
+        }
+
+        internal fun createForTesting(context: Context): SessionManager =
+            SessionManager(context.applicationContext ?: context)
+    }
+
+    private val prefs: SharedPreferences by lazy {
+        FailClosedEncryptedPrefs.open(context, PREFS_FILE).also { opened ->
+            // Purge any legacy recovery PIN saved by earlier client versions.
+            try {
+                if (opened.contains(LEGACY_KEY_RECOVERY_PIN)) {
+                    opened.edit()?.remove(LEGACY_KEY_RECOVERY_PIN)?.apply()
+                }
+            } catch (_: Exception) {
+                // Safe no-op on mock SharedPreferences instances.
+            }
+        }
+    }
+
+    private inline fun <T> withSecurePrefs(fallback: T, block: (SharedPreferences) -> T): T {
+        val securePrefs = prefs
+        return try {
+            block(securePrefs)
+        } catch (se: SecurityException) {
+            throw se
+        } catch (_: Exception) {
+            fallback
+        }
+    }
+
+    /**
+     * Gets or generates a stable hardware device identifier (UUIDv4).
+     */
+    fun getDeviceId(): String {
+        val securePrefs = prefs
+        var deviceId: String? = withSecurePrefs(null) { it.getString(KEY_DEVICE_ID, null) }
+        if (deviceId.isNullOrBlank()) {
+            deviceId = UUID.randomUUID().toString()
+            withSecurePrefs(Unit) {
+                it.edit()?.putString(KEY_DEVICE_ID, deviceId)?.apply()
+            }
+        }
+        return deviceId
+    }
+
+    /**
+     * Persists the newly authenticated session from backend.
+     * Note: Recovery / Sovereign PINs are never persisted to disk and stay in transient RAM only.
+     */
+    fun saveSession(session: AuthSessionResponse) {
+        val securePrefs = prefs
+        try {
+            val editor = securePrefs.edit() ?: return
+            editor.putString(KEY_ACCESS_TOKEN, session.accessToken)
+            editor.putString(KEY_REFRESH_TOKEN, session.refreshToken)
+            editor.putString(KEY_ACCOUNT_ID, session.accountId)
+            editor.putString(KEY_USERNAME, session.username)
+            editor.putString(KEY_SESSION_ID, session.sessionId)
+            editor.putString(KEY_EXPIRES_AT, session.expiresAt)
+            editor.remove(LEGACY_KEY_RECOVERY_PIN)
+            editor.apply()
+        } catch (se: SecurityException) {
+            throw se
+        } catch (_: Exception) {
+            // ignore in preview/mock
+        }
+    }
+
+    override fun getAccessToken(): String? {
+        return withSecurePrefs(null) { it.getString(KEY_ACCESS_TOKEN, null) }
+    }
+
+    fun getRefreshToken(): String? {
+        return withSecurePrefs(null) { it.getString(KEY_REFRESH_TOKEN, null) }
+    }
+
+    fun getAccountId(): String? {
+        return withSecurePrefs(null) { it.getString(KEY_ACCOUNT_ID, null) }
+    }
+
+    fun getUsername(): String? {
+        return withSecurePrefs(null) { it.getString(KEY_USERNAME, null) }
+    }
+
+    fun getSessionId(): String? {
+        return withSecurePrefs(null) { it.getString(KEY_SESSION_ID, null) }
+    }
+
+    fun getExpiresAt(): String? {
+        return withSecurePrefs(null) { it.getString(KEY_EXPIRES_AT, null) }
+    }
+
+    fun saveDisplayName(displayName: String) {
+        withSecurePrefs(Unit) { it.edit()?.putString(KEY_DISPLAY_NAME, displayName)?.apply() }
+    }
+
+    fun getDisplayName(): String? {
+        return withSecurePrefs(null) { it.getString(KEY_DISPLAY_NAME, null) }
+    }
+
+    fun savePrimaryContact(contact: String?) {
+        withSecurePrefs(Unit) {
+            val editor = it.edit() ?: return@withSecurePrefs
+            if (contact.isNullOrBlank()) editor.remove(KEY_PRIMARY_CONTACT) else editor.putString(KEY_PRIMARY_CONTACT, contact)
+            editor.apply()
+        }
+    }
+
+    fun getPrimaryContact(): String? {
+        return withSecurePrefs(null) { it.getString(KEY_PRIMARY_CONTACT, null) }
+    }
+
+    fun saveRecoveryEmail(email: String?) {
+        withSecurePrefs(Unit) {
+            val editor = it.edit() ?: return@withSecurePrefs
+            if (email.isNullOrBlank()) editor.remove(KEY_RECOVERY_EMAIL) else editor.putString(KEY_RECOVERY_EMAIL, email)
+            editor.apply()
+        }
+    }
+
+    fun getRecoveryEmail(): String? {
+        return withSecurePrefs(null) { it.getString(KEY_RECOVERY_EMAIL, null) }
+    }
+
+    fun saveWatchdogHours(hours: Int) {
+        withSecurePrefs(Unit) { it.edit()?.putInt(KEY_WATCHDOG_HOURS, hours)?.apply() }
+    }
+
+    fun getWatchdogHours(defaultValue: Int = 168): Int {
+        return withSecurePrefs(defaultValue) { it.getInt(KEY_WATCHDOG_HOURS, defaultValue) }
+    }
+
+    fun setReactivatedNotice(pending: Boolean) {
+        withSecurePrefs(Unit) { it.edit()?.putBoolean(KEY_REACTIVATED_NOTICE, pending)?.apply() }
+    }
+
+    fun consumeReactivatedNotice(): Boolean {
+        return withSecurePrefs(false) {
+            val pending = it.getBoolean(KEY_REACTIVATED_NOTICE, false)
+            if (pending) {
+                it.edit()?.remove(KEY_REACTIVATED_NOTICE)?.apply()
+            }
+            pending
+        }
+    }
+
+    fun isLoggedIn(): Boolean {
+        return !getAccessToken().isNullOrBlank() && !getAccountId().isNullOrBlank()
+    }
+
+    fun setPendingContinuityUpload(pending: Boolean) {
+        withSecurePrefs(Unit) { it.edit()?.putBoolean(KEY_PENDING_CONTINUITY_UPLOAD, pending)?.apply() }
+    }
+
+    fun isPendingContinuityUpload(): Boolean {
+        return withSecurePrefs(false) { it.getBoolean(KEY_PENDING_CONTINUITY_UPLOAD, false) }
+    }
+
+    /**
+     * Wipes session tokens on logout or security purge.
+     */
+    fun clearSession() {
+        val securePrefs = prefs
+        try {
+            val savedDeviceId = try { securePrefs.getString(KEY_DEVICE_ID, null) } catch (_: Exception) { null }
+            val editor = securePrefs.edit()
+            editor?.clear()
+            editor?.apply()
+            if (!savedDeviceId.isNullOrBlank()) {
+                val restoreEditor = securePrefs.edit()
+                restoreEditor?.putString(KEY_DEVICE_ID, savedDeviceId)
+                restoreEditor?.apply()
+            }
+            DPoPProofSigner.onSessionCleared(context)
+        } catch (se: SecurityException) {
+            throw se
+        } catch (_: Exception) {
+            // ignore in preview/mock
+        }
+    }
+
+    fun onSessionExpired() {
+        clearSession()
+    }
+}

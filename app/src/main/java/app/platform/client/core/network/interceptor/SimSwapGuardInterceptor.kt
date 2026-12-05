@@ -1,0 +1,93 @@
+package app.platform.client.core.network.interceptor
+
+import android.content.Context
+import app.platform.client.core.security.sim.SimBindingManager
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.Interceptor
+import okhttp3.Response
+import java.io.IOException
+
+/**
+ * Hardware/Carrier SIM-Ejection & SIM-Swap Circuit Breaker Interceptor.
+ *
+ * 1. Fail-closed outbound gate: when a bound account's SIM has been ejected or swapped,
+ *    blocks all regular app/messaging/media traffic while keeping SIM-verify, PIN rebind,
+ *    logout, emergency panic-lock, and recovery endpoints reachable.
+ * 2. Intercepts HTTP 403 responses carrying error/code = "SIM_SWAP_DETECTED" or "SIM_EJECTED"
+ *    and engages the full-screen SIM lock immediately.
+ */
+class SimSwapGuardInterceptor(
+    private val context: Context
+) : Interceptor {
+
+    companion object {
+        private val ALLOWLISTED_PATHS = setOf(
+            "/api/v1/auth/sim-binding",
+            "/api/v1/auth/sim-binding/verify",
+            "/api/v1/auth/sim-binding/rebind",
+            "/api/v1/auth/sim-binding/policy",
+            "/api/v1/auth/logout",
+            "/api/v1/auth/panic-lock",
+            "/api/v1/auth/lockout-account",
+            "/api/v1/auth/remote-wipe",
+            "/api/v1/auth/sovereign-challenge",
+            "/api/v1/auth/sovereign-login"
+        )
+
+        private fun isAllowlistedDuringSimLock(path: String): Boolean {
+            if (path in ALLOWLISTED_PATHS) return true
+            if (path.startsWith("/api/v1/auth/recovery/")) return true
+            if (path.startsWith("/api/v1/accounts") && !path.startsWith("/api/v1/accounts/me/contacts") && path != "/api/v1/accounts/me") {
+                return true
+            }
+            return false
+        }
+    }
+
+    override fun intercept(chain: Interceptor.Chain): Response {
+        val request = chain.request()
+        val path = request.url.encodedPath
+
+        if (!isAllowlistedDuringSimLock(path) && SimBindingManager.isSessionHardLocked(context)) {
+            throw IOException("SIM_EJECTED_LOCK: App network halted until bound SIM is reinserted or re-authorized.")
+        }
+
+        val response = chain.proceed(request)
+
+        if (response.code == 403) {
+            val peekedBody = try {
+                response.peekBody(2048).string()
+            } catch (_: Exception) {
+                ""
+            }
+
+            if (peekedBody.contains("SIM_SWAP_DETECTED", ignoreCase = false) ||
+                peekedBody.contains("SIM_EJECTED", ignoreCase = false)
+            ) {
+                val parsed = try {
+                    Json.parseToJsonElement(peekedBody).jsonObject
+                } catch (_: Exception) {
+                    null
+                }
+                val errorCode = parsed?.get("error")?.jsonPrimitive?.contentOrNull
+                    ?: parsed?.get("code")?.jsonPrimitive?.contentOrNull
+                if (errorCode == null || errorCode == "SIM_SWAP_DETECTED" || errorCode == "SIM_EJECTED") {
+                    SimBindingManager.onServerSimSwapDetected(
+                        context = context,
+                        message = parsed?.get("message")?.jsonPrimitive?.contentOrNull,
+                        expectedCarrier = parsed?.get("expectedCarrier")?.jsonPrimitive?.contentOrNull,
+                        observedCarrier = parsed?.get("observedCarrier")?.jsonPrimitive?.contentOrNull,
+                        boundHashPrefix = parsed?.get("boundHashPrefix")?.jsonPrimitive?.contentOrNull,
+                        observedHashPrefix = parsed?.get("observedHashPrefix")?.jsonPrimitive?.contentOrNull,
+                        isSimEjected = errorCode == "SIM_EJECTED" || peekedBody.contains("SIM_EJECTED")
+                    )
+                }
+            }
+        }
+
+        return response
+    }
+}

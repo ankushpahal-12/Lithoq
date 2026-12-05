@@ -1,0 +1,91 @@
+package app.platform.client.ui.screens.settings
+
+import app.platform.client.core.network.api.BackupVaultStatusResponse
+import app.platform.client.core.network.api.ChatBackupStatusResponse
+import app.platform.client.core.network.api.SimBindingStatusResponse
+import app.platform.client.core.network.security.FailClosedBuildReport
+import app.platform.client.core.network.transport.CensorshipTransportConfig
+import app.platform.client.core.security.sim.LiveSimSnapshot
+import app.platform.client.ui.screens.settings.notifications.NotificationSettingsUiState
+
+enum class SettingsDestination {
+    HOME,
+    ENCRYPTION_KEYS,
+    BLOCKED_CONTACTS
+}
+
+data class SettingsUiState(
+    val currentDestination: SettingsDestination = SettingsDestination.HOME,
+    val accountId: String = "",
+    val username: String = "",
+    val deadManInactivityHours: Int = 168,
+    val transportPrivacyLevel: String = "TLS 1.3",
+    val activeTransportRoute: String = "Direct HTTPS + Encrypted DoH",
+    val isEnvironmentClean: Boolean = true,
+    val environmentWarnings: List<String> = emptyList(),
+    val externalDisplayActive: Boolean = false,
+    val isDemoMode: Boolean = false,
+    // Read-only Automated Transport & Fail-Closed Build Audit Snapshot
+    val transportConfig: CensorshipTransportConfig = CensorshipTransportConfig(),
+    val buildIntegrityReport: FailClosedBuildReport? = null,
+    val identityBaseUrl: String = "",
+    val messagingBaseUrl: String = "",
+    val fileBaseUrl: String = "",
+    val showDevServerDialog: Boolean = false,
+    val isSavingWatchdog: Boolean = false,
+    val isDeactivating: Boolean = false,
+    val showWatchdogDialog: Boolean = false,
+    val showEnvironmentDialog: Boolean = false,
+    val showPanicLockDialog: Boolean = false,
+    val showDeactivateDialog: Boolean = false,
+    val showLogoutConfirmDialog: Boolean = false,
+    val showScreenCaptureSheet: Boolean = false,
+    val showFaultDiagnosticsSheet: Boolean = false,
+    val backupVaultStatus: BackupVaultStatusResponse? = null,
+    val isLoadingBackupVault: Boolean = false,
+    val showBackupVaultDialog: Boolean = false,
+    val vaultMnemonicInput: String = "",
+    val vaultPinInput: String = "",
+    val confirmVaultPinInput: String = "",
+    val isVaultPinVisible: Boolean = false,
+    val shredReasonInput: String = "",
+    val showShredConfirmation: Boolean = false,
+    val isSavingBackupVault: Boolean = false,
+    val isShreddingBackupVault: Boolean = false,
+    val backupVaultError: String? = null,
+    // Encrypted Chats Backup + Hardware Enclave Split-Shares
+    val chatBackupStatus: ChatBackupStatusResponse? = null,
+    val isCustodySplitArmedLocally: Boolean = false,
+    val showChatBackupDialog: Boolean = false,
+    val chatBackupPinInput: String = "",
+    val confirmChatBackupPinInput: String = "",
+    val chatRestorePinInput: String = "",
+    val isChatPinVisible: Boolean = false,
+    val isUploadingChatBackup: Boolean = false,
+    val isDownloadingChatBackup: Boolean = false,
+    val isShreddingChatBackup: Boolean = false,
+    val chatBackupError: String? = null,
+    // App Lock & Duress PINs
+    val isAppLockEnabled: Boolean = false,
+    val isDuressPinConfigured: Boolean = false,
+    val showDuressDialog: Boolean = false,
+    val appLockPinInput: String = "",
+    val duressPinInput: String = "",
+    val confirmDuressPinInput: String = "",
+    val isSavingDuressSettings: Boolean = false,
+    val duressError: String? = null,
+    // Sovereign Notifications & Real-Time Wakeup Control Center
+    val notifications: NotificationSettingsUiState = NotificationSettingsUiState(),
+    // Hardware & Carrier SIM Binding / Anti-SIM-Swap Shield
+    val showSimBindingDialog: Boolean = false,
+    val simBindingStatus: SimBindingStatusResponse? = null,
+    val liveSimSnapshot: LiveSimSnapshot? = null,
+    val hasPhoneStatePermission: Boolean = false,
+    val isLoadingSimBinding: Boolean = false,
+    val isUpdatingSimBinding: Boolean = false,
+    val simRebindPinInput: String = "",
+    val isSimRebindPinVisible: Boolean = false,
+    val simBindingError: String? = null,
+    val blockedUsersCount: Int = 0,
+    val feedbackMessage: String? = null
+)
