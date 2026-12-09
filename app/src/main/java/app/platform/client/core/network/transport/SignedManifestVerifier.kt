@@ -135,8 +135,12 @@ object SignedManifestVerifier {
             return false
         }
 
-        // 1. Locate & pin-verify Classical RSA-2048 signing key from JWKS
-        val rsaJwk = jwks.keys.firstOrNull { it.kty.equals("RSA", ignoreCase = true) } ?: return false
+        // 1. Locate & pin-verify Classical RSA-2048 identity signing key from JWKS
+        //    (explicitly exclude unrelated RSA keys such as upload-voucher-rsa-v1)
+        val rsaJwk = jwks.keys.firstOrNull {
+            it.kty.equals("RSA", ignoreCase = true) &&
+                (it.kid.isNullOrBlank() || it.kid == "identity-key-v1")
+        } ?: return false
         val modulusB64 = rsaJwk.n ?: return false
         val exponentB64 = rsaJwk.e ?: return false
         val rsaPublicKey = try {

@@ -55,6 +55,7 @@ import app.platform.client.core.network.security.BuildFailClosedGuard
 import app.platform.client.core.network.security.DeepLinkAction
 import app.platform.client.core.network.security.DeepLinkSecurityValidator
 import app.platform.client.core.network.transport.CensorshipResilientTransportManager
+import app.platform.client.core.notifications.NotificationPreferencesManager
 import app.platform.client.core.notifications.PushNotificationCoordinator
 import app.platform.client.core.notifications.SovereignNotificationChannels
 import app.platform.client.core.security.database.EncryptedDatabaseManager
@@ -73,6 +74,8 @@ import app.platform.client.ui.screens.chat.components.NetworkLostBottomSheet
 import app.platform.client.ui.screens.login.LoginScreen
 import app.platform.client.ui.screens.registeration.CreateAccountScreen
 import app.platform.client.ui.screens.MainScreen
+import app.platform.client.core.call.service.CallCoordinator
+import app.platform.client.ui.screens.call.ActiveCallOverlayHost
 import app.platform.client.ui.screens.WelcomeScreen
 import app.platform.client.ui.screens.restore.RestoreScreen
 import app.platform.client.ui.screens.settings.components.CorrelatedFaultBottomSheet
@@ -106,6 +109,9 @@ class MainActivity : FragmentActivity() {
         intent.getStringExtra(SovereignNotificationChannels.EXTRA_OPEN_CONVERSATION_ID)
             ?.takeIf { it.isNotBlank() }
             ?.let { pendingNotificationChatId = it }
+        if (intent.getBooleanExtra(SovereignNotificationChannels.EXTRA_OPEN_ACTIVE_CALL, false)) {
+            CallCoordinator.getInstance(applicationContext).restoreFromMinimized()
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -116,6 +122,9 @@ class MainActivity : FragmentActivity() {
             pendingNotificationChatId = intent
                 ?.getStringExtra(SovereignNotificationChannels.EXTRA_OPEN_CONVERSATION_ID)
                 ?.takeIf { it.isNotBlank() }
+            if (intent?.getBooleanExtra(SovereignNotificationChannels.EXTRA_OPEN_ACTIVE_CALL, false) == true) {
+                CallCoordinator.getInstance(applicationContext).restoreFromMinimized()
+            }
         }
 
         // Install process-wide uncaught exception handler & replay any prior fatal crash safely
@@ -144,8 +153,8 @@ class MainActivity : FragmentActivity() {
                         }
                     )
                 } else {
-                    val networkStatus by NetworkModule.getNetworkStatus(this@MainActivity)
-                        .collectAsState(initial = NetworkStatus.Connected(isMetered = false, hasInternet = true, isVpn = false))
+                    val networkMonitor = remember { NetworkModule.getNetworkMonitor(this@MainActivity) }
+                    val networkStatus by networkMonitor.status.collectAsState()
 
                     val isOffline = networkStatus.isOffline
 
@@ -158,6 +167,7 @@ class MainActivity : FragmentActivity() {
                     var magicLoginToken by rememberSaveable { mutableStateOf<String?>(null) }
                     var emergencyDialogTitle by remember { mutableStateOf<String?>(null) }
                     var emergencyDialogMessage by remember { mutableStateOf<String?>(null) }
+                    var showFullScreenCallPrompt by remember { mutableStateOf(false) }
                     val accountRepository = remember { AccountRepository() }
                     val coroutineScope = rememberCoroutineScope()
                     var notificationPermissionPrompted by rememberSaveable { mutableStateOf(false) }
@@ -203,6 +213,13 @@ class MainActivity : FragmentActivity() {
                                 SimBindingManager.markStartupPermissionPrompted(this@MainActivity)
                                 simPermissionLauncher.launch(SimBindingManager.getRequiredRuntimePermissions())
                             }
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+                                !SovereignNotificationChannels.canUseFullScreenIntent(this@MainActivity) &&
+                                !NotificationPreferencesManager.hasPromptedFullScreenIntent(this@MainActivity)
+                            ) {
+                                NotificationPreferencesManager.markFullScreenIntentPrompted(this@MainActivity)
+                                showFullScreenCallPrompt = true
+                            }
                         }
                     }
 
@@ -223,6 +240,7 @@ class MainActivity : FragmentActivity() {
                         val observer = LifecycleEventObserver { _, event ->
                             when (event) {
                                 Lifecycle.Event.ON_RESUME -> {
+                                    NetworkModule.getNetworkMonitor(this@MainActivity).recheckNow()
                                     ChatFileHelper.purgeTransientExternalExports(this@MainActivity)
                                     if (currentDestination == AppDestination.MAIN && isAppUnlocked) {
                                         PrekeyReplenishmentManager.triggerPassiveSync(this@MainActivity)
@@ -389,19 +407,69 @@ class MainActivity : FragmentActivity() {
                                 )
                             } else {
                                 key(decoyReloadNonce) {
-                                    MainScreen(
-                                        pendingOpenConversationId = pendingNotificationChatId,
-                                        onConsumePendingConversationId = { pendingNotificationChatId = null },
-                                        onLogoutClick = {
-                                            isAppUnlocked = true
-                                            currentDestination = AppDestination.WELCOME
-                                        }
-                                    )
+                                    androidx.compose.foundation.layout.Box(modifier = Modifier.fillMaxSize()) {
+                                        MainScreen(
+                                            pendingOpenConversationId = pendingNotificationChatId,
+                                            onConsumePendingConversationId = { pendingNotificationChatId = null },
+                                            onLogoutClick = {
+                                                isAppUnlocked = true
+                                                currentDestination = AppDestination.WELCOME
+                                            }
+                                        )
+
+                                        ActiveCallOverlayHost(
+                                            coordinator = CallCoordinator.getInstance(this@MainActivity)
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
                 }
+
+                    SettingsBottomSheet(
+                        isOpen = showFullScreenCallPrompt,
+                        onDismiss = { showFullScreenCallPrompt = false },
+                        title = "Allow Lockscreen Call Alerts",
+                        subtitle = "Android 14+ Full-Screen Incoming Call Permission",
+                        icon = Icons.Default.Security,
+                        iconTint = Color(0xFF1E758C),
+                        iconBgColor = Color(0xFFE6F4F8)
+                    ) {
+                        Text(
+                            text = "Android 14+ requires Full-Screen Intent permission so incoming encrypted voice and video calls wake your lockscreen immediately.",
+                            color = Color(0xFF475569),
+                            fontSize = 13.sp,
+                            lineHeight = 19.sp
+                        )
+                        androidx.compose.foundation.layout.Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            androidx.compose.material3.OutlinedButton(
+                                onClick = { showFullScreenCallPrompt = false },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = LithoqMetrics.smallButtonMinHeight),
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Text("Not Now", color = Color(0xFF64748B), fontWeight = FontWeight.SemiBold)
+                            }
+                            Button(
+                                onClick = {
+                                    showFullScreenCallPrompt = false
+                                    SovereignNotificationChannels.launchFullScreenIntentSettings(this@MainActivity)
+                                },
+                                modifier = Modifier
+                                    .weight(1.3f)
+                                    .heightIn(min = LithoqMetrics.smallButtonMinHeight),
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1E758C))
+                            ) {
+                                Text("Allow", color = Color.White, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
 
                     SettingsBottomSheet(
                         isOpen = emergencyDialogTitle != null && emergencyDialogMessage != null,

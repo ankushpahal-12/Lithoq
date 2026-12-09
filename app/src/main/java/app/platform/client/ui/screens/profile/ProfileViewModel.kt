@@ -273,7 +273,7 @@ class ProfileViewModel(
                     contactMigrationChallengeId = "demo-contact-migration-challenge",
                     contactMigrationMaskedTarget = maskPreviewContact(raw),
                     contactMigrationError = null,
-                    feedbackMessage = "Test OTP dispatched (use 123456)"
+                    feedbackMessage = "Demo code sent (use 123456)"
                 )
             }
             return
@@ -315,7 +315,7 @@ class ProfileViewModel(
 
         if (state.isDemoMode) {
             if (otp != "123456") {
-                _uiState.update { it.copy(contactMigrationError = "Test verification code is 123456 in UI test mode.") }
+                _uiState.update { it.copy(contactMigrationError = "Enter 123456 to continue in demo mode.") }
                 return
             }
             val masked = maskPreviewContact(state.tempNewContactInput.trim())
@@ -327,7 +327,7 @@ class ProfileViewModel(
                     contactType = type,
                     showContactMigrationSheet = false,
                     contactMigrationOtpSent = false,
-                    feedbackMessage = "Primary contact migrated successfully"
+                    feedbackMessage = "Primary contact updated"
                 )
             }
             return
@@ -352,7 +352,7 @@ class ProfileViewModel(
                             contactType = fresh.contactType ?: it.contactType,
                             showContactMigrationSheet = false,
                             contactMigrationOtpSent = false,
-                            feedbackMessage = "Primary contact migrated successfully"
+                            feedbackMessage = "Primary contact updated"
                         )
                     }
                 }
@@ -411,7 +411,7 @@ class ProfileViewModel(
                 it.copy(
                     recoveryEmailChallengeId = "demo-recovery-email-challenge",
                     recoveryEmailOtpSent = true,
-                    feedbackMessage = "Test OTP sent (use 123456)"
+                    feedbackMessage = "Demo code sent (use 123456)"
                 )
             }
             return
@@ -427,7 +427,7 @@ class ProfileViewModel(
                         it.copy(
                             recoveryEmailChallengeId = result.data.challengeId,
                             recoveryEmailOtpSent = true,
-                            feedbackMessage = "Verification OTP sent to $email"
+                            feedbackMessage = "Verification code sent to $email"
                         )
                     }
                 }
@@ -450,7 +450,7 @@ class ProfileViewModel(
 
         if (state.isDemoMode) {
             if (otp != "123456") {
-                _uiState.update { it.copy(feedbackMessage = "Test OTP is 123456 in UI test mode.") }
+                _uiState.update { it.copy(feedbackMessage = "Enter 123456 to continue in demo mode.") }
                 return
             }
             val masked = maskPreviewContact(state.tempEmailInput.trim())
@@ -476,7 +476,7 @@ class ProfileViewModel(
                         it.copy(
                             emailId = result.data.maskedRecoveryEmail ?: maskPreviewContact(it.tempEmailInput.trim()),
                             showRecoveryEmailDialog = false,
-                            feedbackMessage = "Recovery email verified and linked."
+                            feedbackMessage = "Recovery email saved"
                         )
                     }
                 }
@@ -716,7 +716,7 @@ class ProfileViewModel(
                         avatarVisibility = updated.avatarVisibility,
                         avatarRotateDays = updated.avatarRotateDays,
                         isDuressHidden = false,
-                        feedbackMessage = "Encrypted circular avatar updated"
+                        feedbackMessage = "Profile photo updated"
                     )
                 }
             }.onFailure { err ->
@@ -745,14 +745,14 @@ class ProfileViewModel(
                     avatarUiError = FileTransferErrorMapper.formatAvatarRateLimitError(
                         retryAfterSeconds = cooldown,
                         direction = TransferDirection.UPLOAD,
-                        fileLabel = "Avatar privacy update"
+                        fileLabel = "Photo privacy"
                     )
                 )
             }
             return
         }
         if (normalized == "EVERYONE" && state.avatarLocalPath.isNullOrBlank()) {
-            _uiState.update { it.copy(feedbackMessage = "Upload a profile photo before setting visibility to Everyone.") }
+            _uiState.update { it.copy(feedbackMessage = "Add a profile photo before setting visibility to Everyone.") }
             return
         }
         _uiState.update { it.copy(isSaving = true) }
@@ -769,7 +769,7 @@ class ProfileViewModel(
                         avatarVisibility = updated.avatarVisibility,
                         avatarLocalPath = updated.avatarLocalPath,
                         avatarRotateDays = updated.avatarRotateDays,
-                        feedbackMessage = "Avatar visibility set to ${
+                        feedbackMessage = "Photo visibility set to ${
                             when (updated.avatarVisibility) {
                                 "EVERYONE" -> "Everyone"
                                 "NOBODY" -> "Nobody"
@@ -784,7 +784,7 @@ class ProfileViewModel(
                         avatarUiError = FileTransferErrorMapper.fromAvatarThrowable(
                             throwable = err,
                             direction = TransferDirection.UPLOAD,
-                            fileLabel = "Avatar privacy update"
+                            fileLabel = "Photo privacy"
                         )
                     )
                 }
@@ -829,7 +829,7 @@ class ProfileViewModel(
                     it.copy(
                         avatarLocalPath = null,
                         avatarRotateDays = 0,
-                        feedbackMessage = "Profile photo removed & shredded"
+                        feedbackMessage = "Profile photo removed"
                     )
                 }
             }.onFailure { err ->

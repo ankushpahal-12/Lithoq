@@ -33,6 +33,10 @@ android {
             ?.trim()
             ?.replace("\"", "")
             .orEmpty()
+        val callBaseUrlOverride = (project.findProperty("LITHOQ_CALL_BASE_URL") as? String)
+            ?.trim()
+            ?.replace("\"", "")
+            .orEmpty()
         val spkiPinsOverride = (project.findProperty("LITHOQ_SPKI_PINS") as? String)
             ?.trim()
             ?.replace("\"", "")
@@ -95,6 +99,7 @@ android {
         resValue("string", "lithoq_identity_base_url", identityBaseUrlOverride)
         resValue("string", "lithoq_messaging_base_url", messagingBaseUrlOverride)
         resValue("string", "lithoq_file_base_url", fileBaseUrlOverride)
+        resValue("string", "lithoq_call_base_url", callBaseUrlOverride)
         resValue("string", "lithoq_spki_pins", spkiPinsOverride)
         resValue("string", "lithoq_manifest_rsa_spki_pins", manifestRsaSpkiPinsOverride)
         resValue("string", "lithoq_manifest_pqc_spki_pins", manifestPqcSpkiPinsOverride)
@@ -198,6 +203,9 @@ dependencies {
     // --- 6. Firebase Cloud Messaging (OS-Killed High-Priority Silent Wakeups) ---
     implementation(platform("com.google.firebase:firebase-bom:33.10.0"))
     implementation("com.google.firebase:firebase-messaging")
+
+    // --- 7. WebRTC Media Engine (16 KB ELF-aligned + Built-in C++ FrameCryptor E2EE) ---
+    implementation("io.github.webrtc-sdk:android:150.7871.09")
 
     // --- Testing ---
     testImplementation(libs.junit)

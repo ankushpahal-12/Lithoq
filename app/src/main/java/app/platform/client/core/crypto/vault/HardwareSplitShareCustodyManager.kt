@@ -8,6 +8,7 @@ import android.security.keystore.KeyProperties
 import android.security.keystore.StrongBoxUnavailableException
 import app.platform.client.core.security.storage.FailClosedEncryptedPrefs
 import app.platform.client.core.crypto.pin.Argon2idPinHasher
+import app.platform.client.core.crypto.ratchet.PqTreeKemEngine
 import app.platform.client.core.security.antiforensic.SecureZeroizer
 import java.io.File
 import java.io.FileOutputStream
@@ -87,7 +88,8 @@ object HardwareSplitShareCustodyManager {
         pin6: String,
         existingChatBackupKey: ByteArray? = null,
         existingWrappedKeyBase64: String? = null,
-        existingSaltBase64: String? = null
+        existingSaltBase64: String? = null,
+        oprfHardeningSecret: ByteArray? = null
     ): ArmedCustodyEnvelope {
         require(pin6.matches(Regex("^[0-9]{6}$"))) { "Backup PIN must be strictly 6 numeric digits." }
 
@@ -106,7 +108,7 @@ object HardwareSplitShareCustodyManager {
             salt = ByteArray(0)
         } else {
             salt = ByteArray(16).also { random.nextBytes(it) }
-            val pinKey = Argon2idPinHasher.hashPin(pin6, salt)
+            val pinKey = deriveChatWrappingKey(pin6, salt, oprfHardeningSecret)
             try {
                 val iv = ByteArray(GCM_IV_LEN).also { random.nextBytes(it) }
                 val cipher = Cipher.getInstance("AES/GCM/NoPadding")
@@ -198,7 +200,8 @@ object HardwareSplitShareCustodyManager {
     fun unwrapChatKeyWithPin(
         pin6: String,
         wrappedChatKeyBase64: String,
-        chatSaltBase64: String
+        chatSaltBase64: String,
+        oprfHardeningSecret: ByteArray? = null
     ): ByteArray {
         require(pin6.matches(Regex("^[0-9]{6}$"))) { "Backup PIN must be strictly 6 numeric digits." }
 
@@ -207,7 +210,7 @@ object HardwareSplitShareCustodyManager {
         val salt = b64.decode(chatSaltBase64.trim())
         require(envelope.size > GCM_IV_LEN) { "Corrupted wrapped chat backup key." }
 
-        val pinKey = Argon2idPinHasher.hashPin(pin6, salt)
+        val pinKey = deriveChatWrappingKey(pin6, salt, oprfHardeningSecret)
         return try {
             val bb = ByteBuffer.wrap(envelope)
             val iv = ByteArray(GCM_IV_LEN)
@@ -221,6 +224,26 @@ object HardwareSplitShareCustodyManager {
         } finally {
             SecureZeroizer.wipe(pinKey)
             SecureZeroizer.wipe(salt)
+        }
+    }
+
+    private fun deriveChatWrappingKey(
+        pin6: String,
+        salt: ByteArray,
+        oprfHardeningSecret: ByteArray?
+    ): ByteArray {
+        val argonKey = Argon2idPinHasher.hashPin(pin6, salt)
+        if (oprfHardeningSecret == null || oprfHardeningSecret.isEmpty()) {
+            return argonKey
+        }
+        val ikm = ByteArray(argonKey.size + oprfHardeningSecret.size)
+        System.arraycopy(argonKey, 0, ikm, 0, argonKey.size)
+        System.arraycopy(oprfHardeningSecret, 0, ikm, argonKey.size, oprfHardeningSecret.size)
+        return try {
+            PqTreeKemEngine.hkdfSha3_512(ikm, null, "LITHOQ-CHAT-BACKUP-OPRF-V2", 32)
+        } finally {
+            SecureZeroizer.wipe(argonKey)
+            SecureZeroizer.wipe(ikm)
         }
     }
 

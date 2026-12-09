@@ -2,7 +2,9 @@ package app.platform.client.core.crypto.prekey
 
 import android.app.job.JobParameters
 import android.app.job.JobService
+import app.platform.client.core.call.service.BlindCallTokenManager
 import app.platform.client.core.diagnostics.GlobalFaultHandler
+import app.platform.client.core.notifications.PushNotificationCoordinator
 import app.platform.client.core.session.SessionManager
 import app.platform.client.repository.PrekeySyncOutcome
 import kotlinx.coroutines.CoroutineScope
@@ -37,6 +39,8 @@ class PrekeyMaintenanceJobService : JobService() {
             var reschedule = false
             try {
                 val outcome = PrekeyReplenishmentManager.runScheduledMaintenance(appContext)
+                PushNotificationCoordinator.syncMailboxWakeups(appContext)
+                runCatching { BlindCallTokenManager.broadcastOwnCallWakeupTokenIfNeeded(appContext) }
                 reschedule = outcome == PrekeySyncOutcome.DEFERRED_OFFLINE_OR_ERROR
             } finally {
                 jobFinished(jobParams, reschedule)

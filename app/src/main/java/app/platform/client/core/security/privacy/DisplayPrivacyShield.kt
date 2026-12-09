@@ -4,6 +4,8 @@ import android.app.Activity
 import android.app.Application
 import android.content.Context
 import android.hardware.display.DisplayManager
+import android.media.AudioAttributes
+import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.view.Display
@@ -30,7 +32,32 @@ object DisplayPrivacyShield : Application.ActivityLifecycleCallbacks {
         if (isInitialized) return
         this.onCaptureAttemptListener = onCaptureAttempt
         application.registerActivityLifecycleCallbacks(this)
+        enforceNoAudioCapture(application)
         isInitialized = true
+    }
+
+    /**
+     * Blocks OS-level internal audio capture (AudioPlaybackCapture API) by other apps
+     * on Android 10+ (API 29+) for calls and encrypted voice notes.
+     */
+    fun enforceNoAudioCapture(context: Context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                val audioManager = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                audioManager?.setAllowedCapturePolicy(AudioAttributes.ALLOW_CAPTURE_BY_NONE)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    /**
+     * Attaches `ALLOW_CAPTURE_BY_NONE` directly onto an [AudioAttributes.Builder] on API 29+.
+     */
+    fun applyNoAudioCapturePolicy(builder: AudioAttributes.Builder): AudioAttributes.Builder {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            builder.setAllowedCapturePolicy(AudioAttributes.ALLOW_CAPTURE_BY_NONE)
+        }
+        return builder
     }
 
     /**

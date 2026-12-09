@@ -1,10 +1,11 @@
 package app.platform.client.ui.screens.chat
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -13,10 +14,10 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.filled.ChatBubbleOutline
-import androidx.compose.material.icons.filled.Lock
-import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.material.icons.filled.Group
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -25,36 +26,99 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.platform.LocalContext
 import app.platform.client.core.security.suicide.DuressSecurityManager
 import app.platform.client.ui.screens.chat.components.ChatFileHelper
 import app.platform.client.ui.screens.chat.components.SovereignCircularAvatar
 import app.platform.client.ui.theme.LithoqMetrics
+import kotlin.math.abs
+
+private val AVATAR_GRADIENT_PALETTE: List<Pair<Color, Color>> = listOf(
+    Color(0xFF0EA5E9) to Color(0xFF0284C7), // Ocean blue
+    Color(0xFFF43F5E) to Color(0xFFE11D48), // Warm coral
+    Color(0xFF10B981) to Color(0xFF059669), // Sage emerald
+    Color(0xFF6366F1) to Color(0xFF4F46E5), // Indigo
+    Color(0xFFF59E0B) to Color(0xFFD97706), // Amber
+    Color(0xFF8B5CF6) to Color(0xFF7C3AED), // Soft violet
+    Color(0xFF14B8A6) to Color(0xFF0D9488), // Teal
+    Color(0xFF64748B) to Color(0xFF475569)  // Cool slate
+)
 
 /**
- * Helper function for deterministic sovereign avatar gradients.
+ * Deterministic avatar gradient palette keyed by conversation or user identifier.
  */
 fun getSovereignGradient(id: String): Brush {
-    return when {
-        id.contains("alice", ignoreCase = true) -> Brush.linearGradient(listOf(Color(0xFFFB7185), Color(0xFFE11D48))) // Rose / Coral
-        id.contains("engineering", ignoreCase = true) || id.contains("eng", ignoreCase = true) -> Brush.linearGradient(listOf(Color(0xFF818CF8), Color(0xFF6366F1))) // Indigo / Violet
-        id.contains("bob", ignoreCase = true) -> Brush.linearGradient(listOf(Color(0xFF34D399), Color(0xFF059669))) // Emerald
-        id.contains("charlie", ignoreCase = true) -> Brush.linearGradient(listOf(Color(0xFFFBBF24), Color(0xFFEA580C))) // Amber
-        else -> Brush.linearGradient(listOf(Color(0xFF38BDF8), Color(0xFF0284C7))) // Cyan / Blue
+    val pair = when {
+        id.contains("alice", ignoreCase = true) -> AVATAR_GRADIENT_PALETTE[1]
+        id.contains("engineering", ignoreCase = true) || id.contains("eng", ignoreCase = true) -> AVATAR_GRADIENT_PALETTE[3]
+        id.contains("bob", ignoreCase = true) -> AVATAR_GRADIENT_PALETTE[2]
+        id.contains("charlie", ignoreCase = true) -> AVATAR_GRADIENT_PALETTE[4]
+        else -> {
+            val index = if (id.isBlank()) 0 else abs(id.hashCode()) % AVATAR_GRADIENT_PALETTE.size
+            AVATAR_GRADIENT_PALETTE[index]
+        }
+    }
+    return Brush.linearGradient(listOf(pair.first, pair.second))
+}
+
+@Composable
+private fun ChatFilterPill(
+    label: String,
+    count: Int? = null,
+    selected: Boolean,
+    onClick: () -> Unit,
+    primaryTeal: Color,
+    textSecondary: Color
+) {
+    val containerColor by animateColorAsState(
+        targetValue = if (selected) Color(0xFFE6F4F8) else Color(0xFFF1F5F9),
+        animationSpec = tween(durationMillis = 160),
+        label = "FilterPillContainer"
+    )
+    val contentColor by animateColorAsState(
+        targetValue = if (selected) primaryTeal else textSecondary,
+        animationSpec = tween(durationMillis = 160),
+        label = "FilterPillContent"
+    )
+
+    Surface(
+        onClick = onClick,
+        shape = CircleShape,
+        color = containerColor
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Text(
+                text = label,
+                fontSize = 13.sp,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                color = contentColor,
+                maxLines = 1
+            )
+            if (count != null && count > 0) {
+                Text(
+                    text = if (count > 99) "99+" else count.toString(),
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = if (selected) primaryTeal else Color(0xFF475569)
+                )
+            }
+        }
     }
 }
 
 /**
  * Main Chats Tab Content.
- * Features:
- * 1. Sticky Pinned Tray (Outer breathing orbit ring, teal number badge, auto-hide when 0 pinned chats).
- * 2. Filter Chips row positioned directly below pinned chats.
- * 3. Full-width, edge-to-edge chat rows with quiet typography (long-press opens Quick Actions).
+ * Renders pinned contacts, lightweight filter pills, and crisp conversation rows.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -62,7 +126,8 @@ fun ChatsTabContent(
     chats: List<ChatItem>,
     onChatClick: (ChatItem) -> Unit,
     onOpenActions: (ChatItem) -> Unit,
-    onPinMoreClick: () -> Unit,
+    onPinMoreClick: () -> Unit = {},
+    onStartChatClick: () -> Unit = onPinMoreClick,
     primaryTeal: Color = Color(0xFF1E758C),
     textPrimary: Color = Color(0xFF0F172A),
     textSecondary: Color = Color(0xFF64748B),
@@ -76,22 +141,26 @@ fun ChatsTabContent(
     val pinnedChats = remember(chats) { chats.filter { it.isPinned } }
     val allRecentChats = remember(chats) { chats.filter { !it.isPinned } }
 
-    val filteredRecentChats = remember(allRecentChats, currentFilter) {
+    // Keep pinned chats visible when narrowing by Unread / Direct / Groups so nothing disappears
+    val filteredChats = remember(chats, allRecentChats, currentFilter) {
         when (currentFilter) {
-            "unread" -> allRecentChats.filter { it.unreadCount > 0 }
-            "direct" -> allRecentChats.filter { !it.isGroup }
-            "groups" -> allRecentChats.filter { it.isGroup }
+            "unread" -> chats.filter { it.unreadCount > 0 }
+            "direct" -> chats.filter { !it.isGroup }
+            "groups" -> chats.filter { it.isGroup }
             else -> allRecentChats
         }
     }
 
+    val totalUnreadChats = remember(chats) { chats.count { it.unreadCount > 0 } }
+    val dividerStartPadding = metrics.screenPaddingH + 48.dp + 14.dp
+
     LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(bottom = 16.dp)
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.White),
+        contentPadding = PaddingValues(top = 4.dp, bottom = 104.dp)
     ) {
-        // ---------------------------------------------------------------------
-        // STICKY PINNED CHATS TRAY (AUTOMATICALLY HIDDEN IF 0 PINNED CHATS)
-        // ---------------------------------------------------------------------
+        // Pinned Contacts Strip (clean circular avatars, unread ring only when unread)
         if (pinnedChats.isNotEmpty()) {
             stickyHeader {
                 Surface(
@@ -101,18 +170,20 @@ fun ChatsTabContent(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(top = 10.dp, bottom = 10.dp)
+                            .padding(top = 6.dp, bottom = 10.dp)
                     ) {
                         LazyRow(
-                            horizontalArrangement = Arrangement.spacedBy(16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            contentPadding = PaddingValues(horizontal = 18.dp),
+                            contentPadding = PaddingValues(horizontal = metrics.screenPaddingH),
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             items(pinnedChats, key = { it.id }) { chat ->
+                                val hasUnread = chat.unreadCount > 0
                                 Column(
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                     modifier = Modifier
+                                        .width(64.dp)
                                         .clip(RoundedCornerShape(12.dp))
                                         .combinedClickable(
                                             onClick = { onChatClick(chat) },
@@ -121,416 +192,367 @@ fun ChatsTabContent(
                                         )
                                         .padding(vertical = 2.dp)
                                 ) {
-                                    // Pinned Orb with Breathing Orbit Ring & Teal Unread Number Badge
-                                    Box(modifier = Modifier.size(56.dp)) {
-                                        Box(
-                                            modifier = Modifier
-                                                .fillMaxSize()
+                                    Box(
+                                        modifier = Modifier.size(56.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        val ringModifier = if (hasUnread && !chat.isMuted) {
+                                            Modifier
+                                                .size(54.dp)
                                                 .clip(CircleShape)
-                                                .background(getSovereignGradient(chat.id))
-                                                .padding(2.5.dp)
-                                        ) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .fillMaxSize()
-                                                    .clip(CircleShape)
-                                                    .background(Color.White)
-                                                    .padding(1.5.dp)
-                                            ) {
-                                                SovereignCircularAvatar(
-                                                    identifier = chat.id,
-                                                    initials = chat.initials.ifBlank { chat.name.take(2).uppercase() },
-                                                    localPath = chat.avatarUrl,
-                                                    size = 48.dp,
-                                                    fontSize = 14.sp,
-                                                    isHidden = hideAvatars || chat.isBlocked,
-                                                    fontWeight = FontWeight.Normal,
-                                                    modifier = Modifier.fillMaxSize()
-                                                )
-                                            }
+                                                .border(1.8.dp, primaryTeal, CircleShape)
+                                                .padding(3.dp)
+                                        } else {
+                                            Modifier.size(50.dp)
                                         }
 
-                                        // Unread Count NUMBER Badge (Ocean Teal background, white border)
-                                        if (chat.unreadCount > 0) {
+                                        Box(
+                                            modifier = ringModifier,
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            SovereignCircularAvatar(
+                                                identifier = chat.id,
+                                                initials = chat.initials.ifBlank { chat.name.take(2).uppercase() },
+                                                localPath = chat.avatarUrl,
+                                                size = if (hasUnread && !chat.isMuted) 48.dp else 50.dp,
+                                                fontSize = 15.sp,
+                                                isHidden = hideAvatars || chat.isBlocked,
+                                                fontWeight = FontWeight.Medium,
+                                                modifier = Modifier.fillMaxSize()
+                                            )
+                                        }
+
+                                        if (hasUnread) {
                                             Box(
                                                 modifier = Modifier
                                                     .align(Alignment.TopEnd)
-                                                    .offset(x = 2.dp, y = (-2).dp)
                                                     .defaultMinSize(minWidth = 18.dp, minHeight = 18.dp)
                                                     .clip(CircleShape)
-                                                    .background(primaryTeal)
-                                                    .border(2.dp, Color.White, CircleShape)
-                                                    .padding(horizontal = 3.dp),
+                                                    .background(
+                                                        if (chat.isMuted) Color(0xFFE2E8F0) else primaryTeal
+                                                    )
+                                                    .border(1.5.dp, Color.White, CircleShape)
+                                                    .padding(horizontal = 4.dp),
                                                 contentAlignment = Alignment.Center
                                             ) {
                                                 Text(
-                                                    text = chat.unreadCount.toString(),
-                                                    color = Color.White,
+                                                    text = if (chat.unreadCount > 99) "99+" else chat.unreadCount.toString(),
+                                                    color = if (chat.isMuted) Color(0xFF475569) else Color.White,
                                                     fontSize = 10.sp,
-                                                    fontWeight = FontWeight.SemiBold
+                                                    fontWeight = FontWeight.Bold
                                                 )
                                             }
                                         }
                                     }
 
-                                    Spacer(modifier = Modifier.height(6.dp))
+                                    Spacer(modifier = Modifier.height(5.dp))
 
                                     Text(
                                         text = chat.name.split(" ").firstOrNull() ?: chat.name,
                                         fontSize = 12.sp,
-                                        fontWeight = FontWeight.Normal,
-                                        color = textPrimary,
+                                        fontWeight = if (hasUnread) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = if (hasUnread) textPrimary else Color(0xFF334155),
                                         maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
+                                        overflow = TextOverflow.Ellipsis,
+                                        textAlign = TextAlign.Center
                                     )
                                 }
                             }
-
-                            // Add Pin Slot (if pinned chats < 5)
-                            if (pinnedChats.size < 5) {
-                                item {
-                                    Column(
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(12.dp))
-                                            .clickable(onClick = onPinMoreClick)
-                                            .padding(vertical = 2.dp)
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(56.dp)
-                                                .clip(CircleShape)
-                                                .border(1.5.dp, Color(0xFFCBD5E1), CircleShape),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Default.Add,
-                                                contentDescription = "Pin More",
-                                                tint = textSecondary,
-                                                modifier = Modifier.size(24.dp)
-                                            )
-                                        }
-
-                                        Spacer(modifier = Modifier.height(6.dp))
-
-                                        Text(
-                                            text = "Pin",
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.Normal,
-                                            color = textSecondary
-                                        )
-                                    }
-                                }
-                            }
                         }
 
-                        Spacer(modifier = Modifier.height(8.dp))
-                        HorizontalDivider(color = borderLight.copy(alpha = 0.8f))
+                        Spacer(modifier = Modifier.height(10.dp))
+                        HorizontalDivider(
+                            thickness = 0.6.dp,
+                            color = Color(0xFFF1F5F9),
+                            modifier = Modifier.padding(horizontal = metrics.screenPaddingH)
+                        )
                     }
                 }
             }
         }
 
-        // ---------------------------------------------------------------------
-        // QUICK FILTER PILL CHIPS (POSITIONED BELOW PINNED CHATS)
-        // ---------------------------------------------------------------------
+        // Quick Filter Pills Row (borderless soft pills, no divider underneath)
         item {
-            Surface(
-                color = Color.White,
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                contentPadding = PaddingValues(
+                    horizontal = metrics.screenPaddingH,
+                    vertical = 8.dp
+                ),
+                verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    LazyRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        item {
-                            FilterChip(
-                                selected = currentFilter == "all",
-                                onClick = { currentFilter = "all" },
-                                label = { Text("All (${chats.size})", fontSize = 12.sp, fontWeight = FontWeight.Medium) },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = primaryTeal,
-                                    selectedLabelColor = Color.White,
-                                    containerColor = Color(0xFFF8FAFC),
-                                    labelColor = textSecondary
-                                ),
-                                border = FilterChipDefaults.filterChipBorder(
-                                    enabled = true,
-                                    selected = currentFilter == "all",
-                                    borderColor = borderLight
-                                )
-                            )
-                        }
-
-                        val unreadCount = chats.count { it.unreadCount > 0 }
-                        item {
-                            FilterChip(
-                                selected = currentFilter == "unread",
-                                onClick = { currentFilter = "unread" },
-                                label = {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Text("Unread", fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                                        if (unreadCount > 0) {
-                                            Spacer(modifier = Modifier.width(4.dp))
-                                            Surface(
-                                                color = if (currentFilter == "unread") Color.White.copy(alpha = 0.25f) else primaryTeal,
-                                                shape = CircleShape,
-                                                modifier = Modifier.size(16.dp)
-                                            ) {
-                                                Box(contentAlignment = Alignment.Center) {
-                                                    Text(
-                                                        unreadCount.toString(),
-                                                        color = Color.White,
-                                                        fontSize = 10.sp,
-                                                        fontWeight = FontWeight.Bold
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
-                                },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = primaryTeal,
-                                    selectedLabelColor = Color.White,
-                                    containerColor = Color(0xFFF8FAFC),
-                                    labelColor = textSecondary
-                                ),
-                                border = FilterChipDefaults.filterChipBorder(
-                                    enabled = true,
-                                    selected = currentFilter == "unread",
-                                    borderColor = borderLight
-                                )
-                            )
-                        }
-
-                        item {
-                            FilterChip(
-                                selected = currentFilter == "direct",
-                                onClick = { currentFilter = "direct" },
-                                label = { Text("Direct", fontSize = 12.sp, fontWeight = FontWeight.Medium) },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = primaryTeal,
-                                    selectedLabelColor = Color.White,
-                                    containerColor = Color(0xFFF8FAFC),
-                                    labelColor = textSecondary
-                                ),
-                                border = FilterChipDefaults.filterChipBorder(
-                                    enabled = true,
-                                    selected = currentFilter == "direct",
-                                    borderColor = borderLight
-                                )
-                            )
-                        }
-
-                        item {
-                            FilterChip(
-                                selected = currentFilter == "groups",
-                                onClick = { currentFilter = "groups" },
-                                label = { Text("Groups", fontSize = 12.sp, fontWeight = FontWeight.Medium) },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = primaryTeal,
-                                    selectedLabelColor = Color.White,
-                                    containerColor = Color(0xFFF8FAFC),
-                                    labelColor = textSecondary
-                                ),
-                                border = FilterChipDefaults.filterChipBorder(
-                                    enabled = true,
-                                    selected = currentFilter == "groups",
-                                    borderColor = borderLight
-                                )
-                            )
-                        }
-                    }
-
-                    HorizontalDivider(color = borderLight.copy(alpha = 0.8f))
+                item {
+                    ChatFilterPill(
+                        label = "All",
+                        selected = currentFilter == "all",
+                        onClick = { currentFilter = "all" },
+                        primaryTeal = primaryTeal,
+                        textSecondary = textSecondary
+                    )
+                }
+                item {
+                    ChatFilterPill(
+                        label = "Unread",
+                        count = totalUnreadChats,
+                        selected = currentFilter == "unread",
+                        onClick = { currentFilter = "unread" },
+                        primaryTeal = primaryTeal,
+                        textSecondary = textSecondary
+                    )
+                }
+                item {
+                    ChatFilterPill(
+                        label = "Direct",
+                        selected = currentFilter == "direct",
+                        onClick = { currentFilter = "direct" },
+                        primaryTeal = primaryTeal,
+                        textSecondary = textSecondary
+                    )
+                }
+                item {
+                    ChatFilterPill(
+                        label = "Groups",
+                        selected = currentFilter == "groups",
+                        onClick = { currentFilter = "groups" },
+                        primaryTeal = primaryTeal,
+                        textSecondary = textSecondary
+                    )
                 }
             }
         }
 
-        // ---------------------------------------------------------------------
-        // RECENT CONVERSATIONS (FULL WIDTH, ZERO SPACE, SMALL ARROW OPTIONS BUTTON)
-        // ---------------------------------------------------------------------
-        if (filteredRecentChats.isEmpty()) {
+        // Empty State or Conversation Rows
+        if (filteredChats.isEmpty()) {
             item {
+                val (emptyTitle, emptyBody) = when {
+                    chats.isEmpty() -> "No chats yet" to "Start a conversation and your messages will show up here."
+                    currentFilter == "unread" -> "All caught up" to "You have no unread messages."
+                    currentFilter == "direct" -> "No direct chats yet" to "Messages with contacts will appear here."
+                    currentFilter == "groups" -> "No group chats yet" to "Create a group to chat with several people at once."
+                    else -> "No matching chats" to "Try switching back to see all conversations."
+                }
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(vertical = 50.dp, horizontal = 24.dp),
+                        .padding(vertical = 56.dp, horizontal = 28.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Box(
                             modifier = Modifier
                                 .size(56.dp)
                                 .clip(CircleShape)
-                                .background(primaryTeal.copy(alpha = 0.10f)),
+                                .background(Color(0xFFF1F5F9)),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
                                 imageVector = Icons.Default.ChatBubbleOutline,
                                 contentDescription = null,
                                 tint = primaryTeal,
-                                modifier = Modifier.size(28.dp)
+                                modifier = Modifier.size(26.dp)
                             )
                         }
                         Spacer(modifier = Modifier.height(14.dp))
                         Text(
-                            text = if (chats.isEmpty()) "No conversations yet" else "No matching conversations",
-                            fontSize = 15.sp,
+                            text = emptyTitle,
+                            fontSize = 16.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = textPrimary
                         )
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
-                            text = if (chats.isEmpty())
-                                "Start a private,  chat with your peers."
-                            else
-                                "Try searching for a different name or username.",
-                            fontSize = 12.sp,
+                            text = emptyBody,
+                            fontSize = 13.sp,
                             color = textSecondary,
-                            textAlign = TextAlign.Center
+                            textAlign = TextAlign.Center,
+                            lineHeight = 18.sp
                         )
+                        Spacer(modifier = Modifier.height(18.dp))
+                        if (chats.isEmpty()) {
+                            Button(
+                                onClick = onStartChatClick,
+                                shape = CircleShape,
+                                colors = ButtonDefaults.buttonColors(containerColor = primaryTeal),
+                                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp)
+                            ) {
+                                Text(
+                                    text = "Start a chat",
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color.White
+                                )
+                            }
+                        } else if (currentFilter != "all") {
+                            OutlinedButton(
+                                onClick = { currentFilter = "all" },
+                                shape = CircleShape,
+                                border = BorderStroke(1.dp, borderLight),
+                                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 8.dp)
+                            ) {
+                                Text(
+                                    text = "Show all chats",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = textPrimary
+                                )
+                            }
+                        }
                     }
                 }
             }
         } else {
-            items(filteredRecentChats, key = { it.id }) { chat ->
-                Surface(
+            items(filteredChats, key = { it.id }) { chat ->
+                val isUnread = chat.unreadCount > 0
+                val isHighlightUnread = isUnread && !chat.isMuted
+                val previewText = when {
+                    chat.isBlocked -> "Blocked contact"
+                    chat.lastMessage.startsWith("[MEDIA:") ->
+                        ChatFileHelper.formatMediaSnippet(chatListContext, chat.lastMessage, isFromMe = true)
+                    else -> chat.lastMessage.ifBlank { "No messages yet" }
+                }
+
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .animateItem()
+                        .background(Color.White)
                         .combinedClickable(
                             onClick = { onChatClick(chat) },
                             onLongClick = { onOpenActions(chat) },
                             onDoubleClick = { onOpenActions(chat) }
-                        ),
-                    color = Color.White
+                        )
                 ) {
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = metrics.screenPaddingH, vertical = if (metrics.isNarrow) 12.dp else 14.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            // Verified Circular Avatar (or Sovereign Gradient Initials fallback)
-                            SovereignCircularAvatar(
-                                identifier = chat.id,
-                                initials = chat.initials.ifBlank { chat.name.take(2).uppercase() },
-                                localPath = chat.avatarUrl,
-                                size = 48.dp,
-                                fontSize = 15.sp,
-                                isHidden = hideAvatars || chat.isBlocked,
-                                fontWeight = FontWeight.Normal
-                            )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(
+                                horizontal = metrics.screenPaddingH,
+                                vertical = if (metrics.isNarrow) 11.dp else 13.dp
+                            ),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        SovereignCircularAvatar(
+                            identifier = chat.id,
+                            initials = chat.initials.ifBlank { chat.name.take(2).uppercase() },
+                            localPath = chat.avatarUrl,
+                            size = 48.dp,
+                            fontSize = 15.sp,
+                            isHidden = hideAvatars || chat.isBlocked,
+                            fontWeight = FontWeight.Medium
+                        )
 
-                            Spacer(modifier = Modifier.width(14.dp))
+                        Spacer(modifier = Modifier.width(14.dp))
 
-                            // Name & Last message: Name NOT bold, regular font weight
-                            Column(modifier = Modifier.weight(1f)) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
                                 Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalAlignment = Alignment.CenterVertically
+                                    modifier = Modifier.weight(1f),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
                                 ) {
+                                    if (chat.isGroup) {
+                                        Icon(
+                                            imageVector = Icons.Default.Group,
+                                            contentDescription = "Group",
+                                            tint = if (isHighlightUnread) primaryTeal else textSecondary,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                    }
                                     Text(
                                         text = chat.name,
-                                        modifier = Modifier.weight(1f),
-                                        fontWeight = FontWeight.Normal,
-                                        fontSize = 16.sp,
-                                        color = textPrimary,
+                                        fontWeight = if (isUnread) FontWeight.SemiBold else FontWeight.Medium,
+                                        fontSize = 15.5.sp,
+                                        color = if (chat.isBlocked) textSecondary else textPrimary,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
+                                }
 
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    if (chat.disappearingSeconds > 0L) {
+                                        Icon(
+                                            imageVector = Icons.Default.Schedule,
+                                            contentDescription = "Disappearing messages",
+                                            tint = Color(0xFF94A3B8),
+                                            modifier = Modifier.size(12.dp)
+                                        )
+                                    }
                                     Text(
                                         text = chat.time,
-                                        color = if (chat.unreadCount > 0) primaryTeal else textSecondary,
+                                        color = if (isHighlightUnread) primaryTeal else Color(0xFF94A3B8),
                                         fontSize = 12.sp,
-                                        fontWeight = FontWeight.Normal,
+                                        fontWeight = if (isHighlightUnread) FontWeight.SemiBold else FontWeight.Normal,
                                         maxLines = 1
                                     )
                                 }
+                            }
 
-                                Spacer(modifier = Modifier.height(4.dp))
+                            Spacer(modifier = Modifier.height(3.dp))
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = previewText,
+                                    modifier = Modifier.weight(1f),
+                                    color = if (isHighlightUnread) Color(0xFF1E293B) else textSecondary,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = if (isHighlightUnread) FontWeight.Medium else FontWeight.Normal,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
 
                                 Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    Row(
-                                        modifier = Modifier.weight(1f),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        if (chat.unreadCount > 0) {
-                                            Text(
-                                                text = "New",
-                                                color = primaryTeal,
-                                                fontSize = 11.sp,
-                                                fontWeight = FontWeight.Normal
-                                            )
-                                            Spacer(modifier = Modifier.width(4.dp))
-                                        } else {
-                                            Icon(
-                                                imageVector = Icons.Default.Lock,
-                                                contentDescription = "Encrypted",
-                                                tint = textSecondary.copy(alpha = 0.6f),
-                                                modifier = Modifier.size(11.dp)
-                                            )
-                                            Spacer(modifier = Modifier.width(4.dp))
-                                        }
-
-                                        val rowContext = LocalContext.current
-                                        val previewText = if (chat.lastMessage.startsWith("[MEDIA:")) {
-                                            ChatFileHelper.formatMediaSnippet(rowContext, chat.lastMessage, isFromMe = true)
-                                        } else {
-                                            chat.lastMessage
-                                        }
-                                        Text(
-                                            text = previewText,
-                                            color = textSecondary,
-                                            fontSize = 13.sp,
-                                            fontWeight = FontWeight.Normal,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
+                                    if (chat.isMuted) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Filled.VolumeOff,
+                                            contentDescription = "Muted",
+                                            tint = Color(0xFF94A3B8),
+                                            modifier = Modifier.size(15.dp)
                                         )
                                     }
-
-                                    // Unread Number Badge
-                                    if (chat.unreadCount > 0) {
-                                        Surface(
-                                            color = primaryTeal,
-                                            shape = CircleShape,
-                                            modifier = Modifier.defaultMinSize(minWidth = 18.dp, minHeight = 18.dp)
-                                        ) {
-                                            Box(
-                                                contentAlignment = Alignment.Center,
-                                                modifier = Modifier.padding(horizontal = 4.dp)
-                                            ) {
-                                                Text(
-                                                    text = chat.unreadCount.toString(),
-                                                    color = Color.White,
-                                                    fontSize = 11.sp,
-                                                    fontWeight = FontWeight.Medium
+                                    if (isUnread) {
+                                        Box(
+                                            modifier = Modifier
+                                                .defaultMinSize(minWidth = 20.dp, minHeight = 20.dp)
+                                                .clip(CircleShape)
+                                                .background(
+                                                    if (chat.isMuted) Color(0xFFE2E8F0) else primaryTeal
                                                 )
-                                            }
+                                                .padding(horizontal = 6.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                text = if (chat.unreadCount > 99) "99+" else chat.unreadCount.toString(),
+                                                color = if (chat.isMuted) Color(0xFF475569) else Color.White,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
                                         }
                                     }
                                 }
                             }
                         }
-
-                        // Hairline Divider between contiguous rows
-                        HorizontalDivider(
-                            color = Color(0xFFF1F5F9),
-                            modifier = Modifier.padding(start = 76.dp)
-                        )
                     }
+
+                    HorizontalDivider(
+                        color = Color(0xFFF1F5F9),
+                        thickness = 0.7.dp,
+                        modifier = Modifier.padding(start = dividerStartPadding)
+                    )
                 }
             }
         }
@@ -547,10 +569,10 @@ fun ChatScreenWithConversationsPreview() {
     val sampleChats = listOf(
         ChatItem(
             id = "chat_alice",
-            name = "Alice Smith",
+            name = "Alice Rivera",
             username = "@alice",
-            initials = "AS",
-            lastMessage = "End-to-end encrypted session verified. 🛡️",
+            initials = "AR",
+            lastMessage = "Are we still on for the call at 6?",
             time = "10:42 AM",
             unreadCount = 2,
             isPinned = true
@@ -560,19 +582,20 @@ fun ChatScreenWithConversationsPreview() {
             name = "Bob Vance",
             username = "@bob",
             initials = "BV",
-            lastMessage = "Re-keyed ratchet with ML-KEM-1024",
+            lastMessage = "Sent the updated notes",
             time = "Yesterday",
             unreadCount = 0,
             isPinned = false
         ),
         ChatItem(
             id = "chat_charlie",
-            name = "Charlie Crypto",
+            name = "Charlie Brooks",
             username = "@charlie",
-            initials = "CC",
-            lastMessage = "PQXDH post-quantum handshake complete.",
-            time = "21/11/2026",
-            unreadCount = 0,
+            initials = "CB",
+            lastMessage = "Sounds good, see you Thursday",
+            time = "Tue",
+            unreadCount = 1,
+            isMuted = true,
             isPinned = false
         )
     )

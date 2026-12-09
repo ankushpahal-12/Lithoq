@@ -24,6 +24,7 @@ data class NotificationSettingsUiState(
     val realtimeSseEnabled: Boolean = true,
     val soundAndVibrationEnabled: Boolean = true,
     val osPermissionGranted: Boolean = true,
+    val fullScreenCallIntentGranted: Boolean = true,
     val sseStatus: SseConnectionStatus = SseConnectionStatus.IDLE,
     val sseLastError: String? = null,
     val registeredPushTokenPreview: String? = null,
@@ -34,6 +35,7 @@ data class NotificationSettingsUiState(
     fun settingsSummarySubtitle(): String = when {
         !notificationsEnabled -> "All notifications turned off"
         !osPermissionGranted -> "OS permission required — tap to enable notifications"
+        !fullScreenCallIntentGranted -> "Enable lockscreen full-screen incoming call alerts"
         isMuted -> remainingMuteText
         else -> {
             val privacyMode = if (blindWakeupPreviewOnly) "Zero-knowledge tray" else "Detailed alerts"
@@ -44,6 +46,7 @@ data class NotificationSettingsUiState(
     fun settingsBadgeLabel(): String = when {
         !notificationsEnabled -> "Off"
         !osPermissionGranted -> "Grant"
+        !fullScreenCallIntentGranted -> "Calls"
         isMutedIndefinitely -> "Muted"
         isMuted -> "Muted ${selectedMuteHours.coerceAtLeast(1)}h"
         else -> "Active"
@@ -53,6 +56,7 @@ data class NotificationSettingsUiState(
         fun fromCore(
             prefs: NotificationPreferences,
             osPermissionGranted: Boolean,
+            fullScreenCallIntentGranted: Boolean = true,
             sseStatus: SseConnectionStatus,
             sseLastError: String?,
             recentFeed: List<NotificationFeedEntry>,
@@ -77,6 +81,7 @@ data class NotificationSettingsUiState(
                 realtimeSseEnabled = prefs.realtimeSseEnabled,
                 soundAndVibrationEnabled = prefs.soundAndVibrationEnabled,
                 osPermissionGranted = osPermissionGranted,
+                fullScreenCallIntentGranted = fullScreenCallIntentGranted,
                 sseStatus = sseStatus,
                 sseLastError = sseLastError,
                 registeredPushTokenPreview = tokenPreview,

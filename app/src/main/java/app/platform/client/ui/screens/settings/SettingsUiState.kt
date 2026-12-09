@@ -1,5 +1,6 @@
 package app.platform.client.ui.screens.settings
 
+import app.platform.client.core.call.service.CallPrivacyPreferences
 import app.platform.client.core.network.api.BackupVaultStatusResponse
 import app.platform.client.core.network.api.ChatBackupStatusResponse
 import app.platform.client.core.network.api.SimBindingStatusResponse
@@ -11,6 +12,7 @@ import app.platform.client.ui.screens.settings.notifications.NotificationSetting
 enum class SettingsDestination {
     HOME,
     ENCRYPTION_KEYS,
+    CALL_PRIVACY,
     BLOCKED_CONTACTS
 }
 
@@ -86,6 +88,13 @@ data class SettingsUiState(
     val simRebindPinInput: String = "",
     val isSimRebindPinVisible: Boolean = false,
     val simBindingError: String? = null,
+    // Call Privacy & Option A Blind Call Tokens (wk_...)
+    val callPrivacy: CallPrivacyPreferences = CallPrivacyPreferences(),
+    val syncedCallTokenPeersCount: Int = 0,
+    val saveLocalCallHistory: Boolean = true,
+    val showDirectP2PConfirmSheet: Boolean = false,
+    val isRotatingCallToken: Boolean = false,
+    val isSyncingCallTokens: Boolean = false,
     val blockedUsersCount: Int = 0,
     val feedbackMessage: String? = null
 )

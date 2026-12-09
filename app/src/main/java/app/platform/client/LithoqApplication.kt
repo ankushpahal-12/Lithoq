@@ -3,6 +3,7 @@ package app.platform.client
 import android.app.Application
 import app.platform.client.core.diagnostics.GlobalFaultHandler
 import app.platform.client.core.network.dpop.DPoPProofSigner
+import app.platform.client.core.security.privacy.DisplayPrivacyShield
 
 /**
  * Process-level Application entry point.
@@ -14,5 +15,6 @@ class LithoqApplication : Application() {
         super.onCreate()
         GlobalFaultHandler.install(this)
         DPoPProofSigner.initialize(this)
+        DisplayPrivacyShield.enforceNoAudioCapture(this)
     }
 }

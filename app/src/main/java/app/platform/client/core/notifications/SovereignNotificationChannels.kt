@@ -7,7 +7,12 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
+import android.provider.Settings
+import android.app.Notification
+import android.media.AudioAttributes
+import android.media.RingtoneManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.Person
@@ -33,8 +38,13 @@ object SovereignNotificationChannels {
     const val CHANNEL_CHAT_MESSAGES = "lithoq_chat_messages"
     const val CHANNEL_SECURITY_ALERTS = "lithoq_security_alerts"
     const val CHANNEL_SILENT_SYNC = "lithoq_silent_sync"
+    const val CHANNEL_CALL_INCOMING = "lithoq_calls_incoming"
+    const val CHANNEL_CALL_ONGOING = "lithoq_calls_ongoing"
 
     const val EXTRA_OPEN_CONVERSATION_ID = "extra_open_conversation_id"
+    const val EXTRA_OPEN_ACTIVE_CALL = "extra_open_active_call"
+    const val EXTRA_CALL_ID = "extra_call_id"
+    const val NOTIFICATION_ID_ACTIVE_CALL = 24_804
 
     private const val MAX_THREAD_MESSAGES = 6
     private val notificationIdSeq = AtomicInteger(4000)
@@ -55,6 +65,48 @@ object SovereignNotificationChannels {
             context,
             Manifest.permission.POST_NOTIFICATIONS
         ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    fun canUseFullScreenIntent(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            return true
+        }
+        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            ?: return false
+        return try {
+            manager.canUseFullScreenIntent()
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun launchFullScreenIntentSettings(context: Context): Boolean {
+        val appContext = context.applicationContext
+        val primaryIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT).apply {
+                data = Uri.fromParts("package", appContext.packageName, null)
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+            }
+        } else {
+            null
+        }
+        if (primaryIntent != null) {
+            try {
+                appContext.startActivity(primaryIntent)
+                return true
+            } catch (_: Exception) {
+            }
+        }
+        return try {
+            val fallback = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.fromParts("package", appContext.packageName, null)
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+            }
+            appContext.startActivity(fallback)
+            true
+        } catch (_: Exception) {
+            false
+        }
     }
 
     fun ensureChannels(context: Context) {
@@ -99,10 +151,180 @@ object SovereignNotificationChannels {
             setShowBadge(false)
         }
 
+        val incomingCallRingtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+        val ringtoneAudioAttributes = AudioAttributes.Builder()
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+            .build()
+
+        val incomingCallChannel = NotificationChannel(
+            CHANNEL_CALL_INCOMING,
+            "Incoming Encrypted Calls",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = "Full-screen ringing notifications for incoming encrypted voice and video calls."
+            enableVibration(true)
+            setShowBadge(false)
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            setSound(incomingCallRingtoneUri, ringtoneAudioAttributes)
+        }
+
+        val ongoingCallChannel = NotificationChannel(
+            CHANNEL_CALL_ONGOING,
+            "Ongoing Encrypted Calls",
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = "Live status bar notification when an active call is minimized."
+            enableVibration(false)
+            setShowBadge(false)
+            setSound(null, null)
+            lockscreenVisibility = Notification.VISIBILITY_PRIVATE
+        }
+
         manager.createNotificationChannel(messageWakeupChannel)
         manager.createNotificationChannel(chatMessagesChannel)
         manager.createNotificationChannel(securityAlertsChannel)
         manager.createNotificationChannel(silentSyncChannel)
+        manager.createNotificationChannel(incomingCallChannel)
+        manager.createNotificationChannel(ongoingCallChannel)
+    }
+
+    data class CallNotificationUiSpec(
+        val callId: String,
+        val peerDisplayName: String,
+        val isIncomingRinging: Boolean,
+        val isOutgoingRinging: Boolean,
+        val isVideo: Boolean,
+        val connectedAtEpochMs: Long? = null,
+        val fullScreenIntent: PendingIntent? = null,
+        val returnToCallIntent: PendingIntent? = null
+    )
+
+    fun cancelActiveCallNotification(context: Context) {
+        try {
+            NotificationManagerCompat.from(context.applicationContext)
+                .cancel(NOTIFICATION_ID_ACTIVE_CALL)
+        } catch (_: Exception) {
+        }
+    }
+
+    fun buildCallReturnPendingIntent(context: Context, callId: String): PendingIntent {
+        val appContext = context.applicationContext
+        val returnIntent = Intent(appContext, MainActivity::class.java).apply {
+            action = NotificationActionReceiver.ACTION_CALL_RETURN
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_OPEN_ACTIVE_CALL, true)
+            putExtra(EXTRA_CALL_ID, callId)
+        }
+        return PendingIntent.getActivity(
+            appContext,
+            NOTIFICATION_ID_ACTIVE_CALL + 1,
+            returnIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    fun buildCallNotification(context: Context, spec: CallNotificationUiSpec): Notification {
+        val appContext = context.applicationContext
+        ensureChannels(appContext)
+
+        val prefs = NotificationPreferencesManager.getPreferences(appContext)
+        val blindCaller = prefs.blindWakeupPreviewOnly || prefs.hideMessageContent
+        val displayTitle = if (blindCaller) {
+            "Lithoq"
+        } else {
+            spec.peerDisplayName.ifBlank { "Lithoq Call" }
+        }
+        val mediaNoun = if (spec.isVideo) "video call" else "call"
+        val statusText = when {
+            spec.isIncomingRinging ->
+                if (blindCaller) "Incoming $mediaNoun • End-to-end encrypted" else "Incoming $mediaNoun"
+            spec.isOutgoingRinging -> "Ringing… • End-to-end encrypted"
+            else -> "End-to-end encrypted • Tap to return to $mediaNoun"
+        }
+
+        val callerPerson = Person.Builder()
+            .setName(displayTitle)
+            .setImportant(true)
+            .build()
+
+        val smallIcon = appContext.applicationInfo.icon
+            .takeIf { it != 0 }
+            ?: android.R.drawable.stat_sys_phone_call
+
+        val returnPendingIntent = spec.returnToCallIntent ?: buildCallReturnPendingIntent(appContext, spec.callId)
+
+        val declineIntent = Intent(appContext, NotificationActionReceiver::class.java).apply {
+            action = NotificationActionReceiver.ACTION_CALL_DECLINE
+            putExtra(NotificationActionReceiver.EXTRA_CALL_ID, spec.callId)
+        }
+        val declinePendingIntent = PendingIntent.getBroadcast(
+            appContext,
+            NOTIFICATION_ID_ACTIVE_CALL + 2,
+            declineIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val answerIntent = Intent(appContext, NotificationActionReceiver::class.java).apply {
+            action = NotificationActionReceiver.ACTION_CALL_ANSWER
+            putExtra(NotificationActionReceiver.EXTRA_CALL_ID, spec.callId)
+        }
+        val answerPendingIntent = PendingIntent.getBroadcast(
+            appContext,
+            NOTIFICATION_ID_ACTIVE_CALL + 3,
+            answerIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val hangupIntent = Intent(appContext, NotificationActionReceiver::class.java).apply {
+            action = NotificationActionReceiver.ACTION_CALL_HANGUP
+            putExtra(NotificationActionReceiver.EXTRA_CALL_ID, spec.callId)
+        }
+        val hangupPendingIntent = PendingIntent.getBroadcast(
+            appContext,
+            NOTIFICATION_ID_ACTIVE_CALL + 4,
+            hangupIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val channelId = if (spec.isIncomingRinging) CHANNEL_CALL_INCOMING else CHANNEL_CALL_ONGOING
+        val callStyle = if (spec.isIncomingRinging) {
+            NotificationCompat.CallStyle.forIncomingCall(callerPerson, declinePendingIntent, answerPendingIntent)
+        } else {
+            NotificationCompat.CallStyle.forOngoingCall(callerPerson, hangupPendingIntent)
+        }.setIsVideo(spec.isVideo)
+
+        val builder = NotificationCompat.Builder(appContext, channelId)
+            .setSmallIcon(smallIcon)
+            .setContentTitle(displayTitle)
+            .setContentText(statusText)
+            .setStyle(callStyle)
+            .addPerson(callerPerson)
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setOngoing(true)
+            .setOnlyAlertOnce(!spec.isIncomingRinging)
+            .setAutoCancel(false)
+            .setContentIntent(returnPendingIntent)
+            .setVisibility(
+                if (spec.isIncomingRinging && !blindCaller) {
+                    NotificationCompat.VISIBILITY_PUBLIC
+                } else {
+                    NotificationCompat.VISIBILITY_PRIVATE
+                }
+            )
+            .setPriority(
+                if (spec.isIncomingRinging) NotificationCompat.PRIORITY_MAX else NotificationCompat.PRIORITY_LOW
+            )
+
+        if (spec.isIncomingRinging && spec.fullScreenIntent != null) {
+            builder.setFullScreenIntent(spec.fullScreenIntent, true)
+        }
+        if (!spec.isIncomingRinging && !spec.isOutgoingRinging && spec.connectedAtEpochMs != null) {
+            builder.setWhen(spec.connectedAtEpochMs)
+            builder.setUsesChronometer(true)
+            builder.setShowWhen(true)
+        }
+        return builder.build()
     }
 
     fun notificationIdForConversation(conversationId: String): Int {

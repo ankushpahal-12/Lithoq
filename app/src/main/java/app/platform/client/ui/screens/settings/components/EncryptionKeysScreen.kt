@@ -1,9 +1,9 @@
 package app.platform.client.ui.screens.settings.components
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -11,9 +11,7 @@ import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.EnhancedEncryption
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.VerifiedUser
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -25,12 +23,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.platform.client.ui.screens.settings.SettingsUiState
 
-/**
- * Dedicated Settings sub-screen for Encryption Keys, 6-Digit Backup Key Vault,
- * Encrypted Chat Custody, and App Lock / Duress PINs.
- *
- * Prekey rotation, Key Transparency verification, and continuity audits run silently in the background.
- */
 @Composable
 fun EncryptionKeysScreen(
     uiState: SettingsUiState,
@@ -39,7 +31,7 @@ fun EncryptionKeysScreen(
     onOpenChatBackup: () -> Unit,
     onOpenDuressPin: () -> Unit
 ) {
-    val bgScreen = Color(0xFFF8FAFC)
+    val bgScreen = Color.White
     val primaryTeal = Color(0xFF1E758C)
     val tealSoft = Color(0xFFE6F4F8)
     val textPrimary = Color(0xFF0F172A)
@@ -64,8 +56,8 @@ fun EncryptionKeysScreen(
             .background(bgScreen)
     ) {
         SettingsStickyTopBar(
-            title = "Encryption Keys",
-            subtitle = "Verification, backup vault & custody",
+            title = "Encryption",
+            subtitle = "Backups, recovery, and app lock",
             onBackClick = onBackClick
         )
 
@@ -75,72 +67,65 @@ fun EncryptionKeysScreen(
                 .navigationBarsPadding()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp, vertical = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+            verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
-            // Sovereign Custody Summary Card
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(18.dp),
-                color = Color.White,
-                border = BorderStroke(1.dp, borderLight)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(emeraldBg)
+                    .padding(horizontal = 14.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Row(
+                Box(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(Color.White),
+                    contentAlignment = Alignment.Center
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(44.dp)
-                            .clip(RoundedCornerShape(13.dp))
-                            .background(emeraldBg),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.VerifiedUser,
-                            contentDescription = null,
-                            tint = emeraldActive,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(3.dp)
-                    ) {
-                        Text(
-                            text = "End-to-End Hardware Protection",
-                            fontSize = 14.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = textPrimary
-                        )
-                        Text(
-                            text = "All session encryption, Key Transparency audits, and prekey rotation run silently on-device. Manage recovery PIN vaults and custody below.",
-                            fontSize = 12.sp,
-                            color = textSecondary,
-                            lineHeight = 16.5.sp
-                        )
-                    }
+                    Icon(
+                        imageVector = Icons.Default.VerifiedUser,
+                        contentDescription = null,
+                        tint = emeraldActive,
+                        modifier = Modifier.size(21.dp)
+                    )
+                }
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = "End-to-end encryption active",
+                        fontSize = 14.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color(0xFF065F46)
+                    )
+                    Text(
+                        text = "Your messages, calls, and backups stay protected on this device.",
+                        fontSize = 12.sp,
+                        color = Color(0xFF047857),
+                        lineHeight = 16.5.sp
+                    )
                 }
             }
 
-            // Recovery & Custody Vaults
-            SettingsCategoryCard(title = "RECOVERY & SPLIT-SHARE CUSTODY", borderColor = borderLight) {
+            SettingsCategoryCard(title = "BACKUPS & ACCESS", borderColor = borderLight) {
                 SettingsRowItem(
                     icon = Icons.Default.Lock,
-                    title = "Backup Key Vault",
+                    title = "Recovery key backup",
                     subtitle = when {
                         isVaultShredded -> vaultStatus?.shredReason?.takeIf { it.isNotBlank() }
-                            ?: "Backup vault has been permanently shredded"
-                        isVaultArmed -> "6-digit PIN active (${vaultStatus?.remainingAttempts ?: 10}/${vaultStatus?.maxAttempts ?: 10} attempts left)"
-                        else -> "Wrap your 24 recovery words with a 6-digit PIN"
+                            ?: "Backup cleared — set up a new 6-digit PIN"
+                        isVaultArmed -> "Protected with a 6-digit PIN (${vaultStatus?.remainingAttempts ?: 10}/${vaultStatus?.maxAttempts ?: 10} tries left)"
+                        else -> "Protect your 24 recovery words with a 6-digit PIN"
                     },
                     badgeText = when {
                         uiState.isLoadingBackupVault && vaultStatus == null -> "Checking"
-                        isVaultShredded -> "Shredded"
-                        isVaultArmed -> "Armed"
-                        else -> "Not Set"
+                        isVaultShredded -> "Cleared"
+                        isVaultArmed -> "Active"
+                        else -> "Off"
                     },
                     badgeContainerColor = when {
                         isVaultShredded -> crimsonBg
@@ -165,24 +150,22 @@ fun EncryptionKeysScreen(
                     onClick = onOpenBackupVault
                 )
 
-                HorizontalDivider(color = borderLight.copy(alpha = 0.7f), thickness = 0.8.dp)
-
                 SettingsRowItem(
                     icon = Icons.Default.CloudUpload,
-                    title = "Encrypted Chats & Split-Share Custody",
+                    title = "Encrypted chat backup",
                     subtitle = when {
-                        isChatShredded -> "Cloud chat archive shredded — re-arm with 6-digit PIN"
+                        isChatShredded -> "Backup cleared — set up a 6-digit PIN"
                         uiState.isCustodySplitArmedLocally && isChatBackedUp ->
-                            "Enclave Split-Share armed • ${chatStatus?.conversationCount ?: 0} chats (${chatStatus?.messageCount ?: 0} msgs)"
+                            "Protected • ${chatStatus?.conversationCount ?: 0} chats (${chatStatus?.messageCount ?: 0} msgs)"
                         isChatBackedUp ->
-                            "${chatStatus?.conversationCount ?: 0} encrypted chats archived (enter 6-digit PIN to decrypt)"
-                        else -> "6-digit PIN encrypted chat upload & StrongBox split-shares"
+                            "${chatStatus?.conversationCount ?: 0} chats backed up (enter PIN to restore)"
+                        else -> "Back up chats with a 6-digit PIN"
                     },
                     badgeText = when {
-                        isChatShredded -> "Shredded"
-                        uiState.isCustodySplitArmedLocally -> "Enclave"
-                        isChatBackedUp -> "Cloud"
-                        else -> "Setup"
+                        isChatShredded -> "Cleared"
+                        uiState.isCustodySplitArmedLocally -> "Protected"
+                        isChatBackedUp -> "Saved"
+                        else -> "Set up"
                     },
                     badgeContainerColor = when {
                         isChatShredded -> crimsonBg
@@ -207,23 +190,21 @@ fun EncryptionKeysScreen(
                     onClick = onOpenChatBackup
                 )
 
-                HorizontalDivider(color = borderLight.copy(alpha = 0.7f), thickness = 0.8.dp)
-
                 SettingsRowItem(
                     icon = Icons.Default.EnhancedEncryption,
-                    title = "App Lock & Duress PIN",
+                    title = "App lock & emergency PIN",
                     subtitle = when {
                         uiState.isDuressPinConfigured && uiState.isAppLockEnabled ->
-                            "App Unlock & Silent Duress Decoy Wipe armed"
+                            "App lock and emergency PIN active"
                         uiState.isDuressPinConfigured ->
-                            "Duress PIN armed for backup & login coercion"
+                            "Emergency PIN set"
                         uiState.isAppLockEnabled ->
-                            "6–8 digit App Unlock PIN enabled"
-                        else -> "Configure App Unlock PIN & Duress Decoy PIN"
+                            "PIN lock enabled"
+                        else -> "Set up an app unlock or emergency PIN"
                     },
                     badgeText = when {
-                        uiState.isDuressPinConfigured -> "Duress PIN"
-                        uiState.isAppLockEnabled -> "Locked"
+                        uiState.isDuressPinConfigured -> "Emergency"
+                        uiState.isAppLockEnabled -> "On"
                         else -> "Off"
                     },
                     badgeContainerColor = if (uiState.isDuressPinConfigured || uiState.isAppLockEnabled) emeraldBg else tealSoft,

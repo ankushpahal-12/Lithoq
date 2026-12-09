@@ -296,6 +296,11 @@ interface IdentityApiService {
     // 5. Sovereign Backup Key Vault Escrow
     // =========================================================================
 
+    @POST("/api/v1/backup/vault/oprf-evaluate")
+    suspend fun evaluateBackupOprf(
+        @Body request: BackupOprfEvaluateRequest
+    ): Response<BackupOprfEvaluateResponse>
+
     @POST("/api/v1/backup/vault/register")
     suspend fun registerBackupVault(
         @Body request: RegisterBackupVaultRequest
@@ -493,6 +498,43 @@ interface IdentityApiService {
     suspend fun streamNotifications(
         @Header("Authorization") authHeader: String? = null
     ): Response<ResponseBody>
+
+    // =========================================================================
+    // Companion Provisioning & Multi-Device Encrypted Sync
+    // =========================================================================
+
+    @POST("/api/v1/auth/companion/link/approve")
+    suspend fun approveCompanionLink(
+        @Header("Authorization") authHeader: String? = null,
+        @Body request: ApproveCompanionLinkRequest
+    ): Response<ApproveCompanionLinkResponse>
+
+    @POST("/api/v1/auth/companion/link/complete")
+    suspend fun completeCompanionLink(
+        @Header("X-Platform") platform: String,
+        @Header("X-Device-Id") deviceId: String,
+        @Header("X-Device-Name") deviceName: String? = null,
+        @Header("DPoP") dpopHeader: String? = null,
+        @Body request: CompleteCompanionLinkRequest
+    ): Response<CompanionLinkCompleteResponse>
+
+    @POST("/api/v1/sync/push")
+    suspend fun pushDeviceSyncEnvelope(
+        @Header("Authorization") authHeader: String? = null,
+        @Body request: DeviceSyncPushRequest
+    ): Response<DeviceSyncEnvelopeResponse>
+
+    @GET("/api/v1/sync/pull")
+    suspend fun pullDeviceSyncEnvelopes(
+        @Header("Authorization") authHeader: String? = null,
+        @Query("afterSeq") afterSeq: Long = 0L
+    ): Response<List<DeviceSyncEnvelopeResponse>>
+
+    @POST("/api/v1/sync/ack")
+    suspend fun ackDeviceSyncEnvelopes(
+        @Header("Authorization") authHeader: String? = null,
+        @Body request: DeviceSyncAckRequest
+    ): Response<DeviceSyncAckResponse>
 }
 
 // =============================================================================
@@ -851,15 +893,41 @@ data class PowChallengeResponse(
 }
 
 @Serializable
+data class BackupOprfEvaluateRequest(
+    val scope: String,
+    val purpose: String,
+    val blindedPointBase64: String,
+    val duressBlindedPointBase64: String? = null
+)
+
+@Serializable
+data class BackupOprfEvaluateResponse(
+    val oprfVersion: Int = 2,
+    val enclaveMode: String = "LOCAL_HSM_ENCLAVE",
+    val evaluatedPointBase64: String = "",
+    val duressEvaluatedPointBase64: String? = null,
+    val challengeId: String? = null,
+    val registrationScalarTicket: String? = null,
+    val remainingAttempts: Int = 10,
+    val maxAttempts: Int = 10,
+    val message: String = ""
+)
+
+@Serializable
 data class RegisterBackupVaultRequest(
-    val pin: String,
+    val pin: String? = null,
     val wrappedBackupKeyBase64: String,
-    val backupSaltBase64: String
+    val backupSaltBase64: String,
+    val vaultAuthProofBase64: String? = null,
+    val registrationScalarTicket: String? = null
 )
 
 @Serializable
 data class RecoverBackupVaultRequest(
-    val pin: String
+    val pin: String? = null,
+    val challengeId: String? = null,
+    val vaultAuthProofBase64: String? = null,
+    val duressAuthProofBase64: String? = null
 )
 
 @OptIn(ExperimentalSerializationApi::class)
@@ -873,7 +941,9 @@ data class BackupVaultStatusResponse(
     @JsonNames("isShredded", "shredded")
     val shredded: Boolean = false,
     val shredReason: String? = null,
-    val lastAttemptAt: String? = null
+    val lastAttemptAt: String? = null,
+    val oprfVersion: Int = 1,
+    val enclaveMode: String = "LEGACY"
 )
 
 @Serializable
@@ -899,12 +969,17 @@ data class UploadChatBackupRequest(
     val wrappedChatKeyBase64: String,
     val blobSha256: String,
     val conversationCount: Int,
-    val messageCount: Int
+    val messageCount: Int,
+    val vaultAuthProofBase64: String? = null,
+    val registrationScalarTicket: String? = null
 )
 
 @Serializable
 data class DownloadChatBackupRequest(
-    val pin: String
+    val pin: String? = null,
+    val challengeId: String? = null,
+    val vaultAuthProofBase64: String? = null,
+    val duressAuthProofBase64: String? = null
 )
 
 @Serializable
@@ -920,7 +995,9 @@ data class ChatBackupStatusResponse(
     val shredded: Boolean = false,
     val shredReason: String? = null,
     val duressConfigured: Boolean = false,
-    val updatedAt: String? = null
+    val updatedAt: String? = null,
+    val oprfVersion: Int = 1,
+    val enclaveMode: String = "LEGACY"
 )
 
 @OptIn(ExperimentalSerializationApi::class)
@@ -941,8 +1018,10 @@ data class ChatBackupDownloadResponse(
 
 @Serializable
 data class ConfigureDuressPinRequest(
-    val duressPin: String,
-    val currentSovereignPin: String? = null
+    val duressPin: String? = null,
+    val currentSovereignPin: String? = null,
+    val duressAuthProofBase64: String? = null,
+    val registrationScalarTicket: String? = null
 )
 
 @Serializable
@@ -1204,13 +1283,15 @@ data class JwksResponse(
 data class RegisterPushTokenRequest(
     val deviceId: String,
     val platform: String = "ANDROID",
-    val pushToken: String
+    val pushToken: String,
+    val rotateWakeupToken: Boolean? = null
 )
 
 @Serializable
 data class PushTokenStatusResponse(
     val status: String = "",
-    val message: String = ""
+    val message: String = "",
+    val wakeupToken: String = ""
 )
 
 @Serializable
@@ -1221,7 +1302,15 @@ data class NotificationEventDto(
     val title: String? = null,
     val message: String? = null,
     val timestamp: String? = null,
-    val status: String? = null
+    val status: String? = null,
+    val callId: String? = null,
+    val sealedInvite: String? = null,
+    val mode: String? = null,
+    val isVideo: String? = null,
+    val reason: String? = null,
+    val calleeProof: String? = null,
+    val wakeupToken: String? = null,
+    val groupId: String? = null
 )
 
 @Serializable
@@ -1307,4 +1396,70 @@ data class SimBindingStatusResponse(
     val swapDetectedDeviceId: String? = null,
     val swapDetectedMccMnc: String? = null,
     val recentEvents: List<SimSecurityEventResponse> = emptyList()
+)
+
+@Serializable
+data class ApproveCompanionLinkRequest(
+    val linkId: String,
+    val challengeHashBase64: String,
+    val companionDeviceId: String,
+    val companionPlatform: String,
+    val companionDeviceName: String? = null,
+    val wrappedProvisioningBundleBase64: String
+)
+
+@Serializable
+data class ApproveCompanionLinkResponse(
+    val status: String = "",
+    val linkId: String = "",
+    val companionDeviceId: String = "",
+    val companionPlatform: String = "",
+    val expiresAt: String? = null
+)
+
+@Serializable
+data class CompleteCompanionLinkRequest(
+    val linkId: String,
+    val pairingSecretBase64: String
+)
+
+@Serializable
+data class CompanionLinkCompleteResponse(
+    val session: AuthSessionResponse,
+    val wrappedProvisioningBundleBase64: String,
+    val approvedByDeviceId: String = "",
+    val approvedAt: String? = null
+)
+
+@Serializable
+data class DeviceSyncPushRequest(
+    val targetDeviceId: String? = null,
+    val envelopeType: String,
+    val syncEpoch: Long,
+    val encryptedPayloadBase64: String
+)
+
+@Serializable
+data class DeviceSyncEnvelopeResponse(
+    val envelopeId: String,
+    val senderDeviceId: String,
+    val targetDeviceId: String? = null,
+    val envelopeType: String,
+    val syncEpoch: Long,
+    val serverSeq: Long = 0L,
+    val encryptedPayloadBase64: String,
+    val payloadSha256: String = "",
+    val createdAt: String? = null,
+    val expiresAt: String? = null
+)
+
+@Serializable
+data class DeviceSyncAckRequest(
+    val envelopeIds: List<String>
+)
+
+@Serializable
+data class DeviceSyncAckResponse(
+    val status: String = "",
+    val deletedCount: Int = 0
 )

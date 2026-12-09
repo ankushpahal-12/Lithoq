@@ -429,8 +429,7 @@ fun UserProfileScreen(
     val statusText = when {
         profile.isBlocked -> "Blocked"
         profile.accountStatus.equals("DEACTIVATED", ignoreCase = true) -> "Account deactivated"
-        profile.backendSynced -> "Online • End-to-End Encrypted"
-        else -> "End-to-End Encrypted"
+        else -> "End-to-end encrypted"
     }
 
     Column(
@@ -502,7 +501,7 @@ fun UserProfileScreen(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = if (profile.isBlocked) "Blocked" else "online • encrypted",
+                            text = if (profile.isBlocked) "Blocked" else "Encrypted chat",
                             color = if (profile.isBlocked) dangerRed else primaryTeal,
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.Medium,
@@ -879,7 +878,7 @@ fun UserProfileScreen(
                     .fillMaxWidth()
                     .clickable {
                         clipboardManager.setText(AnnotatedString(profile.peerId))
-                        Toast.makeText(context, "Sovereign ID copied", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, "Account ID copied", Toast.LENGTH_SHORT).show()
                     }
                     .padding(horizontal = metrics.screenPaddingH, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically
@@ -900,7 +899,7 @@ fun UserProfileScreen(
                         fontFamily = FontFamily.Monospace
                     )
                     Text(
-                        text = "Sovereign Account ID • Tap to copy",
+                        text = "Account ID • Tap to copy",
                         color = textSecondary,
                         fontSize = 12.sp
                     )
@@ -1037,11 +1036,11 @@ fun UserProfileScreen(
             SeamlessProfileActionRow(
                 icon = Icons.Default.VerifiedUser,
                 iconTint = if (profile.isVerified) primaryTeal else textSecondary,
-                title = "Encryption & Safety Number",
+                title = "Encryption",
                 subtitle = if (profile.isVerified) {
-                    "Verified • Tap to view 60-digit post-quantum key"
+                    "Verified • View safety number"
                 } else {
-                    "Tap to verify 60-digit safety number"
+                    "Tap to verify safety number"
                 },
                 textPrimary = textPrimary,
                 textSecondary = textSecondary,
@@ -1256,7 +1255,7 @@ fun UserProfileScreen(
         }
     ) {
         Text(
-            text = "Blocked contacts cannot send you messages or start encrypted calls with you. Their profile photo is hidden on this device, and they will not be notified that you blocked them.",
+            text = "Blocked contacts cannot send you messages or call you. Their profile photo stays hidden on this device, and they won't be notified.",
             color = textSecondary,
             fontSize = 13.5.sp,
             lineHeight = 20.sp
@@ -1356,7 +1355,7 @@ fun UserProfileScreen(
         }
     ) {
         Text(
-            text = "This will immediately block ${profile.displayName} and wipe their local encrypted messages on this device. No plaintext content leaves your phone.",
+            text = "This will block ${profile.displayName} and clear their chat history on this device.",
             color = textSecondary,
             fontSize = 13.5.sp,
             lineHeight = 20.sp

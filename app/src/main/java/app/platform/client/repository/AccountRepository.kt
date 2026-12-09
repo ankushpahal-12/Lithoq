@@ -12,6 +12,7 @@ import app.platform.client.core.crypto.pqc.MlKemEngine
 import app.platform.client.core.crypto.prekey.PrekeyBundleGenerator
 import app.platform.client.core.crypto.prekey.PrekeyReplenishmentManager
 import app.platform.client.core.crypto.transparency.ContinuityAndGossipCodec
+import app.platform.client.core.crypto.vault.BackupEnclaveOprfClient
 import app.platform.client.core.crypto.vault.BackupVaultCrypto
 import app.platform.client.core.database.dao.AccountDao
 import app.platform.client.core.database.dao.AccountRecord
@@ -719,14 +720,46 @@ class AccountRepository(
                 )
             }
 
-            val wrapped = BackupVaultCrypto.wrapMasterSeed(seed, cleanPin)
-            val request = RegisterBackupVaultRequest(
-                pin = cleanPin,
-                wrappedBackupKeyBase64 = wrapped.wrappedBackupKeyBase64,
-                backupSaltBase64 = wrapped.backupSaltBase64
-            )
-            val result = NetworkModule.execute(context) { api ->
-                api.registerBackupVault(request)
+            val resolvedAccountId = localAccount?.accountId ?: SessionManager.getInstance(context).getAccountId().orEmpty()
+            var oprfMaterial: BackupEnclaveOprfClient.OprfDerivedMaterials? = null
+            val request = if (resolvedAccountId.isNotBlank()) {
+                val blinded = BackupEnclaveOprfClient.blindPin(BackupEnclaveOprfClient.SCOPE_VAULT, resolvedAccountId, cleanPin)
+                val evalRes = NetworkModule.execute(context) { api ->
+                    api.evaluateBackupOprf(
+                        BackupOprfEvaluateRequest(
+                            scope = BackupEnclaveOprfClient.SCOPE_VAULT,
+                            purpose = "REGISTER",
+                            blindedPointBase64 = blinded.blindedPointBase64
+                        )
+                    )
+                }
+                if (evalRes is NetworkResult.Failure) {
+                    return@withContext evalRes
+                }
+                val evalBody = (evalRes as NetworkResult.Success).data
+                oprfMaterial = BackupEnclaveOprfClient.unblindPinChallenge(blinded, evalBody.evaluatedPointBase64)
+                val wrappedV2 = BackupVaultCrypto.wrapMasterSeedV2(seed, cleanPin, oprfMaterial.keyWrapSecret)
+                RegisterBackupVaultRequest(
+                    pin = null,
+                    wrappedBackupKeyBase64 = wrappedV2.wrappedBackupKeyBase64,
+                    backupSaltBase64 = wrappedV2.backupSaltBase64,
+                    vaultAuthProofBase64 = oprfMaterial.authProofBase64,
+                    registrationScalarTicket = evalBody.registrationScalarTicket
+                )
+            } else {
+                val wrapped = BackupVaultCrypto.wrapMasterSeed(seed, cleanPin)
+                RegisterBackupVaultRequest(
+                    pin = cleanPin,
+                    wrappedBackupKeyBase64 = wrapped.wrappedBackupKeyBase64,
+                    backupSaltBase64 = wrapped.backupSaltBase64
+                )
+            }
+            val result = try {
+                NetworkModule.execute(context) { api ->
+                    api.registerBackupVault(request)
+                }
+            } finally {
+                oprfMaterial?.wipe()
             }
             if (result is NetworkResult.Success) {
                 // Opportunistically sign local device continuity proof while master keypair is in RAM
@@ -1080,27 +1113,12 @@ class AccountRepository(
                 ?: return@withContext Result.failure(IllegalStateException("Recovery session expired. Please verify OTP again."))
             val username = sessionManager.getUsername() ?: accountId
 
-            val recoverRes = service.recoverBackupVault(RecoverBackupVaultRequest(pin = sixDigitPin.trim()))
-            if (!recoverRes.isSuccessful || recoverRes.body() == null) {
-                return@withContext Result.failure(
-                    Exception(extractHttpErrorMessage(recoverRes, "Incorrect 6-digit Backup Vault PIN"))
-                )
-            }
-
-            val body = recoverRes.body()!!
-            if (body.status == "DECOY_EMPTY") {
-                DuressSecurityManager.populateDecoyAfterRemoteDuress(context)
-                return@withContext Result.success(Unit)
-            }
-            val wrapped = body.wrappedBackupKeyBase64
-            val salt = body.backupSaltBase64
-            if (wrapped.isNullOrBlank() || salt.isNullOrBlank()) {
-                return@withContext Result.failure(
-                    Exception(body.message.ifBlank { "Backup vault payload is empty." })
-                )
-            }
-
-            unwrappedSeed = BackupVaultCrypto.unwrapMasterSeed(wrapped, salt, sixDigitPin.trim())
+            val outcome = recoverVaultSeedWithEnclaveOprf(service, accountId, sixDigitPin.trim())
+                ?: return@withContext run {
+                    DuressSecurityManager.populateDecoyAfterRemoteDuress(context)
+                    Result.success(Unit)
+                }
+            unwrappedSeed = outcome
             val sovereignKeys = SovereignKeyDeriver.deriveAll(unwrappedSeed)
 
             val profile = (syncProfileWithServer(context) as? NetworkResult.Success)?.data
@@ -1164,16 +1182,8 @@ class AccountRepository(
                     Bip39Mnemonic.toSeed(cleaned)
                 }
                 !backupVaultPin.isNullOrBlank() -> {
-                    val vaultRes = service.recoverBackupVault(RecoverBackupVaultRequest(pin = backupVaultPin.trim()))
-                    val body = if (vaultRes.isSuccessful) vaultRes.body() else null
-                    val wrapped = body?.wrappedBackupKeyBase64
-                    val salt = body?.backupSaltBase64
-                    if (wrapped.isNullOrBlank() || salt.isNullOrBlank()) {
-                        return@withContext Result.failure(
-                            Exception(extractHttpErrorMessage(vaultRes, "Unable to unlock Backup Key Vault"))
-                        )
-                    }
-                    BackupVaultCrypto.unwrapMasterSeed(wrapped, salt, backupVaultPin.trim())
+                    recoverVaultSeedWithEnclaveOprf(service, accountId, backupVaultPin.trim())
+                        ?: return@withContext Result.failure(IllegalStateException("Backup vault decoy triggered."))
                 }
                 else -> return@withContext Result.failure(IllegalArgumentException("Provide 24 words or Backup Vault PIN."))
             }
@@ -1222,6 +1232,78 @@ class AccountRepository(
         } finally {
             seed?.let { SecureZeroizer.wipe(it) }
             mlDsaPriv?.let { SecureZeroizer.wipe(it) }
+        }
+    }
+
+    /**
+     * Evaluates Enclave OPRF challenge (`v2` non-bruteforceable vault) or falls back cleanly to `v1`
+     * legacy PIN recovery, returning `null` when Duress PIN decoy mode was triggered.
+     */
+    private suspend fun recoverVaultSeedWithEnclaveOprf(
+        service: IdentityApiService,
+        accountId: String,
+        rawPin: String
+    ): ByteArray? {
+        val cleanPin = rawPin.trim()
+        val blindedVault = BackupEnclaveOprfClient.blindPin(BackupEnclaveOprfClient.SCOPE_VAULT, accountId, cleanPin)
+        val blindedDuress = BackupEnclaveOprfClient.blindPin(BackupEnclaveOprfClient.SCOPE_DURESS, accountId, cleanPin)
+
+        val evalRes = service.evaluateBackupOprf(
+            BackupOprfEvaluateRequest(
+                scope = BackupEnclaveOprfClient.SCOPE_VAULT,
+                purpose = "RECOVER",
+                blindedPointBase64 = blindedVault.blindedPointBase64,
+                duressBlindedPointBase64 = blindedDuress.blindedPointBase64
+            )
+        )
+        if (!evalRes.isSuccessful || evalRes.body() == null) {
+            throw Exception(extractHttpErrorMessage(evalRes, "Unable to unlock Backup Key Vault"))
+        }
+        val evalBody = evalRes.body()!!
+        var oprfMaterial: BackupEnclaveOprfClient.OprfDerivedMaterials? = null
+        var duressMaterial: BackupEnclaveOprfClient.OprfDerivedMaterials? = null
+
+        return try {
+            val recoverRequest = if (evalBody.oprfVersion >= 2 && evalBody.evaluatedPointBase64.isNotBlank()) {
+                oprfMaterial = BackupEnclaveOprfClient.unblindPinChallenge(blindedVault, evalBody.evaluatedPointBase64)
+                val duressProof = evalBody.duressEvaluatedPointBase64
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { evalPt ->
+                        BackupEnclaveOprfClient.unblindPinChallenge(blindedDuress, evalPt)
+                            .also { duressMaterial = it }
+                            .authProofBase64
+                    }
+                RecoverBackupVaultRequest(
+                    pin = null,
+                    challengeId = evalBody.challengeId,
+                    vaultAuthProofBase64 = oprfMaterial!!.authProofBase64,
+                    duressAuthProofBase64 = duressProof
+                )
+            } else {
+                RecoverBackupVaultRequest(pin = cleanPin)
+            }
+
+            val recoverRes = service.recoverBackupVault(recoverRequest)
+            if (!recoverRes.isSuccessful || recoverRes.body() == null) {
+                throw Exception(extractHttpErrorMessage(recoverRes, "Incorrect 6-digit Backup Vault PIN"))
+            }
+            val body = recoverRes.body()!!
+            if (body.status == "DECOY_EMPTY") {
+                return null
+            }
+            val wrapped = body.wrappedBackupKeyBase64
+            val salt = body.backupSaltBase64
+            if (wrapped.isNullOrBlank() || salt.isNullOrBlank()) {
+                throw Exception(body.message.ifBlank { "Backup vault payload is empty." })
+            }
+            if (oprfMaterial != null) {
+                BackupVaultCrypto.unwrapMasterSeedV2(wrapped, salt, cleanPin, oprfMaterial!!.keyWrapSecret)
+            } else {
+                BackupVaultCrypto.unwrapMasterSeed(wrapped, salt, cleanPin)
+            }
+        } finally {
+            oprfMaterial?.wipe()
+            duressMaterial?.wipe()
         }
     }
 

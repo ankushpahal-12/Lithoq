@@ -17,7 +17,6 @@ import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.Block
 import app.platform.client.ui.screens.settings.components.BlockUserContactScreen
 import androidx.compose.material.icons.filled.*
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -27,9 +26,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import app.platform.client.core.diagnostics.GlobalFaultHandler
 import app.platform.client.core.network.NetworkEnvironmentConfig
+import app.platform.client.core.notifications.SovereignNotificationChannels
 import app.platform.client.core.security.sim.SimBindingManager
 import app.platform.client.ui.screens.components.DebugServerEndpointDialog
 import app.platform.client.ui.screens.components.EmergencyPanicLockDialog
@@ -56,7 +59,7 @@ fun SettingsScreen(
     val uiState by viewModel.uiState.collectAsState()
     val recordedFaults by GlobalFaultHandler.faults.collectAsState()
 
-    val bgScreen = Color(0xFFF8FAFC)
+    val bgScreen = Color.White
     val primaryTeal = Color(0xFF1E758C)
     val tealSoft = Color(0xFFE6F4F8)
     val textPrimary = Color(0xFF0F172A)
@@ -72,8 +75,18 @@ fun SettingsScreen(
         viewModel.loadSettings(context)
     }
 
-    DisposableEffect(Unit) {
-        onDispose { viewModel.resetNavigation() }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.refreshNotificationState(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            viewModel.resetNavigation()
+        }
     }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
@@ -120,6 +133,7 @@ fun SettingsScreen(
             uiState.showLogoutConfirmDialog -> viewModel.setLogoutConfirmDialogVisible(false)
             uiState.showDeactivateDialog -> if (!uiState.isDeactivating) viewModel.setDeactivateDialogVisible(false)
             uiState.showPanicLockDialog -> viewModel.setPanicLockDialogVisible(false)
+            uiState.showDirectP2PConfirmSheet -> viewModel.setDirectP2PConfirmSheetVisible(false)
             uiState.currentDestination != SettingsDestination.HOME -> viewModel.navigateTo(SettingsDestination.HOME)
             else -> onBackClick()
         }
@@ -152,6 +166,10 @@ fun SettingsScreen(
                     onBackClick = onBackClick,
                     onOpenLinkedDevices = onOpenLinkedDevices,
                     onOpenEncryptionKeys = { viewModel.navigateTo(SettingsDestination.ENCRYPTION_KEYS) },
+                    onOpenCallPrivacy = {
+                        viewModel.refreshCallPrivacyState(context)
+                        viewModel.navigateTo(SettingsDestination.CALL_PRIVACY)
+                    },
                     onOpenBlockedContacts = { viewModel.navigateTo(SettingsDestination.BLOCKED_CONTACTS) },
                     onOpenTransportAudit = { viewModel.setEnvironmentDialogVisible(true, context) },
                     onOpenSimBinding = { viewModel.setSimBindingDialogVisible(context, true) },
@@ -174,6 +192,24 @@ fun SettingsScreen(
                     onOpenBackupVault = { viewModel.setBackupVaultDialogVisible(context, true) },
                     onOpenChatBackup = { viewModel.setChatBackupDialogVisible(context, true) },
                     onOpenDuressPin = { viewModel.setDuressDialogVisible(true) }
+                )
+            }
+
+            SettingsDestination.CALL_PRIVACY -> {
+                CallPrivacyScreen(
+                    uiState = uiState,
+                    onBackClick = { viewModel.navigateTo(SettingsDestination.HOME) },
+                    onTogglePreferBlindTokens = { viewModel.togglePreferBlindCallTokens(context, it) },
+                    onToggleStrictBlindOnly = { viewModel.toggleRequireBlindCallTokensStrictly(context, it) },
+                    onSyncCallTokens = { viewModel.syncBlindCallTokensNow(context) },
+                    onRotateCallToken = { viewModel.rotateBlindCallTokenNow(context) },
+                    onEnableRelayOnly = { viewModel.setRelayOnlyIpPrivacy(context, true) },
+                    onRequestEnableDirectP2P = { viewModel.setDirectP2PConfirmSheetVisible(true) },
+                    onToggleUseCbrOpus = { viewModel.toggleUseCbrOpus(context, it) },
+                    onOpenFullScreenIntentSettings = {
+                        SovereignNotificationChannels.launchFullScreenIntentSettings(context)
+                    },
+                    onToggleSaveLocalHistory = { viewModel.toggleSaveLocalCallHistory(context, it) }
                 )
             }
 
@@ -219,6 +255,9 @@ fun SettingsScreen(
                 } else {
                     viewModel.refreshNotificationState(context)
                 }
+            },
+            onRequestFullScreenIntentPermission = {
+                SovereignNotificationChannels.launchFullScreenIntentSettings(context)
             },
             onSendTestAlert = { viewModel.sendTestNotification(context) },
             onReconnectStream = { viewModel.reconnectNotificationStream(context) },
@@ -316,6 +355,12 @@ fun SettingsScreen(
         onDismiss = { viewModel.setDeactivateDialogVisible(false) },
         onConfirmDeactivate = { viewModel.deactivateAccount(context, onLogoutComplete) }
     )
+
+    DirectP2PConfirmBottomSheet(
+        isOpen = uiState.showDirectP2PConfirmSheet,
+        onDismiss = { viewModel.setDirectP2PConfirmSheetVisible(false) },
+        onConfirmAllowDirectP2P = { viewModel.setRelayOnlyIpPrivacy(context, false) }
+    )
 }
 
 @Composable
@@ -335,6 +380,7 @@ private fun SettingsHomeContent(
     onBackClick: () -> Unit,
     onOpenLinkedDevices: () -> Unit,
     onOpenEncryptionKeys: () -> Unit,
+    onOpenCallPrivacy: () -> Unit,
     onOpenTransportAudit: () -> Unit,
     onOpenSimBinding: () -> Unit,
     onOpenNotifications: () -> Unit,
@@ -371,18 +417,17 @@ private fun SettingsHomeContent(
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             // 1. DEVICES & ENCRYPTION KEYS
-            SettingsCategoryCard(title = "DEVICES & CRYPTOGRAPHY", borderColor = borderLight) {
+            SettingsCategoryCard(title = "DEVICES & SECURITY", borderColor = borderLight) {
                 SettingsRowItem(
                     icon = Icons.Default.Devices,
-                    title = "Linked Devices",
-                    subtitle = "Active sessions, device inspection & revocation",
+                    title = "Linked devices",
+                    subtitle = "Desktop and web sessions",
                     onClick = onOpenLinkedDevices
                 )
-                HorizontalDivider(color = borderLight.copy(alpha = 0.7f), thickness = 0.8.dp)
                 SettingsRowItem(
                     icon = Icons.Default.Shield,
-                    title = "Encryption Keys",
-                    subtitle = "6-digit backup vault, chat custody & duress PIN",
+                    title = "Encryption",
+                    subtitle = "Recovery backup, chat backup, and app lock",
                     badgeText = when {
                         anyKeyShredded -> "Alert"
                         vaultArmed && chatArmed -> "Protected"
@@ -422,12 +467,12 @@ private fun SettingsHomeContent(
             }
             val notifAccent = when {
                 !notifState.notificationsEnabled || !notifState.osPermissionGranted -> crimsonRed
-                notifState.isMuted -> amberWarning
+                notifState.isMuted || !notifState.fullScreenCallIntentGranted -> amberWarning
                 else -> emeraldActive
             }
             val notifAccentBg = when {
                 !notifState.notificationsEnabled || !notifState.osPermissionGranted -> crimsonBg
-                notifState.isMuted -> amberBg
+                notifState.isMuted || !notifState.fullScreenCallIntentGranted -> amberBg
                 else -> emeraldBg
             }
             SettingsCategoryCard(title = "NOTIFICATIONS & REAL-TIME", borderColor = borderLight) {
@@ -442,7 +487,6 @@ private fun SettingsHomeContent(
                     iconBgColor = notifAccentBg,
                     onClick = onOpenNotifications
                 )
-                HorizontalDivider(color = borderLight.copy(alpha = 0.7f), thickness = 0.8.dp)
                 SettingsRowItem(
                     icon = if (notifState.isMuted) Icons.Default.VolumeUp else Icons.Default.Schedule,
                     title = if (notifState.isMuted) "Unmute Notifications" else "Mute Schedule & Quiet Hours",
@@ -468,6 +512,29 @@ private fun SettingsHomeContent(
 
             // 3. TRANSPORT & PRIVACY
             SettingsCategoryCard(title = "TRANSPORT & PRIVACY", borderColor = borderLight) {
+                val relayOnly = uiState.callPrivacy.relayOnlyIpPrivacy
+                val blindCallEnabled = uiState.callPrivacy.preferBlindCallTokens
+                SettingsRowItem(
+                    icon = Icons.Default.Call,
+                    title = "Call Privacy & Blind Calls",
+                    subtitle = buildString {
+                        append(if (relayOnly) "Relay-Only IP Privacy" else "Direct P2P (Verified Only)")
+                        append(" • ")
+                        append(
+                            when {
+                                blindCallEnabled && uiState.callPrivacy.requireBlindCallTokensStrictly -> "Strict wk_..."
+                                blindCallEnabled -> "Blind wk_... (${uiState.syncedCallTokenPeersCount} synced)"
+                                else -> "Standard Wakeup"
+                            }
+                        )
+                    },
+                    badgeText = if (relayOnly && blindCallEnabled) "Private" else "Custom",
+                    badgeContainerColor = if (relayOnly && blindCallEnabled) emeraldBg else amberBg,
+                    badgeTextColor = if (relayOnly && blindCallEnabled) emeraldActive else amberWarning,
+                    iconTint = if (relayOnly) emeraldActive else amberWarning,
+                    iconBgColor = if (relayOnly) emeraldBg else amberBg,
+                    onClick = onOpenCallPrivacy
+                )
                 SettingsRowItem(
                     icon = Icons.Default.VerifiedUser,
                     title = "Transport & Fail-Closed Audit",
@@ -479,7 +546,6 @@ private fun SettingsHomeContent(
                     iconBgColor = if (uiState.isEnvironmentClean) emeraldBg else amberBg,
                     onClick = onOpenTransportAudit
                 )
-                HorizontalDivider(color = borderLight.copy(alpha = 0.7f), thickness = 0.8.dp)
                 val simStatus = uiState.simBindingStatus
                 val simSwapAlert = simStatus?.status == "SWAP_DETECTED"
                 val simAbsentAlert = simStatus?.status == "SIM_REMOVED"
@@ -521,7 +587,6 @@ private fun SettingsHomeContent(
                     iconBgColor = simBg,
                     onClick = onOpenSimBinding
                 )
-                HorizontalDivider(color = borderLight.copy(alpha = 0.7f), thickness = 0.8.dp)
                 SettingsRowItem(
                     icon = Icons.Default.Timer,
                     title = "Inactivity Watchdog",
@@ -531,11 +596,10 @@ private fun SettingsHomeContent(
                     badgeTextColor = primaryTeal,
                     onClick = onOpenWatchdog
                 )
-                HorizontalDivider(color = borderLight.copy(alpha = 0.7f), thickness = 0.8.dp)
                 SettingsRowItem(
                     icon = Icons.Default.VisibilityOff,
-                    title = "Screen Capture Shield",
-                    subtitle = "Screenshot & recents preview protection (FLAG_SECURE)",
+                    title = "Capture & Recording Shield",
+                    subtitle = "Screen (FLAG_SECURE) & audio capture protection",
                     badgeText = "Active",
                     badgeContainerColor = emeraldBg,
                     badgeTextColor = emeraldActive,
@@ -543,7 +607,6 @@ private fun SettingsHomeContent(
                     iconBgColor = emeraldBg,
                     onClick = onOpenScreenCapture
                 )
-                HorizontalDivider(color = borderLight.copy(alpha = 0.7f), thickness = 0.8.dp)
                 SettingsRowItem(
                     icon = Icons.Default.Block,
                     title = "Blocked Contacts",
@@ -559,7 +622,6 @@ private fun SettingsHomeContent(
                     iconBgColor = if (uiState.blockedUsersCount > 0) Color(0xFFFEF2F2) else tealSoft,
                     onClick = onOpenBlockedContacts
                 )
-                HorizontalDivider(color = borderLight.copy(alpha = 0.7f), thickness = 0.8.dp)
                 SettingsRowItem(
                     icon = Icons.Default.ErrorOutline,
                     title = "Fault & Diagnostics Log",
@@ -588,7 +650,6 @@ private fun SettingsHomeContent(
                     titleColor = crimsonRed,
                     onClick = onOpenPanicLock
                 )
-                HorizontalDivider(color = borderLight.copy(alpha = 0.7f), thickness = 0.8.dp)
                 SettingsRowItem(
                     icon = Icons.AutoMirrored.Filled.Logout,
                     title = "Log Out",
@@ -597,7 +658,6 @@ private fun SettingsHomeContent(
                     iconBgColor = Color(0xFFF1F5F9),
                     onClick = onOpenLogoutConfirm
                 )
-                HorizontalDivider(color = borderLight.copy(alpha = 0.7f), thickness = 0.8.dp)
                 SettingsRowItem(
                     icon = Icons.Default.DeleteOutline,
                     title = "Deactivate Account",

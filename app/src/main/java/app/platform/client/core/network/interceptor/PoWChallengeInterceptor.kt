@@ -137,7 +137,7 @@ class PoWChallengeInterceptor : Interceptor {
     private fun extractChallengeFromJson(json: JsonObject): ResolvedChallenge? {
         val challengeId = json["challengeId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
             ?: return null
-        val challenge = json["challenge"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        val challenge = (json["challenge"] ?: json["challengeHex"])?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
             ?: return null
         val difficulty = json["difficulty"]?.jsonPrimitive?.intOrNull?.coerceIn(1, 8)
         val prefix = json["prefix"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }

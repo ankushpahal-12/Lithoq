@@ -1,11 +1,11 @@
 package app.platform.client.ui.navigation
 
-import androidx.compose.animation.animateContentSize
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.spring
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -19,6 +19,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -33,7 +35,7 @@ import app.platform.client.ui.theme.LithoqMetrics
 import app.platform.client.ui.theme.responsiveMaxWidth
 
 /**
- * Sovereign navigation tabs for Lithoq (WhatsApp-familiar structure).
+ * Primary navigation tabs for Lithoq.
  */
 enum class LithoqTab(
     val title: String,
@@ -43,28 +45,28 @@ enum class LithoqTab(
     CHATS(
         title = "Chats",
         icon = Icons.AutoMirrored.Filled.Chat,
-        contentDescription = "Post-Quantum Encrypted Conversations"
+        contentDescription = "Chats"
     ),
     CALLS(
         title = "Calls",
         icon = Icons.Default.Call,
-        contentDescription = "Encrypted Voice and Video Calls"
+        contentDescription = "Calls"
     ),
     CONTACTS(
         title = "Contacts",
         icon = Icons.Default.People,
-        contentDescription = "Zero-Knowledge OPRF Blinded Contacts"
+        contentDescription = "Contacts"
     ),
     PROFILE(
         title = "Profile",
         icon = Icons.Default.Person,
-        contentDescription = "Sovereign Identity and Account Profile"
+        contentDescription = "Profile"
     )
 }
 
 /**
  * Floating Island Navigation Bar.
- * Renders edge-to-edge floating pill with shadow, unread count badge, and animated tab selection.
+ * Equal-width stable tab slots keep icons anchored cleanly across selection changes.
  */
 @Composable
 fun LithoqBottomBar(
@@ -85,49 +87,53 @@ fun LithoqBottomBar(
             .fillMaxWidth()
             .navigationBarsPadding()
             .padding(horizontal = metrics.bottomBarPaddingH)
-            .padding(top = 4.dp, bottom = if (metrics.isCompactHeight) 8.dp else 12.dp),
+            .padding(top = 4.dp, bottom = if (metrics.isCompactHeight) 8.dp else 10.dp),
         contentAlignment = Alignment.Center
     ) {
         Surface(
             modifier = Modifier
                 .responsiveMaxWidth(metrics.maxFormWidth)
                 .heightIn(min = metrics.bottomBarHeight)
-                .shadow(12.dp, RoundedCornerShape(32.dp)),
-            shape = RoundedCornerShape(32.dp),
+                .shadow(6.dp, RoundedCornerShape(28.dp)),
+            shape = RoundedCornerShape(28.dp),
             color = cardWhite,
-            border = BorderStroke(0.8.dp, borderLight)
+            border = BorderStroke(0.6.dp, borderLight)
         ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = if (metrics.isNarrow) 6.dp else 10.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.SpaceAround,
+                    .padding(horizontal = 6.dp, vertical = 5.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 LithoqTab.entries.forEach { tab ->
                     val isSelected = selectedTab == tab
+                    val pillBg by animateColorAsState(
+                        targetValue = if (isSelected) Color(0xFFE6F4F8) else Color.Transparent,
+                        animationSpec = tween(durationMillis = 160),
+                        label = "BottomTabPill"
+                    )
+                    val tintColor by animateColorAsState(
+                        targetValue = if (isSelected) primaryTeal else textSecondary,
+                        animationSpec = tween(durationMillis = 160),
+                        label = "BottomTabTint"
+                    )
+
                     Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(20.dp))
-                            .background(
-                                if (isSelected) primaryTeal.copy(alpha = 0.12f) else Color.Transparent
+                            .weight(1f)
+                            .clip(RoundedCornerShape(22.dp))
+                            .background(pillBg)
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = { onTabSelect(tab) }
                             )
-                            .animateContentSize(
-                                spring(
-                                    dampingRatio = Spring.DampingRatioNoBouncy,
-                                    stiffness = Spring.StiffnessMediumLow
-                                )
-                            )
-                            .clickable { onTabSelect(tab) }
-                            .padding(
-                                horizontal = if (metrics.isNarrow) 10.dp else 14.dp,
-                                vertical = if (metrics.isNarrow) 7.dp else 8.dp
-                            ),
+                            .padding(vertical = 6.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(if (metrics.isNarrow) 4.dp else 6.dp)
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
                             BadgedBox(
                                 badge = {
@@ -137,9 +143,9 @@ fun LithoqBottomBar(
                                             contentColor = Color.White
                                         ) {
                                             Text(
-                                                text = totalUnread.toString(),
+                                                text = if (totalUnread > 99) "99+" else totalUnread.toString(),
                                                 fontWeight = FontWeight.Bold,
-                                                fontSize = 10.sp
+                                                fontSize = 9.5.sp
                                             )
                                         }
                                     }
@@ -148,21 +154,19 @@ fun LithoqBottomBar(
                                 Icon(
                                     imageVector = tab.icon,
                                     contentDescription = tab.contentDescription,
-                                    tint = if (isSelected) primaryTeal else textSecondary,
-                                    modifier = Modifier.size(if (metrics.isNarrow) 20.dp else 22.dp)
+                                    tint = tintColor,
+                                    modifier = Modifier.size(if (metrics.isNarrow) 20.dp else 21.dp)
                                 )
                             }
 
-                            if (isSelected) {
-                                Text(
-                                    text = tab.title,
-                                    fontSize = if (metrics.isNarrow) 12.sp else 13.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = primaryTeal,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
+                            Text(
+                                text = tab.title,
+                                fontSize = if (metrics.isNarrow) 10.5.sp else 11.sp,
+                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                                color = tintColor,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
                 }

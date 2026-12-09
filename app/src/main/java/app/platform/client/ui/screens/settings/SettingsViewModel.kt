@@ -3,6 +3,8 @@ package app.platform.client.ui.screens.settings
 import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import app.platform.client.core.call.service.BlindCallTokenManager
+import app.platform.client.core.call.service.CallPrivacyPreferencesManager
 import app.platform.client.core.network.NetworkEnvironmentConfig
 import app.platform.client.core.network.NetworkModule
 import app.platform.client.core.network.api.BackupVaultStatusResponse
@@ -21,15 +23,18 @@ import app.platform.client.core.security.sim.SimBindingManager
 import app.platform.client.core.security.suicide.DuressSecurityManager
 import app.platform.client.core.session.SessionManager
 import app.platform.client.repository.AccountRepository
+import app.platform.client.repository.CallHistoryRepository
 import app.platform.client.repository.ChatBackupRepository
 import app.platform.client.repository.MessageRepository
 import app.platform.client.ui.screens.settings.notifications.NotificationSettingsUiState
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * ViewModel managing dedicated Sovereign Settings, Linked Devices routing,
@@ -46,6 +51,7 @@ class SettingsViewModel(
 
     private var isObservingNotifications = false
     private var isObservingTransport = false
+    private var isObservingCallPrivacy = false
     private var loadedForAccountId: String? = null
 
     fun resetNavigation() {
@@ -55,6 +61,7 @@ class SettingsViewModel(
     fun loadSettings(context: Context) {
         startObservingNotificationState(context)
         startObservingTransportState()
+        startObservingCallPrivacyState(context)
         refreshBlockedUsersCount(context)
         val sessionManager = SessionManager.getInstance(context)
         val accountId = sessionManager.getAccountId().orEmpty()
@@ -934,6 +941,7 @@ class SettingsViewModel(
                 notifications = NotificationSettingsUiState.fromCore(
                     prefs = snapshotPrefs,
                     osPermissionGranted = SovereignNotificationChannels.hasPostNotificationsPermission(appContext),
+                    fullScreenCallIntentGranted = SovereignNotificationChannels.canUseFullScreenIntent(appContext),
                     sseStatus = SseNotificationStreamClient.status.value,
                     sseLastError = SseNotificationStreamClient.lastError.value,
                     recentFeed = SseNotificationStreamClient.recentFeed.value,
@@ -954,6 +962,7 @@ class SettingsViewModel(
                 NotificationSettingsUiState.fromCore(
                     prefs = prefs,
                     osPermissionGranted = SovereignNotificationChannels.hasPostNotificationsPermission(appContext),
+                    fullScreenCallIntentGranted = SovereignNotificationChannels.canUseFullScreenIntent(appContext),
                     sseStatus = sseStatus,
                     sseLastError = sseError,
                     recentFeed = feed,
@@ -987,6 +996,7 @@ class SettingsViewModel(
                 notifications = NotificationSettingsUiState.fromCore(
                     prefs = prefs,
                     osPermissionGranted = SovereignNotificationChannels.hasPostNotificationsPermission(appContext),
+                    fullScreenCallIntentGranted = SovereignNotificationChannels.canUseFullScreenIntent(appContext),
                     sseStatus = SseNotificationStreamClient.status.value,
                     sseLastError = SseNotificationStreamClient.lastError.value,
                     recentFeed = SseNotificationStreamClient.recentFeed.value,
@@ -994,6 +1004,7 @@ class SettingsViewModel(
                 )
             )
         }
+        refreshCallPrivacyState(appContext)
     }
 
     fun toggleNotificationsEnabled(context: Context, enabled: Boolean) {
@@ -1347,6 +1358,156 @@ class SettingsViewModel(
                         )
                     }
                 }
+            }
+        }
+    }
+
+    // =========================================================================
+    // Call Privacy & Option A Blind Call Tokens (wk_...)
+    // =========================================================================
+
+    private fun startObservingCallPrivacyState(context: Context) {
+        val appCtx = context.applicationContext
+        refreshCallPrivacyState(appCtx)
+        if (isObservingCallPrivacy) return
+        isObservingCallPrivacy = true
+
+        viewModelScope.launch {
+            CallPrivacyPreferencesManager.observePreferences(appCtx).collect { callPrivacy ->
+                _uiState.update { it.copy(callPrivacy = callPrivacy) }
+            }
+        }
+        viewModelScope.launch {
+            CallHistoryRepository.getInstance(appCtx).localHistoryEnabled.collect { enabled ->
+                _uiState.update { it.copy(saveLocalCallHistory = enabled) }
+            }
+        }
+    }
+
+    fun refreshCallPrivacyState(context: Context) {
+        val appCtx = context.applicationContext
+        val snapshot = CallPrivacyPreferencesManager.getPreferences(appCtx)
+        _uiState.update { it.copy(callPrivacy = snapshot) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val historyEnabled = CallHistoryRepository.getInstance(appCtx).syncPreferenceState()
+            val syncedCount = BlindCallTokenManager.getSyncedPeersCount(appCtx)
+            _uiState.update {
+                it.copy(
+                    syncedCallTokenPeersCount = syncedCount,
+                    saveLocalCallHistory = historyEnabled
+                )
+            }
+        }
+    }
+
+    fun togglePreferBlindCallTokens(context: Context, enabled: Boolean) {
+        val appCtx = context.applicationContext
+        val updated = CallPrivacyPreferencesManager.setPreferBlindCallTokens(appCtx, enabled)
+        _uiState.update { it.copy(callPrivacy = updated) }
+        if (enabled) {
+            viewModelScope.launch(Dispatchers.IO) {
+                BlindCallTokenManager.broadcastOwnCallWakeupTokenIfNeeded(appCtx, force = false)
+                val syncedCount = BlindCallTokenManager.getSyncedPeersCount(appCtx)
+                _uiState.update { it.copy(syncedCallTokenPeersCount = syncedCount) }
+            }
+        }
+    }
+
+    fun toggleRequireBlindCallTokensStrictly(context: Context, strict: Boolean) {
+        val updated = CallPrivacyPreferencesManager.setRequireBlindCallTokensStrictly(context.applicationContext, strict)
+        _uiState.update { it.copy(callPrivacy = updated) }
+    }
+
+    fun setDirectP2PConfirmSheetVisible(show: Boolean) {
+        _uiState.update { it.copy(showDirectP2PConfirmSheet = show) }
+    }
+
+    fun setRelayOnlyIpPrivacy(context: Context, relayOnly: Boolean) {
+        val updated = CallPrivacyPreferencesManager.setRelayOnlyIpPrivacy(context.applicationContext, relayOnly)
+        _uiState.update {
+            it.copy(
+                callPrivacy = updated,
+                showDirectP2PConfirmSheet = false,
+                feedbackMessage = if (relayOnly) {
+                    "Relay-Only IP Privacy enabled (TURN forced)."
+                } else {
+                    "Direct P2P enabled for verified contacts."
+                }
+            )
+        }
+    }
+
+    fun toggleUseCbrOpus(context: Context, enabled: Boolean) {
+        val updated = CallPrivacyPreferencesManager.setUseCbrOpus(context.applicationContext, enabled)
+        _uiState.update { it.copy(callPrivacy = updated) }
+    }
+
+    fun toggleSaveLocalCallHistory(context: Context, enabled: Boolean) {
+        val appCtx = context.applicationContext
+        _uiState.update { it.copy(saveLocalCallHistory = enabled) }
+        viewModelScope.launch {
+            CallHistoryRepository.getInstance(appCtx).setLocalHistoryEnabled(enabled)
+        }
+    }
+
+    fun syncBlindCallTokensNow(context: Context) {
+        val appCtx = context.applicationContext
+        if (_uiState.value.isSyncingCallTokens || _uiState.value.isRotatingCallToken) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSyncingCallTokens = true) }
+            val result = withContext(Dispatchers.IO) {
+                if (CallPrivacyPreferencesManager.getPreferences(appCtx).ownCallWakeupToken.isNullOrBlank()) {
+                    PushNotificationCoordinator.syncPushTokenWithBackend(appCtx, rotateWakeupToken = false)
+                }
+                val sent = BlindCallTokenManager.broadcastOwnCallWakeupTokenIfNeeded(appCtx, force = true)
+                val syncedCount = BlindCallTokenManager.getSyncedPeersCount(appCtx)
+                val hasOwnToken = !CallPrivacyPreferencesManager.getPreferences(appCtx).ownCallWakeupToken.isNullOrBlank()
+                Triple(hasOwnToken, sent, syncedCount)
+            }
+            val (hasOwnToken, sent, syncedCount) = result
+            _uiState.update {
+                it.copy(
+                    isSyncingCallTokens = false,
+                    syncedCallTokenPeersCount = syncedCount,
+                    feedbackMessage = when {
+                        !hasOwnToken -> "Push channel not registered yet. Enable Notifications first."
+                        sent > 0 -> "Synced blind call token to $sent active contact(s)."
+                        else -> "Call token synced ($syncedCount peer token(s) cached)."
+                    }
+                )
+            }
+        }
+    }
+
+    fun rotateBlindCallTokenNow(context: Context) {
+        val appCtx = context.applicationContext
+        if (_uiState.value.isSyncingCallTokens || _uiState.value.isRotatingCallToken) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isRotatingCallToken = true) }
+            val rotateResult = withContext(Dispatchers.IO) {
+                BlindCallTokenManager.rotateOwnCallWakeupToken(appCtx)
+            }
+            val syncedCount = withContext(Dispatchers.IO) {
+                BlindCallTokenManager.getSyncedPeersCount(appCtx)
+            }
+            _uiState.update { state ->
+                val message = rotateResult.fold(
+                    onSuccess = { (_, sentPeers) ->
+                        if (sentPeers > 0) {
+                            "Rotated blind call token and notified $sentPeers contact(s)."
+                        } else {
+                            "Rotated blind call token on server."
+                        }
+                    },
+                    onFailure = { err ->
+                        err.message ?: "Failed to rotate blind call token."
+                    }
+                )
+                state.copy(
+                    isRotatingCallToken = false,
+                    syncedCallTokenPeersCount = syncedCount,
+                    feedbackMessage = message
+                )
             }
         }
     }

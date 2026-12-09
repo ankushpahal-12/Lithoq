@@ -6,19 +6,21 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -27,10 +29,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -68,19 +72,24 @@ fun LinkedDevicesScreen(
     val clipboardManager = LocalClipboardManager.current
     val uiState by viewModel.uiState.collectAsState()
 
-    val bgScreen = Color(0xFFF8FAFC)
-    val cardWhite = Color(0xFFFFFFFF)
+    val surfaceMuted = Color(0xFFF4F7F9)
+    val dividerSubtle = Color(0xFFF1F5F9)
     val primaryTeal = Color(0xFF1E758C)
     val tealSoft = Color(0xFFE6F4F8)
     val textPrimary = Color(0xFF0F172A)
     val textSecondary = Color(0xFF64748B)
     val textMuted = Color(0xFF94A3B8)
-    val borderLight = Color(0xFFE2E8F0)
     val emeraldActive = Color(0xFF059669)
     val emeraldBg = Color(0xFFECFDF5)
     val crimsonRed = Color(0xFFDC2626)
     val crimsonBg = Color(0xFFFEF2F2)
-    val crimsonBorder = Color(0xFFFECACA)
+
+    val listState = rememberLazyListState()
+    val isScrolled by remember {
+        derivedStateOf {
+            listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 12
+        }
+    }
 
     LaunchedEffect(Unit) {
         viewModel.loadSessions(context)
@@ -96,6 +105,9 @@ fun LinkedDevicesScreen(
     BackHandler {
         when {
             uiState.isSubmittingAction -> Unit
+            uiState.showCompanionLinkSheet -> {
+                viewModel.dismissCompanionLinkSheet()
+            }
             uiState.selectedSession != null && uiState.sheetStep != DeviceSheetStep.DETAILS -> {
                 viewModel.navigateSheetStep(DeviceSheetStep.DETAILS)
             }
@@ -115,161 +127,249 @@ fun LinkedDevicesScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(bgScreen)
+            .background(Color.White)
     ) {
         Column(
             modifier = Modifier.fillMaxSize(),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            // ── 1. Edge-to-Edge White Sticky Top Strip (Zero Border Radius) ──
+            // Flat White Top Bar (elevates subtly on scroll, zero box border)
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RectangleShape,
-                color = cardWhite,
-                shadowElevation = 2.dp
+                color = Color.White,
+                shadowElevation = if (isScrolled) 2.dp else 0.dp
             ) {
-                Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .statusBarsPadding()
+                        .heightIn(min = 56.dp)
+                        .padding(horizontal = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .statusBarsPadding()
-                            .heightIn(min = 56.dp)
-                            .padding(horizontal = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        modifier = Modifier.weight(1f)
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            IconButton(onClick = onBackClick) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                                    contentDescription = "Back",
-                                    tint = textPrimary
-                                )
-                            }
-                            Spacer(modifier = Modifier.width(2.dp))
-                            Text(
-                                text = "Linked Devices",
-                                color = textPrimary,
-                                fontSize = metrics.clampedSp(18f),
-                                fontWeight = FontWeight.ExtraBold,
-                                letterSpacing = (-0.3).sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                        IconButton(onClick = onBackClick) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = "Back",
+                                tint = textPrimary
                             )
                         }
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "Linked devices",
+                            color = textPrimary,
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = (-0.3).sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
 
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(2.dp),
-                            modifier = Modifier.padding(end = 4.dp)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.padding(end = 6.dp)
+                    ) {
+                        Surface(
+                            color = tealSoft,
+                            shape = CircleShape
                         ) {
-                            Surface(
-                                color = tealSoft,
-                                shape = RoundedCornerShape(16.dp)
-                            ) {
-                                Text(
-                                    text = "$activeCount active",
-                                    color = primaryTeal,
-                                    fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                                )
-                            }
-                            IconButton(
-                                onClick = { viewModel.loadSessions(context) },
-                                enabled = !uiState.isLoading,
-                                modifier = Modifier.size(36.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Refresh,
-                                    contentDescription = "Refresh Devices",
-                                    tint = textSecondary,
-                                    modifier = Modifier.size(19.dp)
-                                )
-                            }
+                            Text(
+                                text = "$activeCount active",
+                                color = primaryTeal,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = { viewModel.loadSessions(context) },
+                            enabled = !uiState.isLoading,
+                            modifier = Modifier.size(36.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Refresh,
+                                contentDescription = "Refresh devices",
+                                tint = textSecondary,
+                                modifier = Modifier.size(19.dp)
+                            )
                         }
                     }
-                    HorizontalDivider(thickness = 1.dp, color = borderLight)
                 }
             }
 
-            // ── 2. Clean Scrollable Device List ──
+            // Clean Cardless Device List
             LazyColumn(
+                state = listState,
                 modifier = Modifier
                     .weight(1f)
                     .responsiveMaxWidth(metrics.maxFormWidth)
                     .navigationBarsPadding(),
-                contentPadding = PaddingValues(
-                    horizontal = metrics.screenPaddingH,
-                    vertical = metrics.sectionSpacing
-                ),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                contentPadding = PaddingValues(top = 6.dp, bottom = 32.dp)
             ) {
                 item {
                     Text(
-                        text = "Manage phones, browsers, and desktop sessions signed into your account. Tap any device to view details or remove access.",
+                        text = "Use Lithoq on your computer or browser alongside this phone. Tap any device to see details or sign out.",
                         color = textSecondary,
-                        fontSize = 13.sp,
-                        lineHeight = 18.sp,
-                        modifier = Modifier.padding(horizontal = 2.dp)
+                        fontSize = 13.5.sp,
+                        lineHeight = 19.sp,
+                        modifier = Modifier.padding(horizontal = metrics.screenPaddingH, vertical = 8.dp)
                     )
-                }
 
-                if (uiState.isDemoMode) {
-                    item {
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = tealSoft,
-                            border = BorderStroke(1.dp, primaryTeal.copy(alpha = 0.2f))
+                    Spacer(modifier = Modifier.height(6.dp))
+
+                    // Link a Device Action Row
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { viewModel.openCompanionLinkSheet() }
+                            .padding(horizontal = metrics.screenPaddingH, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(42.dp)
+                                .clip(CircleShape)
+                                .background(tealSoft),
+                            contentAlignment = Alignment.Center
                         ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Info,
-                                    contentDescription = null,
-                                    tint = primaryTeal,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Text(
-                                    text = "UI test mode: showing sample companion devices alongside this phone.",
-                                    color = primaryTeal,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Medium
-                                )
+                            Icon(
+                                imageVector = Icons.Default.QrCode2,
+                                contentDescription = null,
+                                tint = primaryTeal,
+                                modifier = Modifier.size(21.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(14.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Link a device",
+                                color = primaryTeal,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "Pair Lithoq Desktop or Web",
+                                color = textSecondary,
+                                fontSize = 12.sp
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.Default.ChevronRight,
+                            contentDescription = null,
+                            tint = textMuted,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+
+                    // Sync Chats & Calls Row
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(enabled = !uiState.isSyncingHistory) {
+                                viewModel.syncEncryptedHistoryNow(context)
                             }
+                            .padding(horizontal = metrics.screenPaddingH, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(42.dp)
+                                .clip(CircleShape)
+                                .background(surfaceMuted),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Sync,
+                                contentDescription = null,
+                                tint = primaryTeal,
+                                modifier = Modifier.size(21.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(14.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Sync recent chats",
+                                color = textPrimary,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = uiState.lastSyncSummary ?: "Keep messages and calls in sync across devices",
+                                color = textSecondary,
+                                fontSize = 12.sp,
+                                lineHeight = 16.sp
+                            )
+                        }
+                        if (uiState.isSyncingHistory) {
+                            CircularProgressIndicator(
+                                color = primaryTeal,
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp
+                            )
+                        } else {
+                            Text(
+                                text = "Sync",
+                                color = primaryTeal,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
                         }
                     }
+
+                    Spacer(modifier = Modifier.height(6.dp))
+                    HorizontalDivider(color = dividerSubtle)
                 }
 
-                // Section 1: Current Device
+                // Section 1: This Device
                 item {
-                    SectionLabel(text = "THIS DEVICE")
+                    SectionLabel(
+                        text = "THIS DEVICE",
+                        modifier = Modifier.padding(
+                            start = metrics.screenPaddingH,
+                            end = metrics.screenPaddingH,
+                            top = 16.dp,
+                            bottom = 4.dp
+                        )
+                    )
                 }
 
                 if (currentSession != null) {
                     item {
-                        DeviceSessionCard(
+                        DeviceSessionRow(
                             session = currentSession,
                             isCurrent = true,
+                            horizontalPadding = metrics.screenPaddingH,
                             onClick = { viewModel.openSessionSheet(currentSession) }
                         )
                     }
                 }
 
-                // Section 2: Companion Devices
+                item {
+                    HorizontalDivider(
+                        color = dividerSubtle,
+                        modifier = Modifier.padding(top = 6.dp)
+                    )
+                }
+
+                // Section 2: Linked Devices
                 item {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(top = 6.dp),
+                            .padding(
+                                start = metrics.screenPaddingH,
+                                end = metrics.screenPaddingH,
+                                top = 16.dp,
+                                bottom = 4.dp
+                            ),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -278,8 +378,8 @@ fun LinkedDevicesScreen(
                             Text(
                                 text = "${companionSessions.size} linked",
                                 color = textSecondary,
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.SemiBold
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium
                             )
                         }
                     }
@@ -287,48 +387,41 @@ fun LinkedDevicesScreen(
 
                 if (!uiState.errorMessage.isNullOrBlank()) {
                     item {
-                        Surface(
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(14.dp),
-                            color = Color(0xFFFFFBEB),
-                            border = BorderStroke(1.dp, Color(0xFFFDE68A))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = metrics.screenPaddingH, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                modifier = Modifier.weight(1f),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Row(
-                                    modifier = Modifier.weight(1f),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.WifiOff,
-                                        contentDescription = null,
-                                        tint = Color(0xFFD97706),
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Text(
-                                        text = "Could not sync companion devices from server.",
-                                        color = Color(0xFF92400E),
-                                        fontSize = 12.sp,
-                                        lineHeight = 16.sp
-                                    )
-                                }
-                                TextButton(
-                                    onClick = { viewModel.loadSessions(context) },
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
-                                ) {
-                                    Text(
-                                        text = "Retry",
-                                        color = primaryTeal,
-                                        fontSize = 12.5.sp,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
+                                Icon(
+                                    imageVector = Icons.Default.WifiOff,
+                                    contentDescription = null,
+                                    tint = Color(0xFFD97706),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = "Couldn't refresh other devices right now.",
+                                    color = Color(0xFF92400E),
+                                    fontSize = 12.5.sp,
+                                    lineHeight = 16.sp
+                                )
+                            }
+                            TextButton(
+                                onClick = { viewModel.loadSessions(context) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = "Retry",
+                                    color = primaryTeal,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
                             }
                         }
                     }
@@ -351,60 +444,179 @@ fun LinkedDevicesScreen(
                     }
                 } else if (companionSessions.isEmpty()) {
                     item {
-                        Surface(
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(16.dp),
-                            color = cardWhite,
-                            border = BorderStroke(1.dp, borderLight)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = metrics.screenPaddingH, vertical = 24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 20.dp, vertical = 22.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Devices,
-                                    contentDescription = null,
-                                    tint = textMuted,
-                                    modifier = Modifier.size(30.dp)
-                                )
-                                Text(
-                                    text = "No other devices linked",
-                                    color = textPrimary,
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                Text(
-                                    text = "Your account is active only on this phone right now.",
-                                    color = textSecondary,
-                                    fontSize = 12.sp,
-                                    textAlign = TextAlign.Center
-                                )
-                            }
+                            Icon(
+                                imageVector = Icons.Default.Devices,
+                                contentDescription = null,
+                                tint = textMuted,
+                                modifier = Modifier.size(30.dp)
+                            )
+                            Text(
+                                text = "No other devices linked",
+                                color = textPrimary,
+                                fontSize = 14.5.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "Only this phone is currently signed into your account.",
+                                color = textSecondary,
+                                fontSize = 12.5.sp,
+                                textAlign = TextAlign.Center
+                            )
                         }
                     }
                 } else {
                     items(companionSessions, key = { it.sessionId }) { session ->
-                        DeviceSessionCard(
+                        DeviceSessionRow(
                             session = session,
                             isCurrent = false,
+                            horizontalPadding = metrics.screenPaddingH,
                             onClick = { viewModel.openSessionSheet(session) }
                         )
                     }
                 }
+            }
+        }
+    }
 
-                item {
-                    Text(
-                        text = "Companion desktop and web QR pairing will be added in a future update.",
-                        color = textMuted,
-                        fontSize = 11.5.sp,
-                        textAlign = TextAlign.Center,
+    if (uiState.showCompanionLinkSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { viewModel.dismissCompanionLinkSheet() },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = Color.White,
+            shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+            dragHandle = {
+                Box(
+                    modifier = Modifier
+                        .padding(top = 10.dp, bottom = 2.dp)
+                        .width(36.dp)
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(Color(0xFFCBD5E1))
+                )
+            }
+        ) {
+            Column(
+                modifier = Modifier
+                    .align(Alignment.CenterHorizontally)
+                    .responsiveMaxWidth(metrics.maxSheetWidth)
+                    .navigationBarsPadding()
+                    .imePadding()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = metrics.modalPaddingH)
+                    .padding(top = 6.dp, bottom = 22.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = "Link a device",
+                    color = textPrimary,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "Paste the pairing link from Lithoq Desktop or Web. Your messages stay end-to-end encrypted.",
+                    color = textSecondary,
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 54.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(surfaceMuted)
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    contentAlignment = Alignment.CenterStart
+                ) {
+                    if (uiState.companionUriInput.isEmpty()) {
+                        Text(
+                            text = "lithoq://link?...",
+                            color = textMuted,
+                            fontSize = 14.sp
+                        )
+                    }
+                    BasicTextField(
+                        value = uiState.companionUriInput,
+                        onValueChange = { viewModel.onCompanionUriChanged(it) },
+                        maxLines = 4,
+                        cursorBrush = SolidColor(primaryTeal),
+                        textStyle = TextStyle(color = textPrimary, fontSize = 14.sp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                uiState.parsedCompanionPreview?.let { parsed ->
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(top = 6.dp, bottom = 16.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(surfaceMuted)
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(text = "Device", color = textSecondary, fontSize = 12.5.sp)
+                            Text(
+                                text = "${parsed.companionDeviceName} (${parsed.companionPlatform})",
+                                color = textPrimary,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(text = "Verification code", color = textSecondary, fontSize = 12.5.sp)
+                            Text(
+                                text = parsed.verificationCode,
+                                color = primaryTeal,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        }
+                    }
+                }
+                uiState.companionLinkError?.let { errText ->
+                    Text(
+                        text = errText,
+                        color = crimsonRed,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium
                     )
+                }
+                Button(
+                    onClick = { viewModel.approveCompanionLink(context) },
+                    enabled = uiState.parsedCompanionPreview != null && !uiState.isSubmittingAction,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = LithoqMetrics.smallButtonMinHeight),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = primaryTeal)
+                ) {
+                    if (uiState.isSubmittingAction) {
+                        CircularProgressIndicator(
+                            color = Color.White,
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp
+                        )
+                    } else {
+                        Text(
+                            text = "Link device",
+                            color = Color.White,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                 }
             }
         }
@@ -415,7 +627,7 @@ fun LinkedDevicesScreen(
         ModalBottomSheet(
             onDismissRequest = { viewModel.dismissSheet() },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            containerColor = cardWhite,
+            containerColor = Color.White,
             shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
             dragHandle = {
                 Box(
@@ -450,13 +662,15 @@ fun LinkedDevicesScreen(
                             DeviceDetailsSheetContent(
                                 session = session,
                                 primaryTeal = primaryTeal,
+                                tealSoft = tealSoft,
+                                surfaceMuted = surfaceMuted,
                                 textPrimary = textPrimary,
                                 textSecondary = textSecondary,
                                 textMuted = textMuted,
-                                borderLight = borderLight,
                                 emeraldActive = emeraldActive,
                                 emeraldBg = emeraldBg,
                                 crimsonRed = crimsonRed,
+                                crimsonBg = crimsonBg,
                                 onDismiss = { viewModel.dismissSheet() },
                                 onCopySessionId = {
                                     clipboardManager.setText(AnnotatedString(session.sessionId))
@@ -471,9 +685,9 @@ fun LinkedDevicesScreen(
                             DeviceConfirmRevokeContent(
                                 session = session,
                                 isSubmitting = uiState.isSubmittingAction,
+                                surfaceMuted = surfaceMuted,
                                 textPrimary = textPrimary,
                                 textSecondary = textSecondary,
-                                borderLight = borderLight,
                                 crimsonRed = crimsonRed,
                                 crimsonBg = crimsonBg,
                                 onConfirm = { viewModel.confirmRevokeSelected(context) },
@@ -488,13 +702,12 @@ fun LinkedDevicesScreen(
                                 isPinVisible = uiState.isWipePinVisible,
                                 wipeError = uiState.wipeError,
                                 isSubmitting = uiState.isSubmittingAction,
+                                surfaceMuted = surfaceMuted,
                                 primaryTeal = primaryTeal,
                                 textPrimary = textPrimary,
                                 textSecondary = textSecondary,
-                                borderLight = borderLight,
                                 crimsonRed = crimsonRed,
                                 crimsonBg = crimsonBg,
-                                crimsonBorder = crimsonBorder,
                                 onPinChange = { viewModel.onWipePinChanged(it) },
                                 onTogglePinVisibility = { viewModel.toggleWipePinVisibility() },
                                 onConfirm = { viewModel.confirmRemoteWipeSelected(context) },
@@ -509,34 +722,37 @@ fun LinkedDevicesScreen(
 }
 
 @Composable
-private fun SectionLabel(text: String) {
+private fun SectionLabel(
+    text: String,
+    modifier: Modifier = Modifier
+) {
     Text(
         text = text,
         color = Color(0xFF64748B),
-        fontSize = 11.sp,
+        fontSize = 11.5.sp,
         fontWeight = FontWeight.Bold,
         letterSpacing = 0.8.sp,
-        modifier = Modifier.padding(horizontal = 2.dp)
+        modifier = modifier
     )
 }
 
 @Composable
-private fun DeviceSessionCard(
+private fun DeviceSessionRow(
     session: ActiveSessionResponse,
     isCurrent: Boolean,
+    horizontalPadding: androidx.compose.ui.unit.Dp,
     onClick: () -> Unit
 ) {
-    val cardWhite = Color(0xFFFFFFFF)
     val textPrimary = Color(0xFF0F172A)
     val textSecondary = Color(0xFF64748B)
     val textMuted = Color(0xFF94A3B8)
-    val borderLight = Color(0xFFE2E8F0)
     val primaryTeal = Color(0xFF1E758C)
+    val tealSoft = Color(0xFFE6F4F8)
     val emeraldActive = Color(0xFF059669)
     val emeraldBg = Color(0xFFECFDF5)
 
     val displayName = session.deviceName?.takeIf { it.isNotBlank() }
-        ?: if (isCurrent) "This Android Phone" else "Companion Device"
+        ?: if (isCurrent) "This Android Phone" else "Linked device"
 
     val platformLabel = formatPlatformName(session.platform)
     val activityLabel = if (isCurrent) {
@@ -544,96 +760,79 @@ private fun DeviceSessionCard(
     } else {
         formatSessionTime(session.lastActiveAt, fallback = "Recently active")
     }
-    val subtitleText = buildString {
-        append(platformLabel)
-        append(" • ")
-        append(activityLabel)
-        if (session.dpopBound) {
-            append(" • DPoP")
-        }
-    }
+    val subtitleText = "$platformLabel • $activityLabel"
 
-    Surface(
+    Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .clickable(onClick = onClick),
-        shape = RoundedCornerShape(16.dp),
-        color = cardWhite,
-        border = BorderStroke(1.dp, borderLight)
+            .clickable(onClick = onClick)
+            .padding(horizontal = horizontalPadding, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        Row(
+        Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 13.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                .size(42.dp)
+                .clip(CircleShape)
+                .background(if (isCurrent) emeraldBg else tealSoft),
+            contentAlignment = Alignment.Center
         ) {
-            Box(
-                modifier = Modifier
-                    .size(42.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(if (isCurrent) emeraldBg else Color(0xFFF1F5F9)),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = resolveDeviceIcon(session),
-                    contentDescription = null,
-                    tint = if (isCurrent) emeraldActive else primaryTeal,
-                    modifier = Modifier.size(21.dp)
-                )
-            }
-
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(3.dp)
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text(
-                        text = displayName,
-                        color = textPrimary,
-                        fontSize = 14.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false)
-                    )
-                    if (isCurrent) {
-                        Surface(
-                            color = emeraldBg,
-                            shape = RoundedCornerShape(6.dp)
-                        ) {
-                            Text(
-                                text = "CURRENT",
-                                color = emeraldActive,
-                                fontSize = 9.5.sp,
-                                fontWeight = FontWeight.Bold,
-                                letterSpacing = 0.4.sp,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                            )
-                        }
-                    }
-                }
-
-                Text(
-                    text = subtitleText,
-                    color = textSecondary,
-                    fontSize = 12.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
             Icon(
-                imageVector = Icons.Default.ChevronRight,
-                contentDescription = "Details",
-                tint = textMuted,
-                modifier = Modifier.size(20.dp)
+                imageVector = resolveDeviceIcon(session),
+                contentDescription = null,
+                tint = if (isCurrent) emeraldActive else primaryTeal,
+                modifier = Modifier.size(21.dp)
             )
         }
+
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = displayName,
+                    color = textPrimary,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                if (isCurrent) {
+                    Surface(
+                        color = emeraldBg,
+                        shape = CircleShape
+                    ) {
+                        Text(
+                            text = "This device",
+                            color = emeraldActive,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+            }
+
+            Text(
+                text = subtitleText,
+                color = textSecondary,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        Icon(
+            imageVector = Icons.Default.ChevronRight,
+            contentDescription = "Details",
+            tint = textMuted,
+            modifier = Modifier.size(18.dp)
+        )
     }
 }
 
@@ -641,20 +840,22 @@ private fun DeviceSessionCard(
 private fun DeviceDetailsSheetContent(
     session: ActiveSessionResponse,
     primaryTeal: Color,
+    tealSoft: Color,
+    surfaceMuted: Color,
     textPrimary: Color,
     textSecondary: Color,
     textMuted: Color,
-    borderLight: Color,
     emeraldActive: Color,
     emeraldBg: Color,
     crimsonRed: Color,
+    crimsonBg: Color,
     onDismiss: () -> Unit,
     onCopySessionId: () -> Unit,
     onRequestRevoke: () -> Unit,
     onRequestWipe: () -> Unit
 ) {
     val deviceName = session.deviceName?.takeIf { it.isNotBlank() }
-        ?: if (session.isCurrent) "This Android Phone" else "Companion Device"
+        ?: if (session.isCurrent) "This Android Phone" else "Linked device"
     val platformLabel = formatPlatformName(session.platform)
     val shortDeviceId = formatShortId(session.deviceId ?: session.sessionId)
     val shortSessionId = if (session.sessionId.length > 14) {
@@ -667,7 +868,6 @@ private fun DeviceDetailsSheetContent(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // Compact Single-Row Header
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -676,8 +876,8 @@ private fun DeviceDetailsSheetContent(
             Box(
                 modifier = Modifier
                     .size(44.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(if (session.isCurrent) emeraldBg else Color(0xFFE6F4F8)),
+                    .clip(CircleShape)
+                    .background(if (session.isCurrent) emeraldBg else tealSoft),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
@@ -692,15 +892,15 @@ private fun DeviceDetailsSheetContent(
                 Text(
                     text = deviceName,
                     color = textPrimary,
-                    fontSize = 16.5.sp,
+                    fontSize = 17.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = if (session.isCurrent) "$platformLabel • Current device" else "$platformLabel • Companion session",
+                    text = if (session.isCurrent) "$platformLabel • This device" else "$platformLabel • Linked device",
                     color = textSecondary,
-                    fontSize = 12.sp,
+                    fontSize = 12.5.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -711,7 +911,7 @@ private fun DeviceDetailsSheetContent(
                 modifier = Modifier
                     .size(32.dp)
                     .clip(CircleShape)
-                    .background(Color(0xFFF1F5F9))
+                    .background(surfaceMuted)
             ) {
                 Icon(
                     imageVector = Icons.Default.Close,
@@ -722,139 +922,116 @@ private fun DeviceDetailsSheetContent(
             }
         }
 
-        // Single Clean Metadata Card (Aligned 42% / 58% Columns — zero collisions)
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(14.dp),
-            color = Color(0xFFF8FAFC),
-            border = BorderStroke(1.dp, borderLight)
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 4.dp)
-            ) {
-                DetailRow(
-                    label = "Status",
-                    value = if (session.isCurrent) "Active (Current)" else "Active",
-                    valueColor = emeraldActive
-                )
-                RowDivider(borderLight)
-                DetailRow(
-                    label = "Platform",
-                    value = buildString {
-                        append(platformLabel)
-                        session.deviceType?.takeIf { it.isNotBlank() }?.let {
-                            append(" · ")
-                            append(it.lowercase().replaceFirstChar { ch -> ch.uppercase() })
-                        }
+        Column(modifier = Modifier.fillMaxWidth()) {
+            DetailRow(
+                label = "Status",
+                value = "Active",
+                valueColor = emeraldActive
+            )
+            DetailRow(
+                label = "Platform",
+                value = buildString {
+                    append(platformLabel)
+                    session.deviceType?.takeIf { it.isNotBlank() }?.let {
+                        append(" · ")
+                        append(it.lowercase().replaceFirstChar { ch -> ch.uppercase() })
                     }
-                )
-                RowDivider(borderLight)
+                }
+            )
+            DetailRow(
+                label = "Device ID",
+                value = shortDeviceId,
+                isMono = true
+            )
+            session.ipAddress?.takeIf { it.isNotBlank() }?.let { ip ->
                 DetailRow(
-                    label = "Device ID",
-                    value = shortDeviceId,
+                    label = "IP address",
+                    value = ip,
                     isMono = true
                 )
-                RowDivider(borderLight)
-                DetailRow(
-                    label = "IP Address",
-                    value = session.ipAddress?.takeIf { it.isNotBlank() } ?: "Unavailable",
-                    isMono = !session.ipAddress.isNullOrBlank()
-                )
-                RowDivider(borderLight)
-                DetailRow(
-                    label = "Last Active",
-                    value = if (session.isCurrent) {
-                        "Active now"
-                    } else {
-                        formatSessionTime(session.lastActiveAt, fallback = "Recently active")
-                    }
-                )
-                if (!session.createdAt.isNullOrBlank()) {
-                    RowDivider(borderLight)
-                    DetailRow(
-                        label = "Signed In",
-                        value = formatSessionTime(session.createdAt, fallback = session.createdAt)
-                    )
+            }
+            DetailRow(
+                label = "Last active",
+                value = if (session.isCurrent) {
+                    "Active now"
+                } else {
+                    formatSessionTime(session.lastActiveAt, fallback = "Recently active")
                 }
-                RowDivider(borderLight)
+            )
+            if (!session.createdAt.isNullOrBlank()) {
                 DetailRow(
-                    label = "Auth Binding",
-                    value = when {
-                        session.dpopBound && session.hardwareBound -> "DPoP + Hardware Attested"
-                        session.dpopBound -> "RFC 9449 DPoP"
-                        else -> "Session Token"
-                    },
-                    valueColor = if (session.dpopBound) emeraldActive else textPrimary
+                    label = "Signed in",
+                    value = formatSessionTime(session.createdAt, fallback = session.createdAt)
                 )
-                RowDivider(borderLight)
+            }
+            DetailRow(
+                label = "Security",
+                value = when {
+                    session.dpopBound && session.hardwareBound -> "Hardware-backed key"
+                    session.dpopBound -> "Device-bound key"
+                    else -> "Encrypted session"
+                },
+                valueColor = if (session.dpopBound) emeraldActive else textPrimary
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onCopySessionId)
+                    .padding(vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Session ID",
+                    color = textSecondary,
+                    fontSize = 12.5.sp,
+                    modifier = Modifier.weight(0.40f)
+                )
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable(onClick = onCopySessionId)
-                        .padding(vertical = 10.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.weight(0.60f),
+                    horizontalArrangement = Arrangement.End,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "Session ID",
-                        color = textSecondary,
-                        fontSize = 12.5.sp,
-                        modifier = Modifier.weight(0.40f)
+                        text = shortSessionId,
+                        color = textPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
-                    Row(
-                        modifier = Modifier.weight(0.60f),
-                        horizontalArrangement = Arrangement.End,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = shortSessionId,
-                            color = textPrimary,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            fontFamily = FontFamily.Monospace,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Icon(
-                            imageVector = Icons.Default.ContentCopy,
-                            contentDescription = "Copy Session ID",
-                            tint = textMuted,
-                            modifier = Modifier.size(14.dp)
-                        )
-                    }
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Icon(
+                        imageVector = Icons.Default.ContentCopy,
+                        contentDescription = "Copy Session ID",
+                        tint = textMuted,
+                        modifier = Modifier.size(14.dp)
+                    )
                 }
             }
         }
 
-        // Clean Proportional Actions
         if (session.isCurrent) {
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp),
-                color = emeraldBg,
-                border = BorderStroke(1.dp, emeraldActive.copy(alpha = 0.25f))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.CheckCircle,
-                        contentDescription = null,
-                        tint = emeraldActive,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Text(
-                        text = "This is your current mobile session. Sign out from Profile or Settings.",
-                        color = Color(0xFF065F46),
-                        fontSize = 12.sp,
-                        lineHeight = 16.sp
-                    )
-                }
+                Icon(
+                    imageVector = Icons.Default.CheckCircle,
+                    contentDescription = null,
+                    tint = emeraldActive,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = "You're using Lithoq on this phone right now.",
+                    color = Color(0xFF065F46),
+                    fontSize = 12.5.sp,
+                    lineHeight = 17.sp
+                )
             }
         } else {
             Column(
@@ -870,28 +1047,31 @@ private fun DeviceDetailsSheetContent(
                     colors = ButtonDefaults.buttonColors(containerColor = crimsonRed)
                 ) {
                     Icon(
-                        imageVector = Icons.Default.Logout,
+                        imageVector = Icons.AutoMirrored.Filled.Logout,
                         contentDescription = null,
                         tint = Color.White,
                         modifier = Modifier.size(17.dp)
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = "Log Out This Device",
+                        text = "Log out device",
                         color = Color.White,
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Bold
                     )
                 }
 
-                OutlinedButton(
+                Button(
                     onClick = onRequestWipe,
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = LithoqMetrics.smallButtonMinHeight),
                     shape = RoundedCornerShape(14.dp),
-                    border = BorderStroke(1.dp, crimsonRed.copy(alpha = 0.45f)),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = crimsonRed)
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = crimsonBg,
+                        contentColor = crimsonRed
+                    ),
+                    elevation = ButtonDefaults.buttonElevation(defaultElevation = 0.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Default.DeleteForever,
@@ -901,7 +1081,7 @@ private fun DeviceDetailsSheetContent(
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = "Remote Hardware Wipe",
+                        text = "Erase & log out remotely",
                         color = crimsonRed,
                         fontSize = 13.5.sp,
                         fontWeight = FontWeight.SemiBold
@@ -916,9 +1096,9 @@ private fun DeviceDetailsSheetContent(
 private fun DeviceConfirmRevokeContent(
     session: ActiveSessionResponse,
     isSubmitting: Boolean,
+    surfaceMuted: Color,
     textPrimary: Color,
     textSecondary: Color,
-    borderLight: Color,
     crimsonRed: Color,
     crimsonBg: Color,
     onConfirm: () -> Unit,
@@ -932,31 +1112,31 @@ private fun DeviceConfirmRevokeContent(
         Box(
             modifier = Modifier
                 .size(48.dp)
-                .clip(RoundedCornerShape(14.dp))
+                .clip(CircleShape)
                 .background(crimsonBg),
             contentAlignment = Alignment.Center
         ) {
             Icon(
-                imageVector = Icons.Default.Logout,
+                imageVector = Icons.AutoMirrored.Filled.Logout,
                 contentDescription = null,
                 tint = crimsonRed,
-                modifier = Modifier.size(24.dp)
+                modifier = Modifier.size(23.dp)
             )
         }
 
         Text(
-            text = "Log Out Companion Device?",
+            text = "Log out device?",
             color = textPrimary,
-            fontSize = 17.5.sp,
+            fontSize = 18.sp,
             fontWeight = FontWeight.Bold,
             textAlign = TextAlign.Center
         )
 
         Text(
-            text = "'${session.deviceName ?: "Companion Device"}' will be signed out immediately and disconnected from your account.",
+            text = "${session.deviceName ?: "This device"} will be signed out right away and won't receive new messages.",
             color = textSecondary,
-            fontSize = 13.sp,
-            lineHeight = 18.sp,
+            fontSize = 13.5.sp,
+            lineHeight = 19.sp,
             textAlign = TextAlign.Center
         )
 
@@ -981,23 +1161,27 @@ private fun DeviceConfirmRevokeContent(
                         modifier = Modifier.size(16.dp),
                         strokeWidth = 2.dp
                     )
-                    Text("Removing...", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                    Text("Logging out...", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold)
                 }
             } else {
-                Text("Yes, Log Out", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                Text("Log out", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold)
             }
         }
 
-        OutlinedButton(
+        Button(
             onClick = onBack,
             enabled = !isSubmitting,
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(min = LithoqMetrics.smallButtonMinHeight),
             shape = RoundedCornerShape(14.dp),
-            border = BorderStroke(1.dp, borderLight)
+            colors = ButtonDefaults.buttonColors(
+                containerColor = surfaceMuted,
+                contentColor = textPrimary
+            ),
+            elevation = ButtonDefaults.buttonElevation(defaultElevation = 0.dp)
         ) {
-            Text("Back", color = textPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+            Text("Cancel", color = textPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
         }
     }
 }
@@ -1009,13 +1193,12 @@ private fun DeviceConfirmWipeContent(
     isPinVisible: Boolean,
     wipeError: String?,
     isSubmitting: Boolean,
+    surfaceMuted: Color,
     primaryTeal: Color,
     textPrimary: Color,
     textSecondary: Color,
-    borderLight: Color,
     crimsonRed: Color,
     crimsonBg: Color,
-    crimsonBorder: Color,
     onPinChange: (String) -> Unit,
     onTogglePinVisibility: () -> Unit,
     onConfirm: () -> Unit,
@@ -1029,32 +1212,31 @@ private fun DeviceConfirmWipeContent(
         Box(
             modifier = Modifier
                 .size(48.dp)
-                .clip(RoundedCornerShape(14.dp))
-                .background(crimsonBg)
-                .clip(RoundedCornerShape(14.dp)),
+                .clip(CircleShape)
+                .background(crimsonBg),
             contentAlignment = Alignment.Center
         ) {
             Icon(
                 imageVector = Icons.Default.DeleteForever,
                 contentDescription = null,
                 tint = crimsonRed,
-                modifier = Modifier.size(24.dp)
+                modifier = Modifier.size(23.dp)
             )
         }
 
         Text(
-            text = "Arm Remote Hardware Wipe?",
+            text = "Erase device remotely?",
             color = textPrimary,
-            fontSize = 17.5.sp,
+            fontSize = 18.sp,
             fontWeight = FontWeight.Bold,
             textAlign = TextAlign.Center
         )
 
         Text(
-            text = "'${session.deviceName ?: "This device"}' will erase its local vault and keys next time it connects. Your current phone stays active.",
+            text = "${session.deviceName ?: "This device"} will delete its local messages and keys the next time it comes online. This phone won't be affected.",
             color = textSecondary,
-            fontSize = 12.5.sp,
-            lineHeight = 17.5.sp,
+            fontSize = 13.sp,
+            lineHeight = 18.sp,
             textAlign = TextAlign.Center
         )
 
@@ -1068,75 +1250,70 @@ private fun DeviceConfirmWipeContent(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "8-DIGIT SOVEREIGN PIN",
+                    text = "8-DIGIT PIN",
                     color = textSecondary,
-                    fontSize = 11.sp,
+                    fontSize = 11.5.sp,
                     fontWeight = FontWeight.Bold,
                     letterSpacing = 0.8.sp
                 )
                 Text(
                     text = "${pin.length}/8",
                     color = if (pin.length == 8) Color(0xFF059669) else Color(0xFF94A3B8),
-                    fontSize = 11.sp,
+                    fontSize = 11.5.sp,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.SemiBold
                 )
             }
 
-            OutlinedTextField(
-                value = pin,
-                onValueChange = onPinChange,
-                modifier = Modifier.fillMaxWidth(),
-                placeholder = {
-                    Text(
-                        text = "Enter 8-digit PIN",
-                        color = Color(0xFF94A3B8),
-                        fontSize = 13.5.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                },
-                leadingIcon = {
-                    Icon(
-                        imageVector = Icons.Default.Lock,
-                        contentDescription = null,
-                        tint = primaryTeal,
-                        modifier = Modifier.size(18.dp)
-                    )
-                },
-                trailingIcon = {
-                    IconButton(onClick = onTogglePinVisibility) {
-                        Icon(
-                            imageVector = if (isPinVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                            contentDescription = if (isPinVisible) "Hide PIN" else "Show PIN",
-                            tint = textSecondary,
-                            modifier = Modifier.size(19.dp)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(if (wipeError != null) crimsonBg else surfaceMuted)
+                    .padding(start = 14.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Lock,
+                    contentDescription = null,
+                    tint = if (wipeError != null) crimsonRed else primaryTeal,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Box(modifier = Modifier.weight(1f)) {
+                    if (pin.isEmpty()) {
+                        Text(
+                            text = "Enter 8-digit PIN",
+                            color = Color(0xFF94A3B8),
+                            fontSize = 14.sp
                         )
                     }
-                },
-                isError = wipeError != null,
-                singleLine = true,
-                maxLines = 1,
-                visualTransformation = if (isPinVisible) VisualTransformation.None else PasswordVisualTransformation(),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                textStyle = LocalTextStyle.current.copy(
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 15.sp,
-                    letterSpacing = if (pin.isNotEmpty() && !isPinVisible) 4.sp else 0.5.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = textPrimary
-                ),
-                shape = RoundedCornerShape(14.dp),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedContainerColor = Color(0xFFFAFAFA),
-                    unfocusedContainerColor = Color(0xFFFAFAFA),
-                    focusedBorderColor = if (wipeError != null) crimsonRed else primaryTeal,
-                    unfocusedBorderColor = if (wipeError != null) crimsonBorder else borderLight,
-                    focusedTextColor = textPrimary,
-                    unfocusedTextColor = textPrimary,
-                    cursorColor = primaryTeal
-                )
-            )
+                    BasicTextField(
+                        value = pin,
+                        onValueChange = onPinChange,
+                        singleLine = true,
+                        visualTransformation = if (isPinVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                        cursorBrush = SolidColor(primaryTeal),
+                        textStyle = TextStyle(
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 15.5.sp,
+                            letterSpacing = if (pin.isNotEmpty() && !isPinVisible) 4.sp else 0.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = textPrimary
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                IconButton(onClick = onTogglePinVisibility) {
+                    Icon(
+                        imageVector = if (isPinVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                        contentDescription = if (isPinVisible) "Hide PIN" else "Show PIN",
+                        tint = textSecondary,
+                        modifier = Modifier.size(19.dp)
+                    )
+                }
+            }
 
             if (!wipeError.isNullOrBlank()) {
                 Text(
@@ -1167,21 +1344,25 @@ private fun DeviceConfirmWipeContent(
                         modifier = Modifier.size(16.dp),
                         strokeWidth = 2.dp
                     )
-                    Text("Arming Wipe...", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                    Text("Scheduling wipe...", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold)
                 }
             } else {
-                Text("Arm Remote Wipe", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                Text("Erase device", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold)
             }
         }
 
-        OutlinedButton(
+        Button(
             onClick = onBack,
             enabled = !isSubmitting,
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(min = LithoqMetrics.smallButtonMinHeight),
             shape = RoundedCornerShape(14.dp),
-            border = BorderStroke(1.dp, borderLight)
+            colors = ButtonDefaults.buttonColors(
+                containerColor = surfaceMuted,
+                contentColor = textPrimary
+            ),
+            elevation = ButtonDefaults.buttonElevation(defaultElevation = 0.dp)
         ) {
             Text("Back", color = textPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
         }
@@ -1222,11 +1403,6 @@ private fun DetailRow(
             modifier = Modifier.weight(0.60f)
         )
     }
-}
-
-@Composable
-private fun RowDivider(color: Color) {
-    HorizontalDivider(color = color.copy(alpha = 0.7f), thickness = 0.8.dp)
 }
 
 private fun formatShortId(rawId: String): String {

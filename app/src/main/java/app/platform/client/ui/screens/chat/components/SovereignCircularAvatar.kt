@@ -3,7 +3,6 @@ package app.platform.client.ui.screens.chat.components
 import android.graphics.Bitmap
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -178,7 +177,7 @@ fun AvatarScrubPreviewSheet(
     val previewBitmap = remember(cleanBytes) {
         ChatFileHelper.decodeVerifiedAvatarBytes(cleanBytes)?.asImageBitmap()
     }
-    val dimLabel = if (privacyShieldMode) "320×320 Low-Detail" else "512×512 E2EE"
+    val dimLabel = if (privacyShieldMode) "320×320 standard" else "512×512 HD"
     val sizeKb = ((cleanBytes.size + 1023) / 1024).coerceAtLeast(1)
     val formatLabel = if (outputMimeType.equals("image/png", ignoreCase = true)) "PNG" else "JPEG"
 
@@ -186,13 +185,13 @@ fun AvatarScrubPreviewSheet(
     val tealSoft = Color(0xFFE6F4F8)
     val textPrimary = Color(0xFF0F172A)
     val textSecondary = Color(0xFF64748B)
-    val borderLight = Color(0xFFE2E8F0)
+    val surfaceMuted = Color(0xFFF4F7F9)
 
     SettingsBottomSheet(
         isOpen = true,
         onDismiss = { if (!isUploading) onDismiss() },
         title = title,
-        subtitle = "Circular icon preview • Scrubbed cleanly on device",
+        subtitle = "Preview before updating",
         icon = Icons.Default.VerifiedUser,
         iconTint = primaryTeal,
         iconBgColor = tealSoft,
@@ -207,14 +206,14 @@ fun AvatarScrubPreviewSheet(
                 modifier = Modifier
                     .size(104.dp)
                     .clip(CircleShape)
-                    .border(3.dp, primaryTeal.copy(alpha = 0.25f), CircleShape)
+                    .border(3.dp, primaryTeal.copy(alpha = 0.22f), CircleShape)
                     .background(Color(0xFFF1F5F9)),
                 contentAlignment = Alignment.Center
             ) {
                 if (previewBitmap != null) {
                     Image(
                         bitmap = previewBitmap,
-                        contentDescription = "Stripped circular preview",
+                        contentDescription = "Photo preview",
                         contentScale = ContentScale.Crop,
                         modifier = Modifier
                             .fillMaxSize()
@@ -224,9 +223,8 @@ fun AvatarScrubPreviewSheet(
             }
 
             Surface(
-                shape = RoundedCornerShape(12.dp),
+                shape = RoundedCornerShape(14.dp),
                 color = Color(0xFFECFDF5),
-                border = BorderStroke(1.dp, Color(0xFFA7F3D0)),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
@@ -242,14 +240,14 @@ fun AvatarScrubPreviewSheet(
                     )
                     Column {
                         Text(
-                            text = "EXIF, GPS & camera metadata removed • $dimLabel",
+                            text = "Location & camera metadata removed",
                             fontSize = 12.5.sp,
-                            fontWeight = FontWeight.Bold,
+                            fontWeight = FontWeight.SemiBold,
                             color = Color(0xFF065F46)
                         )
                         Text(
-                            text = "$sizeKb KB $formatLabel • Uniform 524,304 B Sphinx onion upload",
-                            fontSize = 11.sp,
+                            text = "$dimLabel • $sizeKb KB $formatLabel",
+                            fontSize = 11.5.sp,
                             color = Color(0xFF047857)
                         )
                     }
@@ -260,24 +258,23 @@ fun AvatarScrubPreviewSheet(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(Color(0xFFF8FAFC))
-                        .border(1.dp, borderLight, RoundedCornerShape(12.dp))
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(surfaceMuted)
                         .clickable(enabled = !isUploading) { onTogglePrivacyShield(!privacyShieldToggle) }
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Privacy Shield (Low-Detail 320px)",
-                            fontSize = 13.sp,
+                            text = "Privacy shield",
+                            fontSize = 13.5.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = textPrimary
                         )
                         Text(
-                            text = "Downscales & softens image against high-res scraping",
-                            fontSize = 11.sp,
+                            text = "Use a softer, lower-detail preview image",
+                            fontSize = 11.5.sp,
                             color = textSecondary
                         )
                     }
@@ -303,7 +300,7 @@ fun AvatarScrubPreviewSheet(
                         modifier = Modifier.size(15.dp)
                     )
                     Text(
-                        text = "Auto-Rotate & Shred Old Blob",
+                        text = "Auto-refresh photo",
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = textSecondary
@@ -313,23 +310,24 @@ fun AvatarScrubPreviewSheet(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    listOf(0 to "Off", 7 to "Weekly (7d)", 30 to "30 Days").forEach { (days, label) ->
+                    listOf(0 to "Off", 7 to "7 days", 30 to "30 days").forEach { (days, label) ->
                         val selected = rotateDays == days
                         FilterChip(
                             selected = selected,
                             onClick = { if (!isUploading) onRotateDaysChange(days) },
+                            border = null,
                             label = {
                                 Text(
                                     text = label,
-                                    fontSize = 11.5.sp,
-                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                                     textAlign = TextAlign.Center
                                 )
                             },
                             colors = FilterChipDefaults.filterChipColors(
                                 selectedContainerColor = primaryTeal,
                                 selectedLabelColor = Color.White,
-                                containerColor = Color(0xFFF8FAFC),
+                                containerColor = surfaceMuted,
                                 labelColor = textSecondary
                             )
                         )
@@ -361,7 +359,7 @@ fun AvatarScrubPreviewSheet(
                     colors = ButtonDefaults.buttonColors(containerColor = primaryTeal)
                 ) {
                     Text(
-                        text = if (isUploading) "Encrypting..." else "Save & Encrypt",
+                        text = if (isUploading) "Saving..." else "Save photo",
                         color = Color.White,
                         fontWeight = FontWeight.Bold
                     )

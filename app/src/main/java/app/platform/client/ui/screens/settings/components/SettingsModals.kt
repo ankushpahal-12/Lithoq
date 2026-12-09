@@ -41,10 +41,8 @@ fun WatchdogBottomSheet(
     onSelectHours: (Int) -> Unit
 ) {
     val primaryTeal = Color(0xFF1E758C)
-    val tealSoft = Color(0xFFE6F4F8)
     val textPrimary = Color(0xFF0F172A)
     val textSecondary = Color(0xFF64748B)
-    val borderLight = Color(0xFFE2E8F0)
     val watchdogOptions = listOf(24, 48, 72, 168)
 
     SettingsBottomSheet(
@@ -64,36 +62,27 @@ fun WatchdogBottomSheet(
 
         watchdogOptions.forEach { hours ->
             val isSelected = selectedHours == hours
-            Surface(
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .clickable(enabled = !isSaving) { onSelectHours(hours) },
-                shape = RoundedCornerShape(12.dp),
-                color = if (isSelected) tealSoft else Color(0xFFF8FAFC),
-                border = BorderStroke(1.dp, if (isSelected) primaryTeal else borderLight)
+                    .clickable(enabled = !isSaving) { onSelectHours(hours) }
+                    .padding(vertical = 12.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 13.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "$hours hours (${hours / 24} days)",
-                        fontSize = 14.sp,
-                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                        color = if (isSelected) primaryTeal else textPrimary
+                Text(
+                    text = "$hours hours (${hours / 24} days)",
+                    fontSize = 14.sp,
+                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                    color = if (isSelected) primaryTeal else textPrimary
+                )
+                if (isSelected) {
+                    Icon(
+                        imageVector = Icons.Default.Check,
+                        contentDescription = null,
+                        tint = primaryTeal,
+                        modifier = Modifier.size(18.dp)
                     )
-                    if (isSelected) {
-                        Icon(
-                            imageVector = Icons.Default.Check,
-                            contentDescription = null,
-                            tint = primaryTeal,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
                 }
             }
         }
@@ -140,43 +129,33 @@ fun TransportAuditBottomSheet(
     ) {
         if (buildReport != null) {
             val isStrictClean = buildReport.isFailClosedEnforced && buildReport.violations.isEmpty()
-            Surface(
+            Column(
                 modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp),
-                color = when {
-                    buildReport.violations.isNotEmpty() -> crimsonBg
-                    isStrictClean -> emeraldBg
-                    else -> tealSoft
-                },
-                border = BorderStroke(
-                    1.dp,
-                    when {
-                        buildReport.violations.isNotEmpty() -> crimsonRed.copy(alpha = 0.35f)
-                        isStrictClean -> emeraldActive.copy(alpha = 0.35f)
-                        else -> primaryTeal.copy(alpha = 0.25f)
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    text = if (buildReport.isFailClosedEnforced)
+                        "BUILD POLICY: FAIL-CLOSED RELEASE"
+                    else
+                        "BUILD POLICY: DEBUG SANDBOX",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.6.sp,
+                    color = when {
+                        buildReport.violations.isNotEmpty() -> crimsonRed
+                        isStrictClean -> emeraldActive
+                        else -> primaryTeal
                     }
                 )
-            ) {
-                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(
-                        text = if (buildReport.isFailClosedEnforced)
-                            "BUILD POLICY: FAIL-CLOSED RELEASE"
-                        else
-                            "BUILD POLICY: DEBUG SANDBOX",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = if (buildReport.violations.isNotEmpty()) crimsonRed else primaryTeal
-                    )
-                    Text(
-                        text = "HTTPS Only: ${if (buildReport.httpsOnlySatisfied) "Yes" else "Dev HTTP"} • " +
-                            "SPKI Pinning: ${if (buildReport.certificatePinningActive) "Armed" else "Off"} • " +
-                            "Anti-Tamper: ${if (buildReport.antiTamperActive) "Active" else "Alert"} • " +
-                            "Play Integrity: ${if (buildReport.playIntegrityConfigured) "Armed" else "Not Linked"}",
-                        fontSize = 12.sp,
-                        color = textSecondary,
-                        lineHeight = 16.sp
-                    )
-                }
+                Text(
+                    text = "HTTPS Only: ${if (buildReport.httpsOnlySatisfied) "Yes" else "Dev HTTP"} • " +
+                        "SPKI Pinning: ${if (buildReport.certificatePinningActive) "Armed" else "Off"} • " +
+                        "Anti-Tamper: ${if (buildReport.antiTamperActive) "Active" else "Alert"} • " +
+                        "Play Integrity: ${if (buildReport.playIntegrityConfigured) "Armed" else "Not Linked"}",
+                    fontSize = 12.sp,
+                    color = textSecondary,
+                    lineHeight = 16.sp
+                )
             }
         }
 
@@ -185,121 +164,109 @@ fun TransportAuditBottomSheet(
         val fallbackCount = transportCfg.bridgeUrls.size
         val frontingStatus = if (transportCfg.frontingHost.isNotBlank()) "Armed" else "Auto-Sync Pending"
 
-        Surface(
+        Column(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(14.dp),
-            color = Color(0xFFF8FAFC),
-            border = BorderStroke(1.dp, borderLight)
+            verticalArrangement = Arrangement.spacedBy(5.dp)
         ) {
-            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                text = "AUTOMATED TRANSPORT PIPELINE",
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                color = primaryTeal,
+                letterSpacing = 0.6.sp
+            )
+            Text(
+                text = "Active Route: ${uiState.activeTransportRoute}",
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = textPrimary,
+                lineHeight = 17.sp
+            )
+            Text(
+                text = "DNS: $dnsPolicyLabel • Auto-Failover: On (5m cooldown recovery) • " +
+                    "Sphinx File Onion: Active • Orbot SOCKS5: Auto on 127.0.0.1:9050 when running • " +
+                    "CDN Fronting: $frontingStatus • Verified Bridges: $fallbackCount",
+                fontSize = 12.sp,
+                color = textSecondary,
+                lineHeight = 16.sp
+            )
+        }
+
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Text(
+                text = "DEVICE ENVIRONMENT CHECKS",
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                color = textSecondary,
+                letterSpacing = 0.6.sp
+            )
+            if (uiState.environmentWarnings.isEmpty()) {
                 Text(
-                    text = "AUTOMATED TRANSPORT PIPELINE",
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = primaryTeal,
-                    letterSpacing = 0.6.sp
-                )
-                Text(
-                    text = "Active Route: ${uiState.activeTransportRoute}",
+                    text = "No USB debugging, active tracers, or external display mirroring detected.",
                     fontSize = 12.5.sp,
-                    fontWeight = FontWeight.SemiBold,
                     color = textPrimary,
                     lineHeight = 17.sp
                 )
-                Text(
-                    text = "DNS: $dnsPolicyLabel • Auto-Failover: On (5m cooldown recovery) • " +
-                        "Sphinx File Onion: Active • Orbot SOCKS5: Auto on 127.0.0.1:9050 when running • " +
-                        "CDN Fronting: $frontingStatus • Verified Bridges: $fallbackCount",
-                    fontSize = 12.sp,
-                    color = textSecondary,
-                    lineHeight = 16.sp
-                )
-            }
-        }
-
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(14.dp),
-            color = Color(0xFFF8FAFC),
-            border = BorderStroke(1.dp, borderLight)
-        ) {
-            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(
-                    text = "DEVICE ENVIRONMENT CHECKS",
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = textSecondary,
-                    letterSpacing = 0.6.sp
-                )
-                if (uiState.environmentWarnings.isEmpty()) {
+            } else {
+                uiState.environmentWarnings.forEach { warning ->
                     Text(
-                        text = "No USB debugging, active tracers, or external display mirroring detected.",
-                        fontSize = 12.5.sp,
-                        color = textPrimary,
-                        lineHeight = 17.sp
+                        text = "• $warning",
+                        fontSize = 12.sp,
+                        color = amberWarning,
+                        fontWeight = FontWeight.Medium
                     )
-                } else {
-                    uiState.environmentWarnings.forEach { warning ->
-                        Text(
-                            text = "• $warning",
-                            fontSize = 12.sp,
-                            color = amberWarning,
-                            fontWeight = FontWeight.Medium
-                        )
-                    }
                 }
             }
         }
 
-        Surface(
+        Column(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(14.dp),
-            color = Color(0xFFF8FAFC),
-            border = BorderStroke(1.dp, borderLight)
+            verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(
-                    text = "CONFIGURED SERVICE ENDPOINTS",
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = primaryTeal,
-                    letterSpacing = 0.6.sp
-                )
-                Text(
-                    text = "Identity (:8081): ${uiState.identityBaseUrl.ifBlank { "default" }}",
-                    fontSize = 11.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                    color = textPrimary
-                )
-                Text(
-                    text = "Messaging (:8082): ${uiState.messagingBaseUrl.ifBlank { "default" }}",
-                    fontSize = 11.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                    color = textPrimary
-                )
-                Text(
-                    text = "File Vault (:8083): ${uiState.fileBaseUrl.ifBlank { "default" }}",
-                    fontSize = 11.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                    color = textPrimary
-                )
-                if (NetworkEnvironmentConfig.isDebugBuild) {
-                    Spacer(modifier = Modifier.height(4.dp))
-                    OutlinedButton(
-                        onClick = onOpenDevServerUrls,
-                        modifier = Modifier.fillMaxWidth().heightIn(min = LithoqMetrics.smallButtonMinHeight),
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, primaryTeal)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Dns,
-                            contentDescription = null,
-                            tint = primaryTeal,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Configure Dev Server URLs", color = primaryTeal, fontWeight = FontWeight.SemiBold, fontSize = 12.5.sp)
-                    }
+            Text(
+                text = "CONFIGURED SERVICE ENDPOINTS",
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                color = primaryTeal,
+                letterSpacing = 0.6.sp
+            )
+            Text(
+                text = "Identity (:8081): ${uiState.identityBaseUrl.ifBlank { "default" }}",
+                fontSize = 11.5.sp,
+                fontFamily = FontFamily.Monospace,
+                color = textPrimary
+            )
+            Text(
+                text = "Messaging (:8082): ${uiState.messagingBaseUrl.ifBlank { "default" }}",
+                fontSize = 11.5.sp,
+                fontFamily = FontFamily.Monospace,
+                color = textPrimary
+            )
+            Text(
+                text = "File Vault (:8083): ${uiState.fileBaseUrl.ifBlank { "default" }}",
+                fontSize = 11.5.sp,
+                fontFamily = FontFamily.Monospace,
+                color = textPrimary
+            )
+            if (NetworkEnvironmentConfig.isDebugBuild) {
+                Spacer(modifier = Modifier.height(4.dp))
+                OutlinedButton(
+                    onClick = onOpenDevServerUrls,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = LithoqMetrics.smallButtonMinHeight),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, primaryTeal)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Dns,
+                        contentDescription = null,
+                        tint = primaryTeal,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Configure Dev Server URLs", color = primaryTeal, fontWeight = FontWeight.SemiBold, fontSize = 12.5.sp)
                 }
             }
         }
@@ -358,53 +325,35 @@ fun BackupVaultBottomSheet(
         },
         isDismissBlocked = isBusy
     ) {
-        Surface(
+        Column(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(12.dp),
-            color = when {
-                isShredded -> crimsonBg
-                isArmed -> emeraldBg
-                else -> Color(0xFFF8FAFC)
-            },
-            border = BorderStroke(
-                1.dp,
-                when {
-                    isShredded -> crimsonRed.copy(alpha = 0.3f)
-                    isArmed -> emeraldActive.copy(alpha = 0.3f)
-                    else -> borderLight
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(
+                text = when {
+                    isShredded -> "STATUS: PERMANENTLY SHREDDED"
+                    isArmed -> "STATUS: ARMED (${vaultStatus?.remainingAttempts ?: 10}/${vaultStatus?.maxAttempts ?: 10} ATTEMPTS LEFT)"
+                    else -> "STATUS: NOT CONFIGURED"
+                },
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                color = when {
+                    isShredded -> crimsonRed
+                    isArmed -> emeraldActive
+                    else -> textSecondary
                 }
             )
-        ) {
-            Column(
-                modifier = Modifier.padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                Text(
-                    text = when {
-                        isShredded -> "STATUS: PERMANENTLY SHREDDED"
-                        isArmed -> "STATUS: ARMED (${vaultStatus?.remainingAttempts ?: 10}/${vaultStatus?.maxAttempts ?: 10} ATTEMPTS LEFT)"
-                        else -> "STATUS: NOT CONFIGURED"
-                    },
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = when {
-                        isShredded -> crimsonRed
-                        isArmed -> emeraldActive
-                        else -> textSecondary
-                    }
-                )
-                Text(
-                    text = when {
-                        isShredded -> vaultStatus?.shredReason?.takeIf { it.isNotBlank() }
-                            ?: "Your escrowed master seed was destroyed. Re-arm below using your 24 recovery words."
-                        isArmed -> "Your encrypted 64-byte master seed is backed up under a 6-digit PIN. 10 wrong PIN guesses trigger auto-shred."
-                        else -> "Protect your 64-byte master seed client-side with AES-256-GCM + Argon2id and a 6-digit PIN before resetting devices."
-                    },
-                    fontSize = 12.sp,
-                    color = textSecondary,
-                    lineHeight = 16.sp
-                )
-            }
+            Text(
+                text = when {
+                    isShredded -> vaultStatus?.shredReason?.takeIf { it.isNotBlank() }
+                        ?: "Your escrowed master seed was destroyed. Re-arm below using your 24 recovery words."
+                    isArmed -> "Your encrypted 64-byte master seed is backed up under a 6-digit PIN. 10 wrong PIN guesses trigger auto-shred."
+                    else -> "Protect your 64-byte master seed client-side with AES-256-GCM + Argon2id and a 6-digit PIN before resetting devices."
+                },
+                fontSize = 12.sp,
+                color = textSecondary,
+                lineHeight = 16.sp
+            )
         }
 
         Row(
@@ -521,7 +470,6 @@ fun BackupVaultBottomSheet(
         }
 
         if (isArmed) {
-            HorizontalDivider(color = borderLight, modifier = Modifier.padding(vertical = 2.dp))
             if (!uiState.showShredConfirmation) {
                 OutlinedButton(
                     onClick = { viewModel.setShredConfirmationVisible(true) },
@@ -614,35 +562,28 @@ fun ChatBackupBottomSheet(
         iconBgColor = if (uiState.isCustodySplitArmedLocally || isCloudConfigured) emeraldBg else Color(0xFFE6F4F8),
         isDismissBlocked = isBusy
     ) {
-        Surface(
+        Column(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(12.dp),
-            color = if (uiState.isCustodySplitArmedLocally || isCloudConfigured) emeraldBg else Color(0xFFF8FAFC),
-            border = BorderStroke(
-                1.dp,
-                if (uiState.isCustodySplitArmedLocally) emeraldActive.copy(alpha = 0.35f) else borderLight
-            )
+            verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(
-                    text = if (uiState.isCustodySplitArmedLocally)
-                        "HARDWARE ENCLAVE SPLIT-SHARES: ARMED"
-                    else
-                        "HARDWARE SPLIT-SHARES: NOT ARMED ON THIS PHONE",
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = if (uiState.isCustodySplitArmedLocally) emeraldActive else textSecondary
-                )
-                Text(
-                    text = if (isCloudConfigured)
-                        "Cloud Archive v${status?.backupVersion ?: 1}: ${status?.conversationCount ?: 0} chats, ${status?.messageCount ?: 0} msgs (${status?.remainingAttempts ?: 10}/10 PIN attempts remaining)."
-                    else
-                        "Arm with a 6-digit PIN once. StrongBox keeps Share A locally for zero-friction uploads; any new phone strictly needs the 6-digit PIN to decrypt.",
-                    fontSize = 12.sp,
-                    color = textSecondary,
-                    lineHeight = 16.sp
-                )
-            }
+            Text(
+                text = if (uiState.isCustodySplitArmedLocally)
+                    "HARDWARE ENCLAVE SPLIT-SHARES: ARMED"
+                else
+                    "HARDWARE SPLIT-SHARES: NOT ARMED ON THIS PHONE",
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                color = if (uiState.isCustodySplitArmedLocally) emeraldActive else textSecondary
+            )
+            Text(
+                text = if (isCloudConfigured)
+                    "Cloud Archive v${status?.backupVersion ?: 1}: ${status?.conversationCount ?: 0} chats, ${status?.messageCount ?: 0} msgs (${status?.remainingAttempts ?: 10}/10 PIN attempts remaining)."
+                else
+                    "Arm with a 6-digit PIN once. StrongBox keeps Share A locally for zero-friction uploads; any new phone strictly needs the 6-digit PIN to decrypt.",
+                fontSize = 12.sp,
+                color = textSecondary,
+                lineHeight = 16.sp
+            )
         }
 
         if (uiState.isCustodySplitArmedLocally) {
@@ -662,7 +603,6 @@ fun ChatBackupBottomSheet(
             }
         }
 
-        HorizontalDivider(color = borderLight)
         Text(
             text = if (uiState.isCustodySplitArmedLocally) "SET / ROTATE 6-DIGIT BACKUP PIN" else "ARM 6-DIGIT BACKUP PIN & UPLOAD",
             fontSize = 11.sp,
@@ -728,7 +668,6 @@ fun ChatBackupBottomSheet(
             )
         }
 
-        HorizontalDivider(color = borderLight)
         Text(
             text = "DOWNLOAD & DECRYPT CHATS (NEW PHONE)",
             fontSize = 11.sp,
@@ -910,26 +849,18 @@ fun ScreenCaptureShieldBottomSheet(
     SettingsBottomSheet(
         isOpen = isOpen,
         onDismiss = onDismiss,
-        title = "Screen Capture Shield",
-        subtitle = "Window-level screenshot & recents protection",
+        title = "Capture & Recording Shield",
+        subtitle = "Window screenshot & internal audio capture protection",
         icon = Icons.Default.VisibilityOff,
         iconTint = emeraldActive,
         iconBgColor = emeraldBg
     ) {
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(12.dp),
-            color = emeraldBg,
-            border = BorderStroke(1.dp, emeraldActive.copy(alpha = 0.35f))
-        ) {
-            Text(
-                text = "FLAG_SECURE is permanently active across all Lithoq windows. System screenshots, screen recordings, and app-switcher recents thumbnails remain blocked automatically.",
-                modifier = Modifier.padding(12.dp),
-                fontSize = 12.5.sp,
-                color = textPrimary,
-                lineHeight = 18.sp
-            )
-        }
+        Text(
+            text = "FLAG_SECURE and ALLOW_CAPTURE_BY_NONE are permanently active across Lithoq. System screenshots, screen recordings, app-switcher thumbnails, and internal playback audio capture by other apps remain blocked automatically.",
+            fontSize = 12.5.sp,
+            color = textPrimary,
+            lineHeight = 18.sp
+        )
 
         Button(
             onClick = onDismiss,

@@ -1,6 +1,25 @@
 package app.platform.client.ui.screens.chat.components
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -18,10 +37,13 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
@@ -30,11 +52,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.platform.client.ui.theme.LithoqMotion
 
 /**
- * WhatsApp-style in-chat search bar that replaces the conversation top app bar
- * during search mode. Provides live query typing, match count indicator (e.g. "2 of 4"),
- * and Up/Down chevron jumping through matched messages.
+ * Animated in-chat search top bar replacing the conversation header during search mode.
+ * Uses tactile arrow navigation, focus-reactive synthetic search capsule, animated match counter,
+ * and Up/Down jumping through matched messages.
  */
 @Composable
 fun SearchMessageTopBar(
@@ -51,14 +74,52 @@ fun SearchMessageTopBar(
     borderLight: Color = Color(0xFFE2E8F0)
 ) {
     val focusRequester = remember { FocusRequester() }
+    var isFocused by remember { mutableStateOf(false) }
+    val primaryTeal = Color(0xFF1E758C)
+    val tealSoft = Color(0xFFE6F4F8)
 
     LaunchedEffect(Unit) {
-        focusRequester.requestFocus()
+        try {
+            focusRequester.requestFocus()
+        } catch (_: Throwable) {}
     }
+
+    val pillBg by animateColorAsState(
+        targetValue = if (isFocused) Color.White else Color(0xFFF1F5F9),
+        animationSpec = tween(220, easing = LithoqMotion.StandardEasing),
+        label = "InChatSearchPillBg"
+    )
+    val pillBorder by animateColorAsState(
+        targetValue = when {
+            isFocused -> primaryTeal.copy(alpha = 0.72f)
+            query.isNotEmpty() -> primaryTeal.copy(alpha = 0.35f)
+            else -> borderLight.copy(alpha = 0.75f)
+        },
+        animationSpec = tween(220, easing = LithoqMotion.StandardEasing),
+        label = "InChatSearchPillBorder"
+    )
+    val searchIconTint by animateColorAsState(
+        targetValue = if (isFocused || query.isNotEmpty()) primaryTeal else textSecondary,
+        animationSpec = tween(200),
+        label = "InChatSearchIconTint"
+    )
+    val searchIconScale by animateFloatAsState(
+        targetValue = if (isFocused) 1.08f else 1.0f,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessMedium
+        ),
+        label = "InChatSearchIconScale"
+    )
+    val barShadow by animateDpAsState(
+        targetValue = if (isFocused || query.isNotEmpty()) 4.dp else 2.dp,
+        animationSpec = tween(220),
+        label = "InChatSearchBarShadow"
+    )
 
     Surface(
         color = cardWhite,
-        shadowElevation = 2.dp,
+        shadowElevation = barShadow,
         modifier = Modifier.fillMaxWidth()
     ) {
         Row(
@@ -66,38 +127,55 @@ fun SearchMessageTopBar(
                 .fillMaxWidth()
                 .statusBarsPadding()
                 .heightIn(min = 64.dp)
-                .padding(horizontal = 6.dp, vertical = 8.dp),
+                .padding(horizontal = 8.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // Close / Back button
+            // Tactile Arrow Back Button
             IconButton(
                 onClick = onCloseSearch,
-                modifier = Modifier.size(40.dp)
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xFFF1F5F9))
             ) {
                 Icon(
                     imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                    contentDescription = "Close search",
-                    tint = textPrimary
+                    contentDescription = "Back",
+                    tint = textPrimary,
+                    modifier = Modifier.size(20.dp)
                 )
             }
 
-            // Search Input Pill
+            Spacer(modifier = Modifier.width(8.dp))
+
+            // Focus-Reactive Search Input Pill
             Row(
                 modifier = Modifier
                     .weight(1f)
-                    .heightIn(min = 38.dp)
-                    .background(Color(0xFFF1F5F9), RoundedCornerShape(20.dp))
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                    .heightIn(min = 40.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(pillBg)
+                    .border(
+                        width = if (isFocused) 1.25.dp else 0.8.dp,
+                        color = pillBorder,
+                        shape = RoundedCornerShape(999.dp)
+                    )
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Icon(
                     imageVector = Icons.Default.Search,
                     contentDescription = null,
-                    tint = textSecondary,
-                    modifier = Modifier.size(17.dp)
+                    tint = searchIconTint,
+                    modifier = Modifier
+                        .size(17.dp)
+                        .graphicsLayer {
+                            scaleX = searchIconScale
+                            scaleY = searchIconScale
+                        }
                 )
 
-                Spacer(modifier = Modifier.width(6.dp))
+                Spacer(modifier = Modifier.width(7.dp))
 
                 Box(
                     modifier = Modifier.weight(1f),
@@ -118,72 +196,131 @@ fun SearchMessageTopBar(
                         textStyle = TextStyle(
                             fontSize = 14.sp,
                             color = textPrimary,
-                            fontWeight = FontWeight.Normal
+                            fontWeight = FontWeight.Medium
                         ),
-                        cursorBrush = SolidColor(Color(0xFF1E758C)),
+                        cursorBrush = SolidColor(primaryTeal),
                         modifier = Modifier
                             .fillMaxWidth()
+                            .onFocusChanged { isFocused = it.isFocused }
                             .focusRequester(focusRequester)
                     )
                 }
 
-                if (query.isNotEmpty()) {
-                    IconButton(
-                        onClick = { onQueryChange("") },
-                        modifier = Modifier.size(24.dp)
+                AnimatedVisibility(
+                    visible = query.isNotEmpty(),
+                    enter = fadeIn(tween(150)) + scaleIn(
+                        initialScale = 0.72f,
+                        animationSpec = spring(stiffness = Spring.StiffnessMediumLow)
+                    ),
+                    exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.72f)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .padding(start = 6.dp)
+                            .size(22.dp)
+                            .clip(CircleShape)
+                            .background(borderLight.copy(alpha = 0.85f))
+                            .clickable { onQueryChange("") },
+                        contentAlignment = Alignment.Center
                     ) {
                         Icon(
                             imageVector = Icons.Default.Close,
                             contentDescription = "Clear search",
-                            tint = textSecondary,
-                            modifier = Modifier.size(16.dp)
+                            tint = textPrimary,
+                            modifier = Modifier.size(14.dp)
                         )
                     }
                 }
             }
 
-            Spacer(modifier = Modifier.width(4.dp))
-
-            // Match counter and Up/Down navigation buttons
-            if (query.isNotBlank()) {
-                val counterText = if (matchCount > 0) {
-                    "${currentMatchIndex + 1} of $matchCount"
-                } else {
-                    "0 of 0"
-                }
-
-                Text(
-                    text = counterText,
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = textSecondary,
-                    modifier = Modifier.padding(horizontal = 4.dp)
+            // Animated Match Counter & Up/Down Navigators
+            AnimatedVisibility(
+                visible = query.isNotBlank(),
+                enter = fadeIn(tween(180)) + expandHorizontally(
+                    animationSpec = tween(220, easing = LithoqMotion.EmphasizedDecelerate)
+                ),
+                exit = fadeOut(tween(140)) + shrinkHorizontally(
+                    animationSpec = tween(180, easing = LithoqMotion.EmphasizedAccelerate)
                 )
-
-                IconButton(
-                    onClick = onPreviousMatch,
-                    enabled = matchCount > 0,
-                    modifier = Modifier.size(32.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(start = 6.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.KeyboardArrowUp,
-                        contentDescription = "Previous match",
-                        tint = if (matchCount > 0) textPrimary else textSecondary.copy(alpha = 0.4f),
-                        modifier = Modifier.size(20.dp)
+                    val counterPillBg by animateColorAsState(
+                        targetValue = if (matchCount > 0) tealSoft else Color(0xFFF1F5F9),
+                        animationSpec = tween(200),
+                        label = "MatchCounterBg"
                     )
-                }
+                    val counterText = if (matchCount > 0) {
+                        "${currentMatchIndex + 1}/$matchCount"
+                    } else {
+                        "0/0"
+                    }
 
-                IconButton(
-                    onClick = onNextMatch,
-                    enabled = matchCount > 0,
-                    modifier = Modifier.size(32.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.KeyboardArrowDown,
-                        contentDescription = "Next match",
-                        tint = if (matchCount > 0) textPrimary else textSecondary.copy(alpha = 0.4f),
-                        modifier = Modifier.size(20.dp)
-                    )
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(counterPillBg)
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        AnimatedContent(
+                            targetState = counterText,
+                            transitionSpec = {
+                                (slideInVertically { -it / 2 } + fadeIn(tween(140))) togetherWith
+                                    (slideOutVertically { it / 2 } + fadeOut(tween(100)))
+                            },
+                            label = "MatchCounterSlide"
+                        ) { countLabel ->
+                            Text(
+                                text = countLabel,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (matchCount > 0) primaryTeal else textSecondary
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.width(4.dp))
+
+                    IconButton(
+                        onClick = onPreviousMatch,
+                        enabled = matchCount > 0,
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (matchCount > 0) Color(0xFFF1F5F9) else Color.Transparent
+                            )
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.KeyboardArrowUp,
+                            contentDescription = "Previous match",
+                            tint = if (matchCount > 0) textPrimary else textSecondary.copy(alpha = 0.38f),
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.width(3.dp))
+
+                    IconButton(
+                        onClick = onNextMatch,
+                        enabled = matchCount > 0,
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (matchCount > 0) Color(0xFFF1F5F9) else Color.Transparent
+                            )
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.KeyboardArrowDown,
+                            contentDescription = "Next match",
+                            tint = if (matchCount > 0) textPrimary else textSecondary.copy(alpha = 0.38f),
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
                 }
             }
         }

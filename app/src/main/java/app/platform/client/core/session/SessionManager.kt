@@ -220,6 +220,9 @@ class SessionManager private constructor(
                 restoreEditor?.apply()
             }
             DPoPProofSigner.onSessionCleared(context)
+            runCatching {
+                app.platform.client.core.sync.CompanionDeviceSyncManager.clearLocalSyncState(context)
+            }
         } catch (se: SecurityException) {
             throw se
         } catch (_: Exception) {

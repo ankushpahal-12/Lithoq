@@ -6,7 +6,6 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -481,15 +480,13 @@ fun ExternalLinkWarningSheet(
     val textPrimary = Color(0xFF0F172A)
     val textSecondary = Color(0xFF64748B)
     val surfaceMuted = Color(0xFFF4F7F9)
-    val surfaceSubtle = Color(0xFFF8FAFC)
-    val borderLight = Color(0xFFE2E8F0)
     val dangerRed = Color(0xFFDC2626)
     val warnAmber = Color(0xFFB45309)
 
     val titleText = when (inspected.riskLevel) {
-        LinkRiskLevel.SUSPICIOUS_LOOKALIKE -> "Suspicious Lookalike Link"
-        LinkRiskLevel.UNENCRYPTED_HTTP -> "Unencrypted External Link"
-        LinkRiskLevel.SAFE_HTTPS -> "Trust ${inspected.rootDomain}?"
+        LinkRiskLevel.SUSPICIOUS_LOOKALIKE -> "Suspicious link"
+        LinkRiskLevel.UNENCRYPTED_HTTP -> "Unencrypted link"
+        LinkRiskLevel.SAFE_HTTPS -> "Open ${inspected.rootDomain}?"
     }
     val titleColor = when (inspected.riskLevel) {
         LinkRiskLevel.SUSPICIOUS_LOOKALIKE -> dangerRed
@@ -498,17 +495,17 @@ fun ExternalLinkWarningSheet(
     }
     val subtitleText = when (inspected.riskLevel) {
         LinkRiskLevel.SUSPICIOUS_LOOKALIKE ->
-            "You are about to leave Lithoq. Inspect the actual root domain carefully before continuing."
+            "Check the web address carefully before opening this link."
         LinkRiskLevel.UNENCRYPTED_HTTP ->
-            "You are leaving Lithoq to open an unencrypted HTTP website."
+            "This website uses an unencrypted HTTP connection."
         LinkRiskLevel.SAFE_HTTPS ->
-            "You are leaving Lithoq. Confirm you recognize this website before opening externally."
+            "Make sure you trust this site before opening it in your browser."
     }
 
     val openButtonText = when (inspected.riskLevel) {
-        LinkRiskLevel.SUSPICIOUS_LOOKALIKE -> "Open Anyway"
-        LinkRiskLevel.UNENCRYPTED_HTTP -> "Continue to Site"
-        LinkRiskLevel.SAFE_HTTPS -> "Open in Browser"
+        LinkRiskLevel.SUSPICIOUS_LOOKALIKE -> "Open anyway"
+        LinkRiskLevel.UNENCRYPTED_HTTP -> "Continue"
+        LinkRiskLevel.SAFE_HTTPS -> "Open link"
     }
     val openButtonColor = if (inspected.riskLevel == LinkRiskLevel.SUSPICIOUS_LOOKALIKE) dangerRed else primaryTeal
     val effectiveUrl = inspected.effectiveUrl(stripTrackers)
@@ -594,18 +591,17 @@ fun ExternalLinkWarningSheet(
 
             inspected.riskReason?.let { reason ->
                 Spacer(modifier = Modifier.height(10.dp))
-                val (boxBg, boxBorder, boxText) = when (inspected.riskLevel) {
+                val (boxBg, boxText) = when (inspected.riskLevel) {
                     LinkRiskLevel.SUSPICIOUS_LOOKALIKE ->
-                        Triple(Color(0xFFFEF2F2), Color(0xFFFECACA), Color(0xFF991B1B))
+                        Color(0xFFFEF2F2) to Color(0xFF991B1B)
                     LinkRiskLevel.UNENCRYPTED_HTTP ->
-                        Triple(Color(0xFFFFFBEB), Color(0xFFFDE68A), Color(0xFF92400E))
+                        Color(0xFFFFFBEB) to Color(0xFF92400E)
                     LinkRiskLevel.SAFE_HTTPS ->
-                        Triple(tealSoft, primaryTeal.copy(alpha = 0.25f), tealDark)
+                        tealSoft to tealDark
                 }
                 Surface(
                     shape = RoundedCornerShape(12.dp),
                     color = boxBg,
-                    border = BorderStroke(1.dp, boxBorder),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
@@ -666,12 +662,11 @@ fun ExternalLinkWarningSheet(
             Spacer(modifier = Modifier.height(10.dp))
             Surface(
                 shape = RoundedCornerShape(12.dp),
-                color = surfaceSubtle,
-                border = BorderStroke(1.dp, borderLight),
+                color = surfaceMuted,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text(
-                    text = "The external website and your browser can see your IP address, device information, and browser cookies once you leave the app.",
+                    text = "External sites can see your IP address and browser details once you leave the app.",
                     fontSize = 12.sp,
                     color = Color(0xFF475569),
                     lineHeight = 17.sp,
@@ -685,21 +680,25 @@ fun ExternalLinkWarningSheet(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                OutlinedButton(
+                Button(
                     onClick = {
                         SovereignLinkInspector.copyCleanLinkToClipboard(context, inspected.cleanUrl)
                         onDismiss()
                     },
                     shape = RoundedCornerShape(14.dp),
-                    border = BorderStroke(1.dp, borderLight),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = surfaceMuted,
+                        contentColor = textPrimary
+                    ),
+                    elevation = ButtonDefaults.buttonElevation(defaultElevation = 0.dp),
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 46.dp)
                 ) {
                     Text(
-                        text = "Copy Clean Link",
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold,
+                        text = "Copy link",
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.SemiBold,
                         color = textPrimary,
                         maxLines = 1
                     )
@@ -718,7 +717,7 @@ fun ExternalLinkWarningSheet(
                 ) {
                     Text(
                         text = openButtonText,
-                        fontSize = 13.sp,
+                        fontSize = 13.5.sp,
                         fontWeight = FontWeight.Bold,
                         color = Color.White,
                         maxLines = 1
@@ -737,12 +736,12 @@ fun ExternalLinkWarningSheet(
                 ) {
                     Text(
                         text = if (!chatName.isNullOrBlank()) {
-                            "Jump to Message in $chatName"
+                            "View in $chatName"
                         } else {
-                            "Jump to Message in Chat"
+                            "View in chat"
                         },
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
                         color = primaryTeal
                     )
                 }

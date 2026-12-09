@@ -2,18 +2,46 @@ package app.platform.client.ui.screens.chat.components
 
 import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Chat
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.ManageSearch
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -21,10 +49,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
@@ -59,7 +90,7 @@ enum class MediaLinkTab(val label: String) {
     LINKS("Links"),
     DOCS("Docs"),
     AUDIO("Audio"),
-    CHATS("Chats & Msgs")
+    CHATS("Chats")
 }
 
 private data class IndexedMediaItem(
@@ -148,8 +179,9 @@ private data class PendingLinkWarningState(
  * - Global Mode (`conversationId == null`): Searches across all decrypted SQLCipher chats, messages,
  *   photos/videos, links, docs, and audio.
  *
- * Design adheres strictly to pure `#FFFFFF` canvas, fixed top header (title + text-only search bar +
- * filter chips + full-width bottom strip) with scrollable feed passing underneath, and zero icons.
+ * Design adheres to pure `#FFFFFF` canvas, fixed synthetic sticky top header (Back arrow icon +
+ * focus-reactive animated search pill + animated filter chips + full-width divider) with smoothly
+ * transitioning tab feeds and shimmer loading skeletons passing cleanly underneath.
  */
 @Composable
 fun MediaLinkScreen(
@@ -404,30 +436,61 @@ fun MediaLinkScreen(
         }
 
         val primaryTeal = Color(0xFF1E758C)
+        val tealSoft = Color(0xFFE6F4F8)
         val surfaceMuted = Color(0xFFF4F7F9)
+        val dividerSubtle = Color(0xFFF1F5F9)
         val textPrimary = Color(0xFF0F172A)
         val textSecondary = Color(0xFF64748B)
         val textMuted = Color(0xFF94A3B8)
-        val borderStrip = Color(0xFFE2E8F0)
 
-        val resolvedHeaderTitle = if (isGlobalMode) "Search Everything" else title.ifBlank { "Shared Media" }
+        val resolvedHeaderTitle = if (isGlobalMode) "Search" else title.ifBlank { "Media, links, and docs" }
         val resolvedHeaderSubtitle = if (isGlobalMode) {
-            "Chats, photos, links, docs & audio"
-        } else {
+            "Chats, media, links, and documents"
+        } else if (title.isNotBlank()) {
             subtitle.ifBlank { "Media, links, and docs" }
+        } else {
+            ""
         }
         val searchPlaceholder = if (isGlobalMode) {
-            "Search photos, links, PDFs, chats..."
+            "Search chats, media, links..."
         } else {
-            "Search media, links & docs..."
+            "Search shared items"
         }
 
-        val listState = rememberLazyListState()
-        val isFeedScrolled by remember {
+        val tabListStates = remember(isOpen, conversationId) {
+            MediaLinkTab.entries.associateWith { LazyListState() }
+        }
+        val activeListState = tabListStates.getValue(activeTab)
+        val isFeedScrolled by remember(activeTab, activeListState) {
             derivedStateOf {
-                listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 6
+                activeListState.firstVisibleItemIndex > 0 || activeListState.firstVisibleItemScrollOffset > 6
             }
         }
+        val headerElevation by animateDpAsState(
+            targetValue = if (isFeedScrolled) 2.dp else 0.dp,
+            animationSpec = tween(durationMillis = 220, easing = LithoqMotion.StandardEasing),
+            label = "SearchHeaderElevation"
+        )
+        var isSearchFocused by remember { mutableStateOf(false) }
+
+        val searchPillBg by animateColorAsState(
+            targetValue = if (isSearchFocused) Color(0xFFEDF2F7) else surfaceMuted,
+            animationSpec = tween(durationMillis = 200, easing = LithoqMotion.StandardEasing),
+            label = "SearchPillBackground"
+        )
+        val searchIconTint by animateColorAsState(
+            targetValue = if (isSearchFocused || searchQuery.isNotEmpty()) primaryTeal else textMuted,
+            animationSpec = tween(durationMillis = 200),
+            label = "SearchIconTint"
+        )
+        val searchIconScale by animateFloatAsState(
+            targetValue = if (isSearchFocused) 1.08f else 1.0f,
+            animationSpec = spring(
+                dampingRatio = Spring.DampingRatioMediumBouncy,
+                stiffness = Spring.StiffnessMedium
+            ),
+            label = "SearchIconScale"
+        )
 
         val handleMediaOpen: (List<IndexedMediaItem>, Int) -> Unit = { list, index ->
             val msgList = list.map { it.message }
@@ -449,12 +512,10 @@ fun MediaLinkScreen(
                     .fillMaxSize()
                     .background(Color.White)
             ) {
-                // =====================================================================
-                // FIXED STICKY TOP CHROME + FULL-WIDTH BOTTOM STRIP (ZERO ICONS)
-                // =====================================================================
+                // Clean Flat Top Header + Borderless Search & Filter Bar
                 Surface(
                     color = Color.White,
-                    shadowElevation = if (isFeedScrolled) 4.dp else 0.dp,
+                    shadowElevation = headerElevation,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(
@@ -465,40 +526,40 @@ fun MediaLinkScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                                .heightIn(min = 56.dp)
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(
-                                text = "Back",
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = textPrimary,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .clickable { onClose() }
-                                    .padding(horizontal = 10.dp, vertical = 7.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
+                            IconButton(onClick = onClose) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                    contentDescription = "Back",
+                                    tint = textPrimary
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(4.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = resolvedHeaderTitle,
                                     fontSize = 18.sp,
-                                    fontWeight = FontWeight.ExtraBold,
+                                    fontWeight = FontWeight.Bold,
                                     color = textPrimary,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
-                                Text(
-                                    text = resolvedHeaderSubtitle,
-                                    fontSize = 12.sp,
-                                    color = textSecondary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
+                                if (resolvedHeaderSubtitle.isNotBlank()) {
+                                    Text(
+                                        text = resolvedHeaderSubtitle,
+                                        fontSize = 12.sp,
+                                        color = textSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             }
                         }
 
-                        // Text-only Search Pill (no search icon, no X icon)
+                        // Borderless Search Pill
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -507,11 +568,23 @@ fun MediaLinkScreen(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .background(surfaceMuted)
-                                    .padding(horizontal = 16.dp, vertical = 11.dp),
+                                    .clip(CircleShape)
+                                    .background(searchPillBg)
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
+                                Icon(
+                                    imageVector = Icons.Default.Search,
+                                    contentDescription = null,
+                                    tint = searchIconTint,
+                                    modifier = Modifier
+                                        .size(18.dp)
+                                        .graphicsLayer {
+                                            scaleX = searchIconScale
+                                            scaleY = searchIconScale
+                                        }
+                                )
+                                Spacer(modifier = Modifier.width(10.dp))
                                 Box(modifier = Modifier.weight(1f)) {
                                     if (searchQuery.isEmpty()) {
                                         Text(
@@ -533,40 +606,74 @@ fun MediaLinkScreen(
                                         cursorBrush = SolidColor(primaryTeal),
                                         modifier = Modifier
                                             .fillMaxWidth()
+                                            .onFocusChanged { isSearchFocused = it.isFocused }
                                             .focusRequester(focusRequester)
                                     )
                                 }
-                                if (searchQuery.isNotEmpty()) {
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text(
-                                        text = "Clear",
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = primaryTeal,
+                                AnimatedVisibility(
+                                    visible = searchQuery.isNotEmpty(),
+                                    enter = fadeIn(tween(150)) + scaleIn(
+                                        initialScale = 0.72f,
+                                        animationSpec = spring(stiffness = Spring.StiffnessMediumLow)
+                                    ),
+                                    exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.72f)
+                                ) {
+                                    Box(
                                         modifier = Modifier
-                                            .clip(RoundedCornerShape(999.dp))
-                                            .clickable { searchQuery = "" }
-                                            .padding(horizontal = 4.dp, vertical = 2.dp)
-                                    )
+                                            .padding(start = 8.dp)
+                                            .size(22.dp)
+                                            .clip(CircleShape)
+                                            .background(Color(0xFFE2E8F0))
+                                            .clickable { searchQuery = "" },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Close,
+                                            contentDescription = "Clear search",
+                                            tint = textPrimary,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                    }
                                 }
                             }
                         }
 
-                        // Filter Chips Row
+                        // Filter Pills Row
                         LazyRow(
                             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            items(tabDefs) { (tab, count) ->
+                            items(tabDefs, key = { it.first.name }) { (tab, count) ->
                                 val selected = activeTab == tab
+                                val chipBg by animateColorAsState(
+                                    targetValue = if (selected) primaryTeal else surfaceMuted,
+                                    animationSpec = tween(200, easing = LithoqMotion.StandardEasing),
+                                    label = "ChipBg_${tab.name}"
+                                )
+                                val chipText by animateColorAsState(
+                                    targetValue = if (selected) Color.White else textSecondary,
+                                    animationSpec = tween(180),
+                                    label = "ChipText_${tab.name}"
+                                )
+                                val chipCountColor by animateColorAsState(
+                                    targetValue = if (selected) Color.White.copy(alpha = 0.85f) else textMuted,
+                                    animationSpec = tween(180),
+                                    label = "ChipCount_${tab.name}"
+                                )
+
                                 Row(
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(999.dp))
-                                        .background(if (selected) primaryTeal else surfaceMuted)
+                                        .clip(CircleShape)
+                                        .background(chipBg)
                                         .clickable {
-                                            activeTab = tab
-                                            scope.launch { listState.scrollToItem(0) }
+                                            if (activeTab == tab) {
+                                                scope.launch {
+                                                    tabListStates.getValue(tab).animateScrollToItem(0)
+                                                }
+                                            } else {
+                                                activeTab = tab
+                                            }
                                         }
                                         .padding(horizontal = 14.dp, vertical = 7.dp),
                                     verticalAlignment = Alignment.CenterVertically
@@ -574,30 +681,35 @@ fun MediaLinkScreen(
                                     Text(
                                         text = tab.label,
                                         fontSize = 12.5.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = if (selected) Color.White else textSecondary
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                        color = chipText
                                     )
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text(
-                                        text = count.toString(),
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        color = if (selected) Color.White.copy(alpha = 0.8f) else textMuted
-                                    )
+                                    Spacer(modifier = Modifier.width(5.dp))
+                                    AnimatedContent(
+                                        targetState = count,
+                                        transitionSpec = {
+                                            (slideInVertically { -it / 2 } + fadeIn(tween(150))) togetherWith
+                                                (slideOutVertically { it / 2 } + fadeOut(tween(110)))
+                                        },
+                                        label = "ChipCountAnim_${tab.name}"
+                                    ) { animatedCount ->
+                                        Text(
+                                            text = animatedCount.toString(),
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = chipCountColor
+                                        )
+                                    }
                                 }
                             }
                         }
 
-                        // Full-Width Bottom Strip separating sticky controls from scrollable feed
-                        HorizontalDivider(
-                            thickness = 1.5.dp,
-                            color = borderStrip
-                        )
+                        HorizontalDivider(color = dividerSubtle)
                     }
                 }
 
                 // =====================================================================
-                // SCROLLABLE BODY PASSING CLEANLY BELOW THE FIXED STRIP
+                // ANIMATED SCROLLABLE BODY & SYNTHETIC SHIMMER LOADER
                 // =====================================================================
                 val metrics = LithoqMetrics
                 Box(
@@ -610,66 +722,100 @@ fun MediaLinkScreen(
                     if (isLoading && archiveData.media.isEmpty() && archiveData.docs.isEmpty() &&
                         archiveData.links.isEmpty() && archiveData.audio.isEmpty() && allChatsSnapshot.isEmpty()
                     ) {
-                        Box(
-                            modifier = Modifier.fillMaxSize(),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = "Loading encrypted history...",
-                                fontSize = 13.5.sp,
-                                color = textSecondary
-                            )
-                        }
+                        SearchArchiveShimmerFeed(
+                            modifier = Modifier
+                                .responsiveMaxWidth(metrics.maxChatWidth)
+                                .fillMaxSize()
+                        )
                     } else {
-                        val isCurrentTabEmpty = when (activeTab) {
-                            MediaLinkTab.ALL -> filteredChats.isEmpty() && filteredMessages.isEmpty() &&
-                                filteredMedia.isEmpty() && filteredLinks.isEmpty() &&
-                                filteredDocs.isEmpty() && filteredAudio.isEmpty()
-                            MediaLinkTab.MEDIA -> filteredMedia.isEmpty()
-                            MediaLinkTab.LINKS -> filteredLinks.isEmpty()
-                            MediaLinkTab.DOCS -> filteredDocs.isEmpty()
-                            MediaLinkTab.AUDIO -> filteredAudio.isEmpty()
-                            MediaLinkTab.CHATS -> filteredChats.isEmpty() && filteredMessages.isEmpty()
-                        }
-
-                        if (isCurrentTabEmpty) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .padding(horizontal = 32.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                    Text(
-                                        text = if (searchQuery.isNotBlank()) "No matching items" else "Nothing shared here yet",
-                                        fontSize = 15.5.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = textPrimary,
-                                        textAlign = TextAlign.Center
-                                    )
-                                    Spacer(modifier = Modifier.height(6.dp))
-                                    Text(
-                                        text = if (searchQuery.isNotBlank()) {
-                                            "Nothing matched \"${searchQuery.trim()}\"."
-                                        } else {
-                                            "Photos, links, documents, and voice notes shared in chats will appear here."
-                                        },
-                                        fontSize = 12.5.sp,
-                                        color = textSecondary,
-                                        textAlign = TextAlign.Center,
-                                        lineHeight = 18.sp
-                                    )
-                                }
+                        AnimatedContent(
+                            targetState = activeTab,
+                            transitionSpec = {
+                                LithoqMotion.tabTransition(
+                                    isForward = targetState.ordinal >= initialState.ordinal
+                                )
+                            },
+                            label = "SearchArchiveTabTransition",
+                            modifier = Modifier.fillMaxSize()
+                        ) { renderedTab ->
+                            val isTabEmpty = when (renderedTab) {
+                                MediaLinkTab.ALL -> filteredChats.isEmpty() && filteredMessages.isEmpty() &&
+                                    filteredMedia.isEmpty() && filteredLinks.isEmpty() &&
+                                    filteredDocs.isEmpty() && filteredAudio.isEmpty()
+                                MediaLinkTab.MEDIA -> filteredMedia.isEmpty()
+                                MediaLinkTab.LINKS -> filteredLinks.isEmpty()
+                                MediaLinkTab.DOCS -> filteredDocs.isEmpty()
+                                MediaLinkTab.AUDIO -> filteredAudio.isEmpty()
+                                MediaLinkTab.CHATS -> filteredChats.isEmpty() && filteredMessages.isEmpty()
                             }
-                        } else {
-                            LazyColumn(
-                                state = listState,
-                                contentPadding = PaddingValues(top = 6.dp, bottom = 28.dp),
-                                modifier = Modifier
-                                    .responsiveMaxWidth(metrics.maxChatWidth)
-                                    .fillMaxSize()
-                            ) {
-                                when (activeTab) {
+
+                            if (isTabEmpty) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(horizontal = 32.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    val (emptyTitle, emptySubtitle) = when {
+                                        searchQuery.isNotBlank() ->
+                                            "No results" to "Nothing matching \"${searchQuery.trim()}\"."
+                                        isGlobalMode ->
+                                            "Search your chats" to "Find messages, photos, links, documents, and audio."
+                                        renderedTab == MediaLinkTab.MEDIA ->
+                                            "No photos or videos yet" to "Media shared in this chat will appear here."
+                                        renderedTab == MediaLinkTab.LINKS ->
+                                            "No links yet" to "Links shared in this chat will appear here."
+                                        renderedTab == MediaLinkTab.DOCS ->
+                                            "No documents yet" to "Files and PDFs shared in this chat will appear here."
+                                        renderedTab == MediaLinkTab.AUDIO ->
+                                            "No audio yet" to "Voice notes and audio files shared here will appear here."
+                                        else ->
+                                            "Nothing shared yet" to "Shared media, links, and files will appear here."
+                                    }
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(56.dp)
+                                                .clip(CircleShape)
+                                                .background(tealSoft),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.ManageSearch,
+                                                contentDescription = null,
+                                                tint = primaryTeal,
+                                                modifier = Modifier.size(26.dp)
+                                            )
+                                        }
+                                        Text(
+                                            text = emptyTitle,
+                                            fontSize = 16.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = textPrimary,
+                                            textAlign = TextAlign.Center
+                                        )
+                                        Text(
+                                            text = emptySubtitle,
+                                            fontSize = 13.sp,
+                                            color = textSecondary,
+                                            textAlign = TextAlign.Center,
+                                            lineHeight = 18.sp
+                                        )
+                                    }
+                                }
+                            } else {
+                                val tabListState = tabListStates.getValue(renderedTab)
+                                LazyColumn(
+                                    state = tabListState,
+                                    contentPadding = PaddingValues(top = 6.dp, bottom = 28.dp),
+                                    modifier = Modifier
+                                        .responsiveMaxWidth(metrics.maxChatWidth)
+                                        .fillMaxSize()
+                                ) {
+                                    when (renderedTab) {
                                     MediaLinkTab.ALL -> {
                                         if (filteredChats.isNotEmpty()) {
                                             item(key = "all_chats_header") {
@@ -765,9 +911,9 @@ fun MediaLinkScreen(
                                                     isGlobalMode = isGlobalMode,
                                                     query = searchQuery.trim(),
                                                     primaryTeal = primaryTeal,
+                                                    tealSoft = tealSoft,
                                                     textPrimary = textPrimary,
                                                     textSecondary = textSecondary,
-                                                    surfaceMuted = surfaceMuted,
                                                     onRowClick = {
                                                         pendingLinkWarning = PendingLinkWarningState(
                                                             url = link.url,
@@ -801,9 +947,10 @@ fun MediaLinkScreen(
                                                     item = doc,
                                                     isGlobalMode = isGlobalMode,
                                                     query = searchQuery.trim(),
+                                                    primaryTeal = primaryTeal,
+                                                    tealSoft = tealSoft,
                                                     textPrimary = textPrimary,
                                                     textSecondary = textSecondary,
-                                                    surfaceMuted = surfaceMuted,
                                                     onRowClick = {
                                                         if (onOpenDocumentMessage != null) {
                                                             onOpenDocumentMessage(doc.message)
@@ -836,9 +983,10 @@ fun MediaLinkScreen(
                                                     item = audio,
                                                     isGlobalMode = isGlobalMode,
                                                     query = searchQuery.trim(),
+                                                    primaryTeal = primaryTeal,
+                                                    tealSoft = tealSoft,
                                                     textPrimary = textPrimary,
                                                     textSecondary = textSecondary,
-                                                    surfaceMuted = surfaceMuted,
                                                     onRowClick = {
                                                         if (onPlayAudioMessage != null) {
                                                             onPlayAudioMessage(audio.message)
@@ -903,9 +1051,9 @@ fun MediaLinkScreen(
                                                     isGlobalMode = isGlobalMode,
                                                     query = searchQuery.trim(),
                                                     primaryTeal = primaryTeal,
+                                                    tealSoft = tealSoft,
                                                     textPrimary = textPrimary,
                                                     textSecondary = textSecondary,
-                                                    surfaceMuted = surfaceMuted,
                                                     onRowClick = {
                                                         pendingLinkWarning = PendingLinkWarningState(
                                                             url = link.url,
@@ -941,9 +1089,10 @@ fun MediaLinkScreen(
                                                     item = doc,
                                                     isGlobalMode = isGlobalMode,
                                                     query = searchQuery.trim(),
+                                                    primaryTeal = primaryTeal,
+                                                    tealSoft = tealSoft,
                                                     textPrimary = textPrimary,
                                                     textSecondary = textSecondary,
-                                                    surfaceMuted = surfaceMuted,
                                                     onRowClick = {
                                                         if (onOpenDocumentMessage != null) {
                                                             onOpenDocumentMessage(doc.message)
@@ -978,9 +1127,10 @@ fun MediaLinkScreen(
                                                     item = audio,
                                                     isGlobalMode = isGlobalMode,
                                                     query = searchQuery.trim(),
+                                                    primaryTeal = primaryTeal,
+                                                    tealSoft = tealSoft,
                                                     textPrimary = textPrimary,
                                                     textSecondary = textSecondary,
-                                                    surfaceMuted = surfaceMuted,
                                                     onRowClick = {
                                                         if (onPlayAudioMessage != null) {
                                                             onPlayAudioMessage(audio.message)
@@ -1044,6 +1194,7 @@ fun MediaLinkScreen(
                                                 )
                                             }
                                         }
+                                    }
                                     }
                                 }
                             }
@@ -1222,7 +1373,7 @@ private fun ArchiveMediaGridTile(
     Box(
         modifier = modifier
             .aspectRatio(1f)
-            .clip(RoundedCornerShape(8.dp))
+            .clip(RoundedCornerShape(6.dp))
             .background(surfaceMuted)
             .background(tileBgBrush)
             .clickable { onClick() }
@@ -1237,23 +1388,40 @@ private fun ArchiveMediaGridTile(
             )
         }
 
-        // Bottom subtle contrast scrim for crisp filename legibility
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(42.dp)
-                .align(Alignment.BottomCenter)
-                .background(
-                    Brush.verticalGradient(
-                        colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.62f))
+        val showFilenameOverlay = activeBitmap == null || query.isNotBlank()
+        if (showFilenameOverlay) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(42.dp)
+                    .align(Alignment.BottomCenter)
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.62f))
+                        )
                     )
-                )
-        )
+            )
+            Text(
+                text = buildSearchHighlightedText(
+                    fullText = item.fileName,
+                    query = query,
+                    textColor = Color.White
+                ),
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.Medium,
+                color = Color.White,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(horizontal = 7.dp, vertical = 6.dp)
+            )
+        }
 
         if (showChatTag && item.chatName.isNotBlank()) {
             val shortChat = item.chatName.substringBefore(' ').take(12)
             Surface(
-                shape = RoundedCornerShape(999.dp),
+                shape = CircleShape,
                 color = Color.White.copy(alpha = 0.92f),
                 modifier = Modifier
                     .align(Alignment.TopStart)
@@ -1262,7 +1430,7 @@ private fun ArchiveMediaGridTile(
                 Text(
                     text = shortChat,
                     fontSize = 9.5.sp,
-                    fontWeight = FontWeight.Bold,
+                    fontWeight = FontWeight.SemiBold,
                     color = textPrimary,
                     maxLines = 1,
                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
@@ -1272,37 +1440,32 @@ private fun ArchiveMediaGridTile(
 
         if (item.isVideo) {
             Surface(
-                shape = RoundedCornerShape(999.dp),
-                color = Color(0xFF0F172A).copy(alpha = 0.76f),
+                shape = CircleShape,
+                color = Color(0xFF0F172A).copy(alpha = 0.72f),
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .padding(6.dp)
             ) {
-                Text(
-                    text = item.durationLabel.ifBlank { "VIDEO" },
-                    fontSize = 9.5.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = Color.White,
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                )
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.PlayArrow,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(11.dp)
+                    )
+                    Text(
+                        text = item.durationLabel.ifBlank { "Video" },
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color.White
+                    )
+                }
             }
         }
-
-        Text(
-            text = buildSearchHighlightedText(
-                fullText = item.fileName,
-                query = query,
-                textColor = Color.White
-            ),
-            fontSize = 10.5.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = Color.White,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier
-                .align(Alignment.BottomStart)
-                .padding(horizontal = 7.dp, vertical = 6.dp)
-        )
     }
 }
 
@@ -1312,9 +1475,9 @@ private fun LinkArchiveRow(
     isGlobalMode: Boolean,
     query: String,
     primaryTeal: Color,
+    tealSoft: Color,
     textPrimary: Color,
     textSecondary: Color,
-    surfaceMuted: Color,
     onRowClick: () -> Unit,
     onJumpClick: () -> Unit
 ) {
@@ -1325,6 +1488,21 @@ private fun LinkArchiveRow(
             .padding(horizontal = 16.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
+        Box(
+            modifier = Modifier
+                .size(40.dp)
+                .clip(CircleShape)
+                .background(tealSoft),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Default.Language,
+                contentDescription = null,
+                tint = primaryTeal,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+        Spacer(modifier = Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = buildSearchHighlightedText(
@@ -1332,8 +1510,8 @@ private fun LinkArchiveRow(
                     query = query,
                     textColor = textPrimary
                 ),
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Bold,
+                fontSize = 14.5.sp,
+                fontWeight = FontWeight.SemiBold,
                 color = textPrimary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
@@ -1378,9 +1556,9 @@ private fun LinkArchiveRow(
             )
         }
         Spacer(modifier = Modifier.width(10.dp))
-        JumpPillButton(
-            surfaceMuted = surfaceMuted,
-            textSecondary = textSecondary,
+        JumpToChatIconButton(
+            tealSoft = tealSoft,
+            primaryTeal = primaryTeal,
             onClick = onJumpClick
         )
     }
@@ -1391,9 +1569,10 @@ private fun DocumentArchiveRow(
     item: IndexedDocItem,
     isGlobalMode: Boolean,
     query: String,
+    primaryTeal: Color,
+    tealSoft: Color,
     textPrimary: Color,
     textSecondary: Color,
-    surfaceMuted: Color,
     onRowClick: () -> Unit,
     onJumpClick: () -> Unit
 ) {
@@ -1414,7 +1593,7 @@ private fun DocumentArchiveRow(
             Text(
                 text = item.extTag,
                 fontSize = 11.sp,
-                fontWeight = FontWeight.ExtraBold,
+                fontWeight = FontWeight.Bold,
                 color = item.extText,
                 maxLines = 1
             )
@@ -1427,8 +1606,8 @@ private fun DocumentArchiveRow(
                     query = query,
                     textColor = textPrimary
                 ),
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Bold,
+                fontSize = 14.5.sp,
+                fontWeight = FontWeight.SemiBold,
                 color = textPrimary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
@@ -1456,9 +1635,9 @@ private fun DocumentArchiveRow(
             )
         }
         Spacer(modifier = Modifier.width(10.dp))
-        JumpPillButton(
-            surfaceMuted = surfaceMuted,
-            textSecondary = textSecondary,
+        JumpToChatIconButton(
+            tealSoft = tealSoft,
+            primaryTeal = primaryTeal,
             onClick = onJumpClick
         )
     }
@@ -1469,9 +1648,10 @@ private fun AudioArchiveRow(
     item: IndexedAudioItem,
     isGlobalMode: Boolean,
     query: String,
+    primaryTeal: Color,
+    tealSoft: Color,
     textPrimary: Color,
     textSecondary: Color,
-    surfaceMuted: Color,
     onRowClick: () -> Unit,
     onJumpClick: () -> Unit
 ) {
@@ -1482,6 +1662,21 @@ private fun AudioArchiveRow(
             .padding(horizontal = 16.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
+        Box(
+            modifier = Modifier
+                .size(40.dp)
+                .clip(CircleShape)
+                .background(tealSoft),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Default.GraphicEq,
+                contentDescription = null,
+                tint = primaryTeal,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+        Spacer(modifier = Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
             val titleText = if (item.durationLabel.isNotBlank()) {
                 "${item.title} • ${item.durationLabel}"
@@ -1494,8 +1689,8 @@ private fun AudioArchiveRow(
                     query = query,
                     textColor = textPrimary
                 ),
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Bold,
+                fontSize = 14.5.sp,
+                fontWeight = FontWeight.SemiBold,
                 color = textPrimary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
@@ -1519,9 +1714,9 @@ private fun AudioArchiveRow(
             )
         }
         Spacer(modifier = Modifier.width(10.dp))
-        JumpPillButton(
-            surfaceMuted = surfaceMuted,
-            textSecondary = textSecondary,
+        JumpToChatIconButton(
+            tealSoft = tealSoft,
+            primaryTeal = primaryTeal,
             onClick = onJumpClick
         )
     }
@@ -1565,8 +1760,8 @@ private fun ConversationSearchRow(
                     query = query,
                     textColor = textPrimary
                 ),
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Bold,
+                fontSize = 14.5.sp,
+                fontWeight = FontWeight.SemiBold,
                 color = textPrimary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
@@ -1615,8 +1810,8 @@ private fun MatchedMessageSearchRow(
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = item.chatName,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Bold,
+                fontSize = 14.5.sp,
+                fontWeight = FontWeight.SemiBold,
                 color = textPrimary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
@@ -1638,24 +1833,24 @@ private fun MatchedMessageSearchRow(
 }
 
 @Composable
-private fun JumpPillButton(
-    surfaceMuted: Color,
-    textSecondary: Color,
+private fun JumpToChatIconButton(
+    tealSoft: Color,
+    primaryTeal: Color,
     onClick: () -> Unit
 ) {
-    Surface(
-        shape = RoundedCornerShape(999.dp),
-        color = surfaceMuted,
+    Box(
         modifier = Modifier
-            .clip(RoundedCornerShape(999.dp))
-            .clickable { onClick() }
+            .size(34.dp)
+            .clip(CircleShape)
+            .background(tealSoft)
+            .clickable { onClick() },
+        contentAlignment = Alignment.Center
     ) {
-        Text(
-            text = "Jump",
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Bold,
-            color = textSecondary,
-            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
+        Icon(
+            imageVector = Icons.AutoMirrored.Filled.Chat,
+            contentDescription = "View in chat",
+            tint = primaryTeal,
+            modifier = Modifier.size(16.dp)
         )
     }
 }
@@ -1841,5 +2036,76 @@ private fun resolveDocTagColors(ext: String): Pair<Color, Color> {
         "DOC", "DOCX" -> Color(0xFFEFF6FF) to Color(0xFF2563EB)
         "SQL", "CSV", "JSON", "XLS" -> Color(0xFFE6F4F8) to Color(0xFF1E758C)
         else -> Color(0xFFF4F7F9) to Color(0xFF475569)
+    }
+}
+
+@Composable
+private fun SearchArchiveShimmerFeed(
+    modifier: Modifier = Modifier
+) {
+    val transition = rememberInfiniteTransition(label = "SearchArchiveShimmer")
+    val shimmerOffset by transition.animateFloat(
+        initialValue = -300f,
+        targetValue = 900f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1250, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "SearchArchiveShimmerX"
+    )
+    val shimmerBrush = Brush.linearGradient(
+        colors = listOf(
+            Color(0xFFF1F5F9),
+            Color(0xFFE6F4F8),
+            Color(0xFFF1F5F9)
+        ),
+        start = Offset(shimmerOffset - 220f, 0f),
+        end = Offset(shimmerOffset, 120f)
+    )
+
+    Column(
+        modifier = modifier.padding(horizontal = 16.dp, vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(18.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .width(120.dp)
+                .height(11.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .background(shimmerBrush)
+        )
+        repeat(5) { idx ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(if (idx % 2 == 0) CircleShape else RoundedCornerShape(12.dp))
+                        .background(shimmerBrush)
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(if (idx % 2 == 0) 0.56f else 0.72f)
+                            .height(13.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(shimmerBrush)
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(if (idx % 2 == 0) 0.84f else 0.62f)
+                            .height(10.dp)
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(shimmerBrush)
+                    )
+                }
+            }
+        }
     }
 }

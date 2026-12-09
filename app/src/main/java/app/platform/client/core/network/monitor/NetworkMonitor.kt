@@ -5,55 +5,59 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
-import kotlinx.coroutines.channels.awaitClose
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.callbackFlow
-import kotlinx.coroutines.flow.conflate
-import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 
 class NetworkMonitor(private val context: Context) {
 
-    private val connectivityManager = 
+    private val connectivityManager =
         context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
 
-    val status: Flow<NetworkStatus> = callbackFlow {
-        val callback = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                trySend(resolveNetworkStatus(network))
-            }
+    private val _status = MutableStateFlow(resolveCurrentStatus())
+    val status: StateFlow<NetworkStatus> = _status.asStateFlow()
 
-            override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
-                trySend(resolveNetworkStatus(network))
-            }
+    private val callback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            _status.value = resolveNetworkStatus(network)
+        }
 
-            override fun onLost(network: Network) {
-                val active = connectivityManager.activeNetwork
-                if (active != null && active != network) {
-                    trySend(resolveNetworkStatus(active))
-                } else {
-                    trySend(NetworkStatus.Lost)
-                }
-            }
+        override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+            _status.value = resolveNetworkStatus(network, capabilities)
+        }
 
-            override fun onUnavailable() {
-                trySend(NetworkStatus.Unavailable)
+        override fun onLost(network: Network) {
+            val active = connectivityManager.activeNetwork
+            _status.value = if (active != null && active != network) {
+                resolveNetworkStatus(active)
+            } else {
+                NetworkStatus.Lost
             }
         }
 
-        val request = NetworkRequest.Builder()
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            .build()
-
-        connectivityManager.registerNetworkCallback(request, callback)
-
-        // Emit current initial state
-        trySend(resolveCurrentStatus())
-
-        awaitClose {
-            connectivityManager.unregisterNetworkCallback(callback)
+        override fun onUnavailable() {
+            _status.value = NetworkStatus.Unavailable
         }
-    }.distinctUntilChanged().conflate()
+    }
+
+    init {
+        try {
+            connectivityManager.registerDefaultNetworkCallback(callback)
+        } catch (_: Throwable) {
+            val request = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            runCatching { connectivityManager.registerNetworkCallback(request, callback) }
+        }
+        _status.value = resolveCurrentStatus()
+    }
+
+    fun recheckNow(): NetworkStatus {
+        val current = resolveCurrentStatus()
+        _status.value = current
+        return current
+    }
 
     private fun resolveNetworkStatus(
         network: Network,

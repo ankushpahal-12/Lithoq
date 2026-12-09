@@ -211,7 +211,7 @@ class ChatViewModel(
             val memberCount = resolvedGroupMembers.size.coerceAtLeast(1)
             "$memberCount member${if (memberCount == 1) "" else "s"}"
         } else {
-            "Online • End-to-End Encrypted"
+            "End-to-end encrypted"
         }
 
         val hideAvatars = context != null && DuressSecurityManager.isDuressModeActive(context)

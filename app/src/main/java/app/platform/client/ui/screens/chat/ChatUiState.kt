@@ -75,7 +75,7 @@ data class ChatUiState(
     val peerInitials: String = "",
     val isGroup: Boolean = false,
     val isOnline: Boolean = true,
-    val statusSubtitle: String = "Online • End-to-End Encrypted",
+    val statusSubtitle: String = "End-to-end encrypted",
     val messages: List<ChatMessage> = emptyList(),
     val inputText: String = "",
     val isAttachmentSheetOpen: Boolean = false,
@@ -147,8 +147,8 @@ object DemoTestChatData {
 
     val demoGroupMembers = listOf(
         GroupMemberItem("self", "You", "@demo_user", GroupRole.OWNER, "ME", Color(0xFFEFF7F9), Color(0xFF1E758C)),
-        GroupMemberItem("m_alice", "Alice Vance", "@alice", GroupRole.ADMIN, "AV", Color(0xFFE0E7FF), Color(0xFF4338CA)),
-        GroupMemberItem("m_charlie", "Charlie Crypto", "@charlie", GroupRole.MEMBER, "CC", Color(0xFFFEF3C7), Color(0xFF92400E)),
+        GroupMemberItem("m_alice", "Alice Rivera", "@alice", GroupRole.ADMIN, "AR", Color(0xFFE0E7FF), Color(0xFF4338CA)),
+        GroupMemberItem("m_charlie", "Charlie Brooks", "@charlie", GroupRole.MEMBER, "CB", Color(0xFFFEF3C7), Color(0xFF92400E)),
         GroupMemberItem("m_elena", "Elena Rostova", "@elena", GroupRole.MEMBER, "ER", Color(0xFFEDE9FE), Color(0xFF6D28D9))
     )
 
@@ -156,11 +156,11 @@ object DemoTestChatData {
         listOf(
             ChatItem(
                 id = DEMO_CHAT_ALICE_ID,
-                name = "Alice Vance",
+                name = "Alice Rivera",
                 username = "@alice",
-                initials = "AV",
+                initials = "AR",
                 isGroup = false,
-                lastMessage = "Sent an encrypted voice note & PDF spec",
+                lastMessage = "Sent the design notes and a voice memo",
                 time = "10:42 AM",
                 unreadCount = 2,
                 isPinned = true,
@@ -169,11 +169,11 @@ object DemoTestChatData {
             ),
             ChatItem(
                 id = DEMO_GROUP_CORE_ID,
-                name = "Engineering Core",
+                name = "Product Team",
                 username = "@eng_core",
-                initials = "EC",
+                initials = "PT",
                 isGroup = true,
-                lastMessage = "@alice: All updates verified and ready.",
+                lastMessage = "@alice: Let's review the layouts before 4 PM.",
                 time = "9:15 AM",
                 unreadCount = 1,
                 isPinned = false,
@@ -182,11 +182,11 @@ object DemoTestChatData {
             ),
             ChatItem(
                 id = DEMO_CHAT_CHARLIE_ID,
-                name = "Charlie Crypto",
+                name = "Charlie Brooks",
                 username = "@charlie",
-                initials = "CC",
+                initials = "CB",
                 isGroup = false,
-                lastMessage = "Strict DoH + Sphinx relay checks look clean.",
+                lastMessage = "Sounds good, let me know when you're free",
                 time = "Yesterday",
                 unreadCount = 0,
                 isPinned = false,
@@ -198,9 +198,9 @@ object DemoTestChatData {
 
     val demoContacts: List<ContactEntry> by lazy {
         listOf(
-            ContactEntry(name = "Alice Vance", sovereignId = "@alice • VERIFIED", isVerified = true),
-            ContactEntry(name = "Charlie Crypto", sovereignId = "@charlie • VERIFIED", isVerified = true),
-            ContactEntry(name = "Elena Rostova", sovereignId = "@elena • VERIFIED", isVerified = true)
+            ContactEntry(name = "Alice Rivera", sovereignId = "@alice • Verified", isVerified = true),
+            ContactEntry(name = "Charlie Brooks", sovereignId = "@charlie • Verified", isVerified = true),
+            ContactEntry(name = "Elena Rostova", sovereignId = "@elena • Verified", isVerified = true)
         )
     }
 
@@ -219,33 +219,33 @@ object DemoTestChatData {
                 ),
                 ChatMessage(
                     id = "demo_grp_1",
-                    text = "Morning team! All Sphinx onion file relays are green on Android.",
+                    text = "Morning everyone! Updated the draft screens for today's sync.",
                     senderName = "@alice",
                     isFromMe = false,
                     timestamp = "9:10 AM",
                     timestampMillis = nowMs - 900_000L,
                     isPinned = true,
-                    senderDisplayName = "Alice Vance",
+                    senderDisplayName = "Alice Rivera",
                     senderAccountId = "m_alice",
                     senderUsername = "@alice"
                 ),
                 ChatMessage(
                     id = "demo_grp_2",
-                    text = "Confirmed — Fail-Closed build audit and DoH fallback verified too.",
+                    text = "Looks clean — let's review the layouts before 4 PM.",
                     senderName = "@charlie",
                     isFromMe = false,
                     timestamp = "9:12 AM",
                     timestampMillis = nowMs - 600_000L,
                     replyToId = "demo_grp_1",
                     replyToSender = "@alice",
-                    replyToText = "Morning team! All Sphinx onion file relays are green on Android.",
-                    senderDisplayName = "Charlie Crypto",
+                    replyToText = "Morning everyone! Updated the draft screens for today's sync.",
+                    senderDisplayName = "Charlie Brooks",
                     senderAccountId = "m_charlie",
                     senderUsername = "@charlie"
                 ),
                 ChatMessage(
                     id = "demo_grp_3",
-                    text = "Awesome! Let's run a final UI walkthrough across phone and foldable widths.",
+                    text = "Perfect, I'll bring the mobile checklist too.",
                     senderName = "Me",
                     isFromMe = true,
                     timestamp = "9:15 AM",
@@ -259,15 +259,15 @@ object DemoTestChatData {
             DEMO_CHAT_CHARLIE_ID -> listOf(
                 ChatMessage(
                     id = "demo_ch_1",
-                    text = "Strict DoH + Sphinx relay checks look clean.",
-                    senderName = "Charlie Crypto",
+                    text = "Hey, are we still on for Thursday?",
+                    senderName = "Charlie Brooks",
                     isFromMe = false,
                     timestamp = "Yesterday",
                     timestampMillis = yesterdayMs
                 ),
                 ChatMessage(
                     id = "demo_ch_2",
-                    text = "Great, keep automatic failover armed in release builds.",
+                    text = "Sounds good, let me know when you're free",
                     senderName = "Me",
                     isFromMe = true,
                     timestamp = "Yesterday",
@@ -280,8 +280,8 @@ object DemoTestChatData {
             else -> listOf(
                 ChatMessage(
                     id = "demo_msg_1",
-                    text = "Hey! PQXDH session initialized. ML-KEM-1024 + Curve25519 keys verified cleanly.",
-                    senderName = "Alice Vance",
+                    text = "Hey! Just landed — do you have a minute to catch up later?",
+                    senderName = "Alice Rivera",
                     isFromMe = false,
                     timestamp = "6:18 PM",
                     timestampMillis = yesterdayMs,
@@ -289,7 +289,7 @@ object DemoTestChatData {
                 ),
                 ChatMessage(
                     id = "demo_msg_2",
-                    text = "Confirmed — Key Transparency inclusion proof matched silently in the background.",
+                    text = "Yes! Free after 6 PM today.",
                     senderName = "Me",
                     isFromMe = true,
                     timestamp = "6:20 PM",
@@ -300,7 +300,7 @@ object DemoTestChatData {
                 ),
                 ChatMessage(
                     id = "demo_msg_3",
-                    text = "Let's test quoted replies, voice notes, PDF attachments, and responsive bubbles right here.",
+                    text = "Great, I'll send the file over in a bit.",
                     senderName = "Me",
                     isFromMe = true,
                     timestamp = "10:36 AM",
@@ -310,20 +310,20 @@ object DemoTestChatData {
                     isRead = true,
                     isStarred = true,
                     replyToId = "demo_msg_1",
-                    replyToSender = "Alice Vance",
-                    replyToText = "Hey! PQXDH session initialized. ML-KEM-1024 + Curve25519 keys verified cleanly."
+                    replyToSender = "Alice Rivera",
+                    replyToText = "Hey! Just landed — do you have a minute to catch up later?"
                 ),
                 ChatMessage(
                     id = "demo_msg_4",
                     text = "[MEDIA:audio/mp4:demo_voice_01:token:key:hash:voice_note_preview.m4a]",
-                    senderName = "Alice Vance",
+                    senderName = "Alice Rivera",
                     isFromMe = false,
                     timestamp = "10:38 AM",
                     timestampMillis = nowMs - 240_000L
                 ),
                 ChatMessage(
                     id = "demo_msg_5",
-                    text = "[MEDIA:application/pdf:demo_doc_02:token:key:hash:Lithoq_ZeroTrust_Architecture.pdf]",
+                    text = "[MEDIA:application/pdf:demo_doc_02:token:key:hash:Project_Notes.pdf]",
                     senderName = "Me",
                     isFromMe = true,
                     timestamp = "10:40 AM",
@@ -335,8 +335,8 @@ object DemoTestChatData {
                 ),
                 ChatMessage(
                     id = "demo_msg_6",
-                    text = "Looks super clean! Long-press any bubble to test Reply, Pin, Star, Info, Forward, or Delete.",
-                    senderName = "Alice Vance",
+                    text = "Sent the design notes and a voice memo",
+                    senderName = "Alice Rivera",
                     isFromMe = false,
                     timestamp = "10:42 AM",
                     timestampMillis = nowMs - 30_000L

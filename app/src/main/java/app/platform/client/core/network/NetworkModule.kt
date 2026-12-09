@@ -3,10 +3,12 @@ package app.platform.client.core.network
 import android.content.Context
 import android.os.Build
 import app.platform.client.R
+import app.platform.client.core.network.api.CallApiService
 import app.platform.client.core.network.api.FileApiService
 import app.platform.client.core.network.api.IdentityApiService
 import app.platform.client.core.network.api.MessagingApiService
 import app.platform.client.core.network.dpop.DPoPInterceptor
+import app.platform.client.core.network.websocket.CallSignalingWebSocketClient
 import app.platform.client.core.network.websocket.MessageWebSocketClient
 import app.platform.client.core.network.factory.HttpClientFactory
 import app.platform.client.core.network.factory.RetrofitFactory
@@ -46,6 +48,7 @@ object NetworkModule {
     private const val KEY_IDENTITY_URL = "identity_base_url"
     private const val KEY_MESSAGING_URL = "messaging_base_url"
     private const val KEY_FILE_URL = "file_base_url"
+    private const val KEY_CALL_URL = "call_base_url"
 
     @Volatile
     private var initialized = false
@@ -103,6 +106,21 @@ object NetworkModule {
             resetFileService()
         }
 
+    @Volatile
+    private var _callBaseUrl: String = resolveDefaultBaseUrl(
+        port = 8084,
+        buildConfigOverride = "",
+        isEmulator = isAndroidEmulator()
+    )
+
+    var callBaseUrl: String
+        get() = _callBaseUrl
+        set(value) {
+            assertDebugMutableEndpoint("callBaseUrl")
+            _callBaseUrl = normalizeBaseUrl(value)
+            resetCallService()
+        }
+
     val messagingWsUrl: String
         get() {
             val base = messagingBaseUrl.removeSuffix("/")
@@ -110,6 +128,16 @@ object NetworkModule {
                 base.replace("https://", "wss://") + "/ws/messages"
             } else {
                 base.replace("http://", "ws://") + "/ws/messages"
+            }
+        }
+
+    val callWsUrl: String
+        get() {
+            val base = callBaseUrl.removeSuffix("/")
+            return if (base.startsWith("https://")) {
+                base.replace("https://", "wss://") + "/ws/calls"
+            } else {
+                base.replace("http://", "ws://") + "/ws/calls"
             }
         }
 
@@ -199,16 +227,19 @@ object NetworkModule {
             val buildIdentity = safeResUrl(appCtx, R.string.lithoq_identity_base_url)
             val buildMessaging = safeResUrl(appCtx, R.string.lithoq_messaging_base_url)
             val buildFile = safeResUrl(appCtx, R.string.lithoq_file_base_url)
+            val buildCall = safeResUrl(appCtx, R.string.lithoq_call_base_url)
 
             _baseUrl = resolveDefaultBaseUrl(8081, buildIdentity, emulator)
             _messagingBaseUrl = resolveDefaultBaseUrl(8082, buildMessaging, emulator)
             _fileBaseUrl = resolveDefaultBaseUrl(8083, buildFile, emulator)
+            _callBaseUrl = resolveDefaultBaseUrl(8084, buildCall, emulator)
 
             if (NetworkEnvironmentConfig.isDebugBuild) {
                 val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 val savedIdentity = prefs.getString(KEY_IDENTITY_URL, null)?.trim()
                 val savedMessaging = prefs.getString(KEY_MESSAGING_URL, null)?.trim()
                 val savedFile = prefs.getString(KEY_FILE_URL, null)?.trim()
+                val savedCall = prefs.getString(KEY_CALL_URL, null)?.trim()
                 if (!savedIdentity.isNullOrEmpty()) {
                     _baseUrl = normalizeBaseUrl(savedIdentity)
                 }
@@ -218,21 +249,32 @@ object NetworkModule {
                 if (!savedFile.isNullOrEmpty()) {
                     _fileBaseUrl = normalizeBaseUrl(savedFile)
                 }
+                if (!savedCall.isNullOrEmpty()) {
+                    _callBaseUrl = normalizeBaseUrl(savedCall)
+                }
             }
             resetService()
             resetMessagingService()
             resetFileService()
+            resetCallService()
             initialized = true
         }
     }
 
-    fun setServerUrls(context: Context, identityUrl: String, messagingUrl: String, fileUrl: String = "") {
+    fun setServerUrls(
+        context: Context,
+        identityUrl: String,
+        messagingUrl: String,
+        fileUrl: String = "",
+        callUrl: String = ""
+    ) {
         if (!NetworkEnvironmentConfig.isDebugBuild) {
             throw SecurityException("FAIL-CLOSED RELEASE POLICY: Server endpoints cannot be overridden at runtime in release builds.")
         }
         val normalizedIdentity = normalizeBaseUrl(identityUrl)
         val normalizedMessaging = normalizeBaseUrl(messagingUrl)
         val normalizedFile = if (fileUrl.isNotBlank()) normalizeBaseUrl(fileUrl) else fileBaseUrl
+        val normalizedCall = if (callUrl.isNotBlank()) normalizeBaseUrl(callUrl) else callBaseUrl
         val appCtx = context.applicationContext
         val editor = appCtx
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -242,11 +284,17 @@ object NetworkModule {
         if (fileUrl.isNotBlank()) {
             editor.putString(KEY_FILE_URL, normalizedFile)
         }
+        if (callUrl.isNotBlank()) {
+            editor.putString(KEY_CALL_URL, normalizedCall)
+        }
         editor.apply()
         baseUrl = normalizedIdentity
         messagingBaseUrl = normalizedMessaging
         if (fileUrl.isNotBlank()) {
             fileBaseUrl = normalizedFile
+        }
+        if (callUrl.isNotBlank()) {
+            callBaseUrl = normalizedCall
         }
         initialized = true
         notifyEndpointsChanged(appCtx)
@@ -261,15 +309,18 @@ object NetworkModule {
                 .remove(KEY_IDENTITY_URL)
                 .remove(KEY_MESSAGING_URL)
                 .remove(KEY_FILE_URL)
+                .remove(KEY_CALL_URL)
                 .apply()
         }
         val emulator = isAndroidEmulator()
         _baseUrl = resolveDefaultBaseUrl(8081, safeResUrl(appCtx, R.string.lithoq_identity_base_url), emulator)
         _messagingBaseUrl = resolveDefaultBaseUrl(8082, safeResUrl(appCtx, R.string.lithoq_messaging_base_url), emulator)
         _fileBaseUrl = resolveDefaultBaseUrl(8083, safeResUrl(appCtx, R.string.lithoq_file_base_url), emulator)
+        _callBaseUrl = resolveDefaultBaseUrl(8084, safeResUrl(appCtx, R.string.lithoq_call_base_url), emulator)
         resetService()
         resetMessagingService()
         resetFileService()
+        resetCallService()
         initialized = true
         notifyEndpointsChanged(appCtx)
     }
@@ -298,6 +349,12 @@ object NetworkModule {
 
     @Volatile
     private var fileApiService: FileApiService? = null
+
+    @Volatile
+    private var callApiService: CallApiService? = null
+
+    @Volatile
+    private var anonymousCallApiService: CallApiService? = null
 
     @Volatile
     private var anonymousMessagingApiService: MessagingApiService? = null
@@ -343,7 +400,7 @@ object NetworkModule {
             okHttpClient ?: run {
                 val appCtx = context.applicationContext
                 val isDebug = NetworkEnvironmentConfig.isDebugBuild
-                BuildFailClosedGuard.assertReleaseInvariants(appCtx, baseUrl, messagingBaseUrl, fileBaseUrl)
+                BuildFailClosedGuard.assertReleaseInvariants(appCtx, baseUrl, messagingBaseUrl, fileBaseUrl, callBaseUrl)
 
                 val sessionManager = SessionManager.getInstance(appCtx)
                 val cfg = CensorshipResilientTransportManager.getConfig(appCtx)
@@ -388,7 +445,7 @@ object NetworkModule {
                         productionHostname = originHost,
                         isDebug = isDebug,
                         customPins = cfg.spkiPins,
-                        additionalHosts = CensorshipResilientTransportManager.collectPinningHosts(baseUrl, messagingBaseUrl, fileBaseUrl)
+                        additionalHosts = CensorshipResilientTransportManager.collectPinningHosts(baseUrl, messagingBaseUrl, fileBaseUrl, callBaseUrl)
                     ),
                     isDebug = isDebug,
                     dns = CensorshipResilientTransportManager.dnsResolver,
@@ -425,6 +482,8 @@ object NetworkModule {
             messagingApiService = null
             fileApiService = null
             anonymousMessagingApiService = null
+            callApiService = null
+            anonymousCallApiService = null
             okHttpClient = null
             anonymousFileOkHttpClient = null
         }
@@ -494,7 +553,7 @@ object NetworkModule {
             anonymousFileOkHttpClient ?: run {
                 val appCtx = context.applicationContext
                 val isDebug = NetworkEnvironmentConfig.isDebugBuild
-                BuildFailClosedGuard.assertReleaseInvariants(appCtx, baseUrl, messagingBaseUrl, fileBaseUrl)
+                BuildFailClosedGuard.assertReleaseInvariants(appCtx, baseUrl, messagingBaseUrl, fileBaseUrl, callBaseUrl)
                 val cfg = CensorshipResilientTransportManager.getConfig(appCtx)
 
                 val anonymousInterceptors = listOf(
@@ -518,7 +577,7 @@ object NetworkModule {
                         productionHostname = fileHost,
                         isDebug = isDebug,
                         customPins = cfg.spkiPins,
-                        additionalHosts = CensorshipResilientTransportManager.collectPinningHosts(baseUrl, messagingBaseUrl, fileBaseUrl)
+                        additionalHosts = CensorshipResilientTransportManager.collectPinningHosts(baseUrl, messagingBaseUrl, fileBaseUrl, callBaseUrl)
                     ),
                     isDebug = isDebug,
                     dns = CensorshipResilientTransportManager.dnsResolver,
@@ -559,6 +618,54 @@ object NetworkModule {
                     okHttpClient = client
                 ).also { fileApiService = it }
             }
+        }
+    }
+
+    /**
+     * Builds and caches the authenticated CallApiService (Port 8084, Option B JWT+DPoP).
+     */
+    fun getCallApiService(context: Context): CallApiService {
+        initialize(context)
+        return callApiService ?: synchronized(this) {
+            callApiService ?: run {
+                val client = getOkHttpClient(context)
+                RetrofitFactory.createService<CallApiService>(
+                    baseUrl = callBaseUrl,
+                    okHttpClient = client
+                ).also { callApiService = it }
+            }
+        }
+    }
+
+    /**
+     * Builds and caches the zero-identity anonymous CallApiService (Port 8084, Option A Blind/PoW).
+     */
+    fun getAnonymousCallApiService(context: Context): CallApiService {
+        initialize(context)
+        return anonymousCallApiService ?: synchronized(this) {
+            anonymousCallApiService ?: run {
+                val client = getAnonymousFileOkHttpClient(context)
+                RetrofitFactory.createService<CallApiService>(
+                    baseUrl = callBaseUrl,
+                    okHttpClient = client
+                ).also { anonymousCallApiService = it }
+            }
+        }
+    }
+
+    fun getCallWebSocketClient(context: Context): CallSignalingWebSocketClient {
+        return CallSignalingWebSocketClient.getInstance(context)
+    }
+
+    suspend fun <T> executeCall(
+        context: Context,
+        anonymous: Boolean = false,
+        call: suspend (CallApiService) -> Response<T>
+    ): NetworkResult<T> {
+        val monitor = getNetworkMonitor(context)
+        val api = if (anonymous) getAnonymousCallApiService(context) else getCallApiService(context)
+        return safeApiCall(monitor) {
+            call(api)
         }
     }
 
@@ -630,6 +737,13 @@ object NetworkModule {
         synchronized(this) {
             fileApiService = null
             anonymousFileOkHttpClient = null
+        }
+    }
+
+    private fun resetCallService() {
+        synchronized(this) {
+            callApiService = null
+            anonymousCallApiService = null
         }
     }
 }

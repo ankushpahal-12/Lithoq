@@ -42,7 +42,8 @@ object BuildFailClosedGuard {
         context: Context,
         identityBaseUrl: String,
         messagingBaseUrl: String,
-        fileBaseUrl: String = ""
+        fileBaseUrl: String = "",
+        callBaseUrl: String = ""
     ): FailClosedBuildReport {
         val isDebug = NetworkEnvironmentConfig.isDebugBuild
         val cfg = CensorshipResilientTransportManager.getConfig(context)
@@ -51,7 +52,8 @@ object BuildFailClosedGuard {
         val idHttps = identityBaseUrl.startsWith("https://", ignoreCase = true)
         val msgHttps = messagingBaseUrl.startsWith("https://", ignoreCase = true)
         val fileHttps = fileBaseUrl.isBlank() || fileBaseUrl.startsWith("https://", ignoreCase = true)
-        val httpsOnly = idHttps && msgHttps && fileHttps
+        val callHttps = callBaseUrl.isBlank() || callBaseUrl.startsWith("https://", ignoreCase = true)
+        val httpsOnly = idHttps && msgHttps && fileHttps && callHttps
 
         val hasRealPins = cfg.spkiPins.isNotEmpty() && !SovereignCertificatePinner.containsPlaceholderPins(cfg.spkiPins)
         val hasManifestPins = SignedManifestVerifier.resolveConfiguredPins(context).isComplete()
@@ -66,8 +68,10 @@ object BuildFailClosedGuard {
             if (!idHttps) violations.add("Identity URL must use https:// in release builds ($identityBaseUrl)")
             if (!msgHttps) violations.add("Messaging URL must use https:// in release builds ($messagingBaseUrl)")
             if (!fileHttps) violations.add("File vault URL must use https:// in release builds ($fileBaseUrl)")
+            if (!callHttps) violations.add("Call service URL must use https:// in release builds ($callBaseUrl)")
             if (isLoopbackOrLocal(identityBaseUrl) || isLoopbackOrLocal(messagingBaseUrl) ||
-                (fileBaseUrl.isNotBlank() && isLoopbackOrLocal(fileBaseUrl))
+                (fileBaseUrl.isNotBlank() && isLoopbackOrLocal(fileBaseUrl)) ||
+                (callBaseUrl.isNotBlank() && isLoopbackOrLocal(callBaseUrl))
             ) {
                 violations.add("Localhost / emulator endpoints are prohibited in release builds")
             }
@@ -104,13 +108,14 @@ object BuildFailClosedGuard {
         context: Context,
         identityBaseUrl: String,
         messagingBaseUrl: String,
-        fileBaseUrl: String = ""
+        fileBaseUrl: String = "",
+        callBaseUrl: String = ""
     ) {
         lockDebugBypassesInRelease()
         if (NetworkEnvironmentConfig.isDebugBuild) {
             return
         }
-        val report = evaluate(context, identityBaseUrl, messagingBaseUrl, fileBaseUrl)
+        val report = evaluate(context, identityBaseUrl, messagingBaseUrl, fileBaseUrl, callBaseUrl)
         if (report.violations.isNotEmpty()) {
             throw SecurityException(
                 "FAIL-CLOSED RELEASE BUILD VIOLATION: ${report.violations.joinToString("; ")}"

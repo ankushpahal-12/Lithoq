@@ -15,9 +15,11 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.*
@@ -49,14 +51,19 @@ import app.platform.client.ui.screens.chat.components.group.GroupRole
 import app.platform.client.ui.screens.chat.components.MainModals
 import app.platform.client.ui.screens.chat.components.MediaLinkScreen
 import app.platform.client.ui.screens.chat.components.MessageMuteNotificationsScreen
+import app.platform.client.ui.screens.chat.components.SovereignCircularAvatar
 import app.platform.client.ui.screens.components.MainViewModel
 import app.platform.client.ui.screens.chat.components.group.ContactListScreen
 import app.platform.client.ui.screens.chat.components.group.GroupDetailsScreen
 import app.platform.client.ui.screens.components.LinkedDevicesScreen
 import app.platform.client.ui.screens.profile.ProfileScreen
 import app.platform.client.ui.screens.settings.SettingsScreen
+import app.platform.client.core.call.service.CallCoordinator
+import app.platform.client.ui.screens.call.MinimizedCallBanner
+import app.platform.client.ui.screens.call.rememberEncryptedCallLauncher
 import app.platform.client.ui.screens.settings.components.SettingsBottomSheet
 import app.platform.client.ui.screens.settings.components.SettingsCalloutBanner
+import kotlinx.coroutines.launch
 import java.util.UUID
 
 private enum class MainViewport(val depth: Int) {
@@ -81,6 +88,11 @@ fun MainScreen(
     val context = LocalContext.current
     val uiState by viewModel.uiState.collectAsState()
     val metrics = LithoqMetrics
+    val callCoordinator = remember { CallCoordinator.getInstance(context) }
+    val callState by callCoordinator.sessionState.collectAsState()
+    val callScope = rememberCoroutineScope()
+    val startEncryptedCall = rememberEncryptedCallLauncher(context, callScope)
+    var showNewCallPickerSheet by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         viewModel.loadConversations(context)
@@ -110,9 +122,7 @@ fun MainScreen(
         onConsumePendingConversationId()
     }
 
-    // Palette: Clean High-Contrast White + Light Arctic Teal Canopy (#EBF5F8 -> #F2F8FA) + Ocean Teal (#1E758C)
-    val canopyBg = Color(0xFFEFF7F9)
-    val canopyBorder = Color(0xFFD8E8EC)
+    // Palette: Clean White Surface + Ocean Teal (#1E758C)
     val cardWhite = Color(0xFFFFFFFF)
     val primaryTeal = Color(0xFF1E758C)
     val textPrimary = Color(0xFF0F172A)
@@ -199,13 +209,28 @@ fun MainScreen(
         else -> MainViewport.HOME
     }
 
-    AnimatedContent(
-        targetState = currentViewport,
-        transitionSpec = {
-            LithoqMotion.sharedAxisX(isForward = targetState.depth >= initialState.depth)
-        },
-        label = "MainScreenNavigation"
-    ) { viewport ->
+    Column(modifier = Modifier.fillMaxSize()) {
+        MinimizedCallBanner(
+            state = callState,
+            onReturnToCall = { callCoordinator.restoreFromMinimized() },
+            onEndCall = {
+                callScope.launch { callCoordinator.endCall("Hang up") }
+            },
+            modifier = if (currentViewport != MainViewport.HOME || uiState.selectedTab == LithoqTab.PROFILE) {
+                Modifier.statusBarsPadding()
+            } else {
+                Modifier
+            }
+        )
+
+        AnimatedContent(
+            targetState = currentViewport,
+            modifier = Modifier.weight(1f),
+            transitionSpec = {
+                LithoqMotion.sharedAxisX(isForward = targetState.depth >= initialState.depth)
+            },
+            label = "MainScreenNavigation"
+        ) { viewport ->
         when (viewport) {
             MainViewport.CHAT -> {
                 val chatToShow = uiState.activeChat ?: lastRenderedChat
@@ -254,65 +279,44 @@ fun MainScreen(
                     Scaffold(
             topBar = {
                 if (uiState.selectedTab != LithoqTab.PROFILE) {
-                    Surface(color = canopyBg, modifier = Modifier.fillMaxWidth()) {
-                        Column(modifier = Modifier.fillMaxWidth()) {
-                            TopAppBar(
-                                title = {
-                                    Box(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            text = "LITHOQ",
-                                            fontWeight = FontWeight.Black,
-                                            fontSize = 20.sp,
-                                            letterSpacing = 2.5.sp,
-                                            color = textPrimary,
-                                            fontFamily = FontFamily.Monospace
-                                        )
-                                    }
-                                },
-                                navigationIcon = {
-                                    IconButton(
-                                        onClick = { viewModel.openSearch() },
-                                        modifier = Modifier
-                                            .padding(start = 12.dp)
-                                            .size(40.dp)
-                                            .clip(CircleShape)
-                                            .background(cardWhite.copy(alpha = 0.9f))
-                                            .border(0.8.dp, canopyBorder, CircleShape)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.Search,
-                                            contentDescription = "Search",
-                                            tint = primaryTeal,
-                                            modifier = Modifier.size(20.dp)
-                                        )
-                                    }
-                                },
-                                actions = {
-                                    IconButton(
-                                        onClick = { isSettingsOpen = true },
-                                        modifier = Modifier
-                                            .padding(end = 12.dp)
-                                            .size(40.dp)
-                                            .clip(CircleShape)
-                                            .background(cardWhite.copy(alpha = 0.9f))
-                                            .border(0.8.dp, canopyBorder, CircleShape)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.Settings,
-                                            contentDescription = "Settings",
-                                            tint = textSecondary,
-                                            modifier = Modifier.size(20.dp)
-                                        )
-                                    }
-                                },
-                                colors = TopAppBarDefaults.topAppBarColors(containerColor = canopyBg)
+                    TopAppBar(
+                        title = {
+                            Text(
+                                text = "Lithoq",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 22.sp,
+                                letterSpacing = (-0.4).sp,
+                                color = textPrimary
                             )
-                            HorizontalDivider(color = canopyBorder.copy(alpha = 0.9f))
-                        }
-                    }
+                        },
+                        actions = {
+                            IconButton(
+                                onClick = { viewModel.openSearch() },
+                                modifier = Modifier.size(44.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Search,
+                                    contentDescription = "Search",
+                                    tint = textPrimary,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                            IconButton(
+                                onClick = { isSettingsOpen = true },
+                                modifier = Modifier
+                                    .padding(end = 4.dp)
+                                    .size(44.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Settings,
+                                    contentDescription = "Settings",
+                                    tint = textSecondary,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                        },
+                        colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.White)
+                    )
                 }
             },
             bottomBar = {
@@ -325,48 +329,25 @@ fun MainScreen(
             floatingActionButton = {
                 if (uiState.selectedTab != LithoqTab.PROFILE) {
                     if (uiState.selectedTab == LithoqTab.CHATS) {
-                        Column(
-                            horizontalAlignment = Alignment.End,
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.padding(bottom = 12.dp)
+                        FloatingActionButton(
+                            onClick = { viewModel.openNewChat() },
+                            containerColor = primaryTeal,
+                            contentColor = Color.White,
+                            shape = CircleShape,
+                            modifier = Modifier
+                                .padding(bottom = 8.dp)
+                                .size(56.dp)
                         ) {
-                            // Upper '+' FAB (Create Group)
-                            SmallFloatingActionButton(
-                                onClick = { isContactListOpen = true },
-                                containerColor = cardWhite,
-                                contentColor = primaryTeal,
-                                shape = CircleShape,
-                                modifier = Modifier
-                                    .size(44.dp)
-                                    .border(1.dp, Color(0xFFCBD5E1), CircleShape)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Add,
-                                    contentDescription = "New Group",
-                                    tint = primaryTeal,
-                                    modifier = Modifier.size(22.dp)
-                                )
-                            }
-
-                            // Lower Main Chat FAB
-                            FloatingActionButton(
-                                onClick = { viewModel.openNewChat() },
-                                containerColor = primaryTeal,
-                                contentColor = Color.White,
-                                shape = CircleShape,
-                                modifier = Modifier.size(56.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Filled.Chat,
-                                    contentDescription = "New Encrypted Chat"
-                                )
-                            }
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.Chat,
+                                contentDescription = "New chat"
+                            )
                         }
                     } else {
                         FloatingActionButton(
                             onClick = {
                                 when (uiState.selectedTab) {
-                                    LithoqTab.CALLS -> Toast.makeText(context, "Start New Secure Call", Toast.LENGTH_SHORT).show()
+                                    LithoqTab.CALLS -> showNewCallPickerSheet = true
                                     LithoqTab.CONTACTS -> if (!uiState.isDiscoveringContacts) triggerContactsDiscovery()
                                     else -> {}
                                 }
@@ -374,11 +355,11 @@ fun MainScreen(
                             containerColor = primaryTeal,
                             contentColor = Color.White,
                             shape = CircleShape,
-                            modifier = Modifier.padding(bottom = 12.dp)
+                            modifier = Modifier.padding(bottom = 8.dp)
                         ) {
                             when (uiState.selectedTab) {
-                                LithoqTab.CALLS -> Icon(Icons.Default.Call, contentDescription = "New Secure Call")
-                                LithoqTab.CONTACTS -> Icon(Icons.Default.PersonSearch, contentDescription = "Discover Contacts")
+                                LithoqTab.CALLS -> Icon(Icons.Default.Call, contentDescription = "New Call")
+                                LithoqTab.CONTACTS -> Icon(Icons.Default.PersonSearch, contentDescription = "Find Contacts")
                                 else -> {}
                             }
                         }
@@ -514,9 +495,12 @@ fun MainScreen(
                                 chats = uiState.chats,
                                 onChatClick = { viewModel.openChat(it) },
                                 onOpenActions = { viewModel.openActions(it) },
-                                onPinMoreClick = { viewModel.openNewChat() }
+                                onPinMoreClick = { viewModel.openNewChat() },
+                                onStartChatClick = { viewModel.openNewChat() }
                             )
-                            LithoqTab.CALLS -> CallsTabContent()
+                            LithoqTab.CALLS -> CallsTabContent(
+                                onStartCall = { showNewCallPickerSheet = true }
+                            )
                             LithoqTab.CONTACTS -> ContactsTabContent(
                                 contacts = uiState.contacts,
                                 isDiscoveringContacts = uiState.isDiscoveringContacts,
@@ -614,6 +598,7 @@ fun MainScreen(
             }
         }
     }
+    }
 
     // Global Search Screen (Dual-Mode MediaLinkScreen across SQLCipher chats, media, links, docs & audio)
     MediaLinkScreen(
@@ -634,7 +619,11 @@ fun MainScreen(
     MainModals(
         uiState = uiState,
         viewModel = viewModel,
-        context = context
+        context = context,
+        onOpenNewGroup = {
+            viewModel.closeNewChat()
+            isContactListOpen = true
+        }
     )
 
     // Dedicated Right-to-Left Chat Notifications & Mute Schedule Screen
@@ -661,11 +650,11 @@ fun MainScreen(
         onMessageClick = { peerId, name, username ->
             viewModel.openOrStartPeerChat(context, peerId, name, username)
         },
-        onAudioCallClick = { _, name ->
-            Toast.makeText(context, "Starting encrypted audio call with $name", Toast.LENGTH_SHORT).show()
+        onAudioCallClick = { peerId, name ->
+            startEncryptedCall(name, peerId, false)
         },
-        onVideoCallClick = { _, name ->
-            Toast.makeText(context, "Starting encrypted video call with $name", Toast.LENGTH_SHORT).show()
+        onVideoCallClick = { peerId, name ->
+            startEncryptedCall(name, peerId, true)
         },
         onOpenGroupClick = { grp ->
             viewModel.closePeerProfile()
@@ -749,6 +738,89 @@ fun MainScreen(
                     color = Color.White,
                     fontWeight = FontWeight.Bold
                 )
+            }
+        }
+    }
+
+    // Contact Picker Sheet for Starting a New Call from Calls Tab
+    SettingsBottomSheet(
+        isOpen = showNewCallPickerSheet,
+        onDismiss = { showNewCallPickerSheet = false },
+        title = "New Call",
+        subtitle = "Choose a contact for voice or video",
+        icon = Icons.Default.Call
+    ) {
+        if (availableContacts.isEmpty()) {
+            Text(
+                text = "No contacts available yet. Add or message someone first to call them.",
+                fontSize = 13.5.sp,
+                color = textSecondary,
+                lineHeight = 19.sp
+            )
+        } else {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 360.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                availableContacts.forEach { member ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        SovereignCircularAvatar(
+                            identifier = member.id,
+                            initials = member.initials.ifBlank { member.name.take(2).uppercase() },
+                            localPath = null,
+                            size = 40.dp,
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = member.name,
+                                color = textPrimary,
+                                fontSize = 14.5.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = member.username,
+                                color = textSecondary,
+                                fontSize = 12.sp
+                            )
+                        }
+                        IconButton(onClick = {
+                            showNewCallPickerSheet = false
+                            startEncryptedCall(member.name, member.id, false)
+                        }) {
+                            Icon(
+                                imageVector = Icons.Default.Call,
+                                contentDescription = "Voice call ${member.name}",
+                                tint = primaryTeal
+                            )
+                        }
+                        IconButton(onClick = {
+                            showNewCallPickerSheet = false
+                            startEncryptedCall(member.name, member.id, true)
+                        }) {
+                            Icon(
+                                imageVector = Icons.Default.Videocam,
+                                contentDescription = "Video call ${member.name}",
+                                tint = primaryTeal
+                            )
+                        }
+                    }
+                    HorizontalDivider(
+                        color = Color(0xFFF1F5F9),
+                        thickness = 0.7.dp,
+                        modifier = Modifier.padding(start = 52.dp)
+                    )
+                }
             }
         }
     }

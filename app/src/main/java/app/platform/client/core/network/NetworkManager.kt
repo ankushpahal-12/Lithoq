@@ -1,6 +1,7 @@
 package app.platform.client.core.network
 
 import android.content.Context
+import app.platform.client.core.network.api.CallApiService
 import app.platform.client.core.network.api.FileApiService
 import app.platform.client.core.network.api.IdentityApiService
 import app.platform.client.core.network.api.MessagingApiService
@@ -39,7 +40,7 @@ class NetworkManager private constructor(private val context: Context) {
         }
     }
 
-    val monitor: NetworkMonitor = NetworkMonitor(context)
+    val monitor: NetworkMonitor = NetworkModule.getNetworkMonitor(context)
     val networkStatus: Flow<NetworkStatus> = monitor.status
 
     init {
@@ -87,6 +88,17 @@ class NetworkManager private constructor(private val context: Context) {
             rebuildServices()
         }
 
+    @Volatile
+    private var _callBaseUrl: String = NetworkModule.callBaseUrl
+
+    var callBaseUrl: String
+        get() = _callBaseUrl
+        set(value) {
+            assertDebugMutableEndpoint("callBaseUrl")
+            _callBaseUrl = NetworkModule.normalizeBaseUrl(value)
+            rebuildServices()
+        }
+
     private val sessionManager = SessionManager.getInstance(context)
 
     @Volatile
@@ -101,9 +113,12 @@ class NetworkManager private constructor(private val context: Context) {
     @Volatile
     private var fileApiService: FileApiService = buildFileApiService()
 
+    @Volatile
+    private var callApiService: CallApiService = buildCallApiService()
+
     private fun buildOkHttpClient(): OkHttpClient {
         val isDebug = NetworkEnvironmentConfig.isDebugBuild
-        BuildFailClosedGuard.assertReleaseInvariants(context, baseUrl, messagingBaseUrl, fileBaseUrl)
+        BuildFailClosedGuard.assertReleaseInvariants(context, baseUrl, messagingBaseUrl, fileBaseUrl, callBaseUrl)
         val cfg = CensorshipResilientTransportManager.getConfig(context)
         val riskAssessor = NetworkRiskAssessor(context)
         val interceptors = listOf(
@@ -124,7 +139,7 @@ class NetworkManager private constructor(private val context: Context) {
                 productionHostname = originHost,
                 isDebug = isDebug,
                 customPins = cfg.spkiPins,
-                additionalHosts = CensorshipResilientTransportManager.collectPinningHosts(baseUrl, messagingBaseUrl, fileBaseUrl)
+                additionalHosts = CensorshipResilientTransportManager.collectPinningHosts(baseUrl, messagingBaseUrl, fileBaseUrl, callBaseUrl)
             ),
             isDebug = isDebug,
             dns = CensorshipResilientTransportManager.dnsResolver,
@@ -153,12 +168,20 @@ class NetworkManager private constructor(private val context: Context) {
         )
     }
 
+    private fun buildCallApiService(): CallApiService {
+        return RetrofitFactory.createService(
+            baseUrl = callBaseUrl,
+            okHttpClient = NetworkModule.getOkHttpClient(context)
+        )
+    }
+
     @Synchronized
     private fun syncFromModuleAndRebuild() {
         if (NetworkEnvironmentConfig.isDebugBuild) {
             _baseUrl = NetworkModule.baseUrl
             _messagingBaseUrl = NetworkModule.messagingBaseUrl
             _fileBaseUrl = NetworkModule.fileBaseUrl
+            _callBaseUrl = NetworkModule.callBaseUrl
         }
         rebuildServices()
     }
@@ -169,11 +192,13 @@ class NetworkManager private constructor(private val context: Context) {
         identityApiService = buildIdentityApiService()
         messagingApiService = buildMessagingApiService()
         fileApiService = buildFileApiService()
+        callApiService = buildCallApiService()
     }
 
     fun getIdentityService(): IdentityApiService = identityApiService
     fun getMessagingService(): MessagingApiService = messagingApiService
     fun getFileService(): FileApiService = fileApiService
+    fun getCallService(): CallApiService = callApiService
 
     suspend fun <T> executeMessaging(call: suspend (MessagingApiService) -> Response<T>): NetworkResult<T> {
         return safeApiCall(monitor) {
@@ -184,6 +209,16 @@ class NetworkManager private constructor(private val context: Context) {
     suspend fun <T> executeFile(call: suspend (FileApiService) -> Response<T>): NetworkResult<T> {
         return safeApiCall(monitor) {
             call(fileApiService)
+        }
+    }
+
+    suspend fun <T> executeCall(
+        anonymous: Boolean = false,
+        call: suspend (CallApiService) -> Response<T>
+    ): NetworkResult<T> {
+        val api = if (anonymous) NetworkModule.getAnonymousCallApiService(context) else callApiService
+        return safeApiCall(monitor) {
+            call(api)
         }
     }
 

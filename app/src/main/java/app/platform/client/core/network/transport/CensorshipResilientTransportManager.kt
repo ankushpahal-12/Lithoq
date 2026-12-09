@@ -325,12 +325,14 @@ object CensorshipResilientTransportManager {
     fun collectPinningHosts(
         baseIdentityUrl: String,
         baseMessagingUrl: String,
-        baseFileUrl: String = ""
+        baseFileUrl: String = "",
+        baseCallUrl: String = ""
     ): List<String> {
         val hosts = linkedSetOf<String>()
         baseIdentityUrl.toHttpUrlOrNull()?.host?.let { hosts.add(it) }
         baseMessagingUrl.toHttpUrlOrNull()?.host?.let { hosts.add(it) }
         if (baseFileUrl.isNotBlank()) baseFileUrl.toHttpUrlOrNull()?.host?.let { hosts.add(it) }
+        if (baseCallUrl.isNotBlank()) baseCallUrl.toHttpUrlOrNull()?.host?.let { hosts.add(it) }
         val cfg = cachedConfig
         if (cfg.frontingHost.isNotBlank()) hosts.add(cfg.frontingHost)
         cfg.bridgeUrls.forEach { bridge -> bridge.toHttpUrlOrNull()?.host?.let { hosts.add(it) } }

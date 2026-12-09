@@ -88,145 +88,126 @@ fun SimBindingBottomSheet(
             }
         }
 
-        // Status & Fingerprint Summary Card
-        Surface(
+        // Flat Status & Fingerprint Summary (Zero cards)
+        Column(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(14.dp),
-            color = statusBg,
-            border = BorderStroke(1.dp, statusColor.copy(alpha = 0.25f))
-        ) {
-            Column(
-                modifier = Modifier.padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = when {
-                            isSwapDetected -> "SIM Swap Detected"
-                            isSimRemoved -> "Bound SIM Absent"
-                            isBound -> "Hardware SIM Bound"
-                            else -> "Not Yet Pinned"
-                        },
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = statusColor
-                    )
-                    Text(
-                        text = status?.status ?: (live?.simState ?: "CHECKING"),
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        fontFamily = FontFamily.Monospace,
-                        color = statusColor
-                    )
-                }
-
-                val carrierText = listOfNotNull(
-                    live?.carrierName ?: status?.carrierName,
-                    live?.carrierMccMnc ?: status?.carrierMccMnc
-                ).joinToString(" • ").ifBlank {
-                    if (live?.simPresent == false) "No active SIM detected" else "Carrier metadata unavailable"
-                }
-                Text(
-                    text = "Active Carrier: $carrierText",
-                    fontSize = 12.sp,
-                    color = textPrimary
-                )
-
-                val simKind = when {
-                    live?.isEsim == true || status?.isEsim == true -> "eSIM / Embedded"
-                    (live?.slotCount ?: status?.slotCount ?: 0) > 1 -> "Physical Dual-SIM (${live?.slotCount ?: status?.slotCount} slots)"
-                    (live?.simPresent == true || status?.isBound == true) -> "Physical SIM"
-                    else -> "Unavailable"
-                }
-                Text(
-                    text = "SIM Profile: $simKind",
-                    fontSize = 12.sp,
-                    color = textSecondary
-                )
-
-                val boundPrefix = status?.boundHashPrefix ?: "Not pinned"
-                val livePrefix = live?.fingerprintPrefix() ?: "None"
-                Text(
-                    text = "Pinned SHA-256: $boundPrefix  |  Live: $livePrefix",
-                    fontSize = 11.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                    color = textSecondary
-                )
-            }
-        }
-
-        // Runtime Permission Prompt if denied
-        if (!uiState.hasPhoneStatePermission) {
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp),
-                color = amberBg,
-                border = BorderStroke(1.dp, amberWarning.copy(alpha = 0.35f))
-            ) {
-                Column(
-                    modifier = Modifier.padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        text = "Phone State permission is not granted. Grant READ_PHONE_STATE to read active subscription slots & derive a hardware SIM hash (raw IMSI/ICCID is never transmitted).",
-                        fontSize = 12.sp,
-                        color = textPrimary,
-                        lineHeight = 16.sp
-                    )
-                    OutlinedButton(
-                        onClick = onRequestPhonePermissions,
-                        modifier = Modifier.fillMaxWidth().heightIn(min = LithoqMetrics.buttonMinHeight),
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, amberWarning),
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = amberWarning)
-                    ) {
-                        Icon(Icons.Default.Security, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Grant Phone State Permission", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                    }
-                }
-            }
-        }
-
-        // Strict SIM-Swap Lock Switch
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(12.dp),
-            color = Color(0xFFF8FAFC),
-            border = BorderStroke(1.dp, borderLight)
+            verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                    Text(
-                        text = "Strict SIM-Ejection & Swap Lock",
-                        fontSize = 13.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = textPrimary
-                    )
-                    Text(
-                        text = "Stop the app immediately if your bound SIM is ejected or swapped (GPay / Paytm mode)",
-                        fontSize = 11.5.sp,
-                        color = textSecondary,
-                        lineHeight = 15.sp
-                    )
-                }
-                Switch(
-                    checked = status?.strictSwapLock ?: true,
-                    enabled = !isBusy,
-                    onCheckedChange = { checked ->
-                        viewModel.toggleSimSwapStrictLock(context, checked)
+                Text(
+                    text = when {
+                        isSwapDetected -> "SIM Swap Detected"
+                        isSimRemoved -> "Bound SIM Absent"
+                        isBound -> "Hardware SIM Bound"
+                        else -> "Not Yet Pinned"
                     },
-                    colors = SwitchDefaults.colors(checkedTrackColor = primaryTeal)
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = statusColor
+                )
+                Text(
+                    text = status?.status ?: (live?.simState ?: "CHECKING"),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = FontFamily.Monospace,
+                    color = statusColor
                 )
             }
+
+            val carrierText = listOfNotNull(
+                live?.carrierName ?: status?.carrierName,
+                live?.carrierMccMnc ?: status?.carrierMccMnc
+            ).joinToString(" • ").ifBlank {
+                if (live?.simPresent == false) "No active SIM detected" else "Carrier metadata unavailable"
+            }
+            Text(
+                text = "Active Carrier: $carrierText",
+                fontSize = 12.sp,
+                color = textPrimary
+            )
+
+            val simKind = when {
+                live?.isEsim == true || status?.isEsim == true -> "eSIM / Embedded"
+                (live?.slotCount ?: status?.slotCount ?: 0) > 1 -> "Physical Dual-SIM (${live?.slotCount ?: status?.slotCount} slots)"
+                (live?.simPresent == true || status?.isBound == true) -> "Physical SIM"
+                else -> "Unavailable"
+            }
+            Text(
+                text = "SIM Profile: $simKind",
+                fontSize = 12.sp,
+                color = textSecondary
+            )
+
+            val boundPrefix = status?.boundHashPrefix ?: "Not pinned"
+            val livePrefix = live?.fingerprintPrefix() ?: "None"
+            Text(
+                text = "Pinned SHA-256: $boundPrefix  |  Live: $livePrefix",
+                fontSize = 11.5.sp,
+                fontFamily = FontFamily.Monospace,
+                color = textSecondary
+            )
+        }
+
+        // Runtime Permission Prompt if denied (Flat)
+        if (!uiState.hasPhoneStatePermission) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "Phone State permission is not granted. Grant READ_PHONE_STATE to read active subscription slots & derive a hardware SIM hash (raw IMSI/ICCID is never transmitted).",
+                    fontSize = 12.sp,
+                    color = amberWarning,
+                    lineHeight = 16.sp
+                )
+                OutlinedButton(
+                    onClick = onRequestPhonePermissions,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = LithoqMetrics.buttonMinHeight),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, amberWarning),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = amberWarning)
+                ) {
+                    Icon(Icons.Default.Security, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Grant Phone State Permission", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                }
+            }
+        }
+
+        // Strict SIM-Swap Lock Switch (Flat Row)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 4.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                Text(
+                    text = "Strict SIM-Ejection & Swap Lock",
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = textPrimary
+                )
+                Text(
+                    text = "Stop the app immediately if your bound SIM is ejected or swapped (GPay / Paytm mode)",
+                    fontSize = 11.5.sp,
+                    color = textSecondary,
+                    lineHeight = 15.sp
+                )
+            }
+            Switch(
+                checked = status?.strictSwapLock ?: true,
+                enabled = !isBusy,
+                onCheckedChange = { checked ->
+                    viewModel.toggleSimSwapStrictLock(context, checked)
+                },
+                colors = SwitchDefaults.colors(checkedTrackColor = primaryTeal)
+            )
         }
 
         uiState.simBindingError?.let { err ->
@@ -262,7 +243,6 @@ fun SimBindingBottomSheet(
         }
 
         // Authorize Replacement / New SIM using Sovereign PIN
-        HorizontalDivider(color = borderLight)
         Text(
             text = "Authorize SIM Change (Re-Bind with 8-Digit Sovereign PIN)",
             fontSize = 12.5.sp,
@@ -304,51 +284,50 @@ fun SimBindingBottomSheet(
             Text("Authorize & Re-Bind New SIM", fontWeight = FontWeight.Bold)
         }
 
-        // Recent Carrier / SIM Security Events
+        // Recent Carrier / SIM Security Events (Flat)
         val events = status?.recentEvents.orEmpty().take(5)
         if (events.isNotEmpty()) {
-            HorizontalDivider(color = borderLight)
             Text(
-                text = "Recent SIM Security Events",
-                fontSize = 12.5.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = textPrimary
+                text = "RECENT SIM SECURITY EVENTS",
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 0.7.sp,
+                color = textSecondary,
+                modifier = Modifier.padding(top = 4.dp)
             )
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 events.forEach { ev ->
                     val isAlertEvent = ev.eventType.contains("SWAP") || ev.eventType.contains("REMOVED")
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(10.dp),
-                        color = if (isAlertEvent) crimsonBg.copy(alpha = 0.7f) else Color(0xFFF8FAFC),
-                        border = BorderStroke(1.dp, if (isAlertEvent) crimsonRed.copy(alpha = 0.25f) else borderLight)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 2.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
-                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text(
-                                    text = ev.eventType,
-                                    fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = if (isAlertEvent) crimsonRed else textPrimary
-                                )
-                                Text(
-                                    text = ev.carrierMccMnc ?: ev.observedHashPrefix ?: "",
-                                    fontSize = 11.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    color = textSecondary
-                                )
-                            }
-                            ev.details?.takeIf { it.isNotBlank() }?.let { detail ->
-                                Text(
-                                    text = detail,
-                                    fontSize = 11.sp,
-                                    color = textSecondary,
-                                    lineHeight = 14.sp
-                                )
-                            }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = ev.eventType,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (isAlertEvent) crimsonRed else textPrimary
+                            )
+                            Text(
+                                text = ev.carrierMccMnc ?: ev.observedHashPrefix ?: "",
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = textSecondary
+                            )
+                        }
+                        ev.details?.takeIf { it.isNotBlank() }?.let { detail ->
+                            Text(
+                                text = detail,
+                                fontSize = 11.5.sp,
+                                color = textSecondary,
+                                lineHeight = 15.sp
+                            )
                         }
                     }
                 }

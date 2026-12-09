@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Build
 import android.os.PowerManager
 import androidx.compose.ui.graphics.Color
+import app.platform.client.core.call.service.BlindCallTokenManager
 import app.platform.client.core.crypto.AvatarSyncManager
 import app.platform.client.core.crypto.SovereignAvatarCrypto
 import app.platform.client.core.crypto.prekey.PrekeyReplenishmentManager
@@ -846,6 +847,7 @@ class MessageRepository(
             val mailboxHex: String
             val seqNumber: Long
             val targetDevId: String
+            var initiatedFreshSession = false
 
             if (isGroup) {
                 // Post-Quantum TreeKEM MLS Group Messaging (RFC 9420 Hardened)
@@ -918,6 +920,7 @@ class MessageRepository(
             } else {
                 // 1-on-1 Post-Quantum Double Ratchet
                 var sessionRecord = ratchetDao.getSession(effectivePeerId)
+                initiatedFreshSession = sessionRecord == null
                 val ratchet: PqDoubleRatchet
 
                 if (sessionRecord == null) {
@@ -1070,6 +1073,9 @@ class MessageRepository(
                     sequenceNumber = 0L,
                     isOnionPreferred = true
                 )
+            }
+            if (transmissionSuccess && initiatedFreshSession) {
+                BlindCallTokenManager.sendOwnCallTokenToPeerAsync(context, effectivePeerId)
             }
 
             // Persist message locally in SQLCipher
@@ -2424,7 +2430,7 @@ class MessageRepository(
                         activeCountdownWorkers.decrementAndGet().coerceAtLeast(0)
                     }
                 ) {
-                    val blindVoucher = fetchUnlinkedBlindVoucher(context)
+                    val blindVoucher = SphinxFileTunnelClient.fetchUnlinkedBlindVoucher(context)
                     SphinxFileTunnelClient.initUpload(
                         context = context,
                         blindVoucher = blindVoucher,
@@ -2870,7 +2876,7 @@ class MessageRepository(
                 }
 
                 // Option A + Onion Tunnel: Mint unlinkable RSA Blind Voucher via :8081, then send /init through Sphinx/Tor
-                val blindVoucher = fetchUnlinkedBlindVoucher(context)
+                val blindVoucher = SphinxFileTunnelClient.fetchUnlinkedBlindVoucher(context)
                 val initBody = SphinxFileTunnelClient.initUpload(
                     context = context,
                     blindVoucher = blindVoucher,
@@ -3436,70 +3442,6 @@ class MessageRepository(
     }
 
     /**
-     * Option A: Requests a Chaumian RSA Blind Signature on a blinded random voucher nonce
-     * from :8081 so :8083 authorizes uploads without ever seeing accountId, deviceId, or JWT.
-     */
-    private suspend fun fetchUnlinkedBlindVoucher(context: Context): String {
-        val identityApi = NetworkModule.getIdentityApiService(context)
-        val jwksResp = identityApi.getJwks()
-        if (!jwksResp.isSuccessful) {
-            val code = jwksResp.code()
-            val retryAfter = if (code == 429) {
-                val parsed = SphinxFileTunnelClient.parseRetryAfterSeconds(
-                    jwksResp.headers()["Retry-After"],
-                    try { jwksResp.errorBody()?.bytes() } catch (_: Exception) { null }
-                )
-                FileTransferRateLimiter.recordServerRateLimit("voucher", parsed)
-                parsed
-            } else {
-                null
-            }
-            val reason = if (code in listOf(408, 428, 429) || code >= 500) {
-                FileTransferFailureReason.SERVER_BUSY_OR_RATE_LIMITED
-            } else {
-                FileTransferFailureReason.SESSION_EXPIRED_OR_DELIVERY_FAILED
-            }
-            throw FileTransferException(reason, "Voucher key fetch failed: HTTP $code", code, retryAfter)
-        }
-        val rsaKey = jwksResp.body()?.keys?.firstOrNull {
-            it.kty.equals("RSA", ignoreCase = true) && !it.n.isNullOrBlank() && !it.e.isNullOrBlank()
-        } ?: throw FileTransferException(
-            FileTransferFailureReason.SERVER_BUSY_OR_RATE_LIMITED,
-            "Signing key temporarily unavailable for upload authorization."
-        )
-
-        val blindState = SovereignChunkCrypto.createBlindedVoucherChallenge(rsaKey.n!!, rsaKey.e!!)
-        val signResp = identityApi.requestBlindedUploadVoucher(
-            BlindedVoucherRequest(blindedMessage = blindState.blindedMessageB64Url)
-        )
-        if (!signResp.isSuccessful) {
-            val code = signResp.code()
-            val retryAfter = if (code == 429) {
-                val parsed = SphinxFileTunnelClient.parseRetryAfterSeconds(
-                    signResp.headers()["Retry-After"],
-                    try { signResp.errorBody()?.bytes() } catch (_: Exception) { null }
-                )
-                FileTransferRateLimiter.recordServerRateLimit("voucher", parsed)
-                parsed
-            } else {
-                null
-            }
-            val reason = when {
-                code in listOf(401, 403) -> FileTransferFailureReason.SESSION_EXPIRED_OR_DELIVERY_FAILED
-                code in listOf(408, 428, 429) || code >= 500 -> FileTransferFailureReason.SERVER_BUSY_OR_RATE_LIMITED
-                else -> FileTransferFailureReason.SESSION_EXPIRED_OR_DELIVERY_FAILED
-            }
-            throw FileTransferException(reason, "Upload voucher signing failed: HTTP $code", code, retryAfter)
-        }
-        val sig = signResp.body()?.blindedSignature?.takeIf { it.isNotBlank() }
-            ?: throw FileTransferException(
-                FileTransferFailureReason.SESSION_EXPIRED_OR_DELIVERY_FAILED,
-                "Upload voucher response empty."
-            )
-        return SovereignChunkCrypto.unblindVoucherSignature(blindState, sig)
-    }
-
-    /**
      * Legacy fallback downloader for cached v1 single-blob media descriptors.
      */
     suspend fun downloadAndDecryptMedia(
@@ -3748,6 +3690,7 @@ class MessageRepository(
                 sequenceNumber = sequenceNumber
             )
             messageDao.insertMessage(record)
+            BlindCallTokenManager.sendOwnCallTokenToPeerAsync(context, senderAccountId)
 
             PushNotificationCoordinator.onIncomingChatMessage(
                 context = context,
@@ -4689,26 +4632,12 @@ class MessageRepository(
             mailboxToConversationMap[myMailboxHex] = myAccountId
 
             // 2. Discover all active group squad mailbox hashes
-            val conversations = conversationDao.getAllConversations()
-            for (conv in conversations) {
-                if (conv.conversationId.startsWith("group_")) {
-                    val sessionRecord = ratchetDao.getSession(conv.conversationId)
-                    if (sessionRecord != null) {
-                        try {
-                            val epochState = GroupEpochState.deserialize(sessionRecord.serializedSnapshot)
-                            val groupMailboxHex = BlindMailboxManager.deriveGroupMailboxIdHex(
-                                epochState.groupRendezvousSeed,
-                                epochState.epoch,
-                                epochState.messageCounter
-                            )
-                            mailboxesToQuery.add(groupMailboxHex)
-                            mailboxToConversationMap[groupMailboxHex] = conv.conversationId
-                        } catch (_: Exception) {}
-                    }
-                }
+            for ((groupMailboxHex, groupId) in collectActiveGroupMailboxHashes(conversationDao, ratchetDao, lookaheadCounters = 0)) {
+                mailboxesToQuery.add(groupMailboxHex)
+                mailboxToConversationMap[groupMailboxHex] = groupId
             }
 
-            // 3. Dispatch Batch Sync Request (Zero FCM / APNs Dependence)
+            // 3. Dispatch Batch Sync Request
             val batchReq = BatchSyncRequest(blindedMailboxHashes = mailboxesToQuery)
             val resp = getMessagingService(context).batchSync(batchReq)
             if (!resp.isSuccessful || resp.body() == null) {
@@ -4727,8 +4656,81 @@ class MessageRepository(
                     newMessages.addAll(polled)
                 }
             }
+            if (newMessages.isNotEmpty()) {
+                PushNotificationCoordinator.refreshMailboxWakeupsAsync(context)
+            }
         } catch (_: Exception) {}
         newMessages
+    }
+
+    /**
+     * Registers current and upcoming rolling blind-mailbox hashes (7-hour 1-on-1 window + active
+     * group turns) anonymously against the device's opaque wakeup alias on :8082 so OS-killed
+     * deliveries trigger high-priority FCM wakeups without exposing identities to :8082 or FCM.
+     */
+    suspend fun syncMailboxWakeups(context: Context, wakeupToken: String): Boolean = withContext(Dispatchers.IO) {
+        val cleanToken = wakeupToken.trim()
+        if (cleanToken.isBlank()) return@withContext false
+        try {
+            val sessionManager = SessionManager.getInstance(context)
+            val myAccountId = sessionManager.getAccountId()?.trim()?.takeIf { it.isNotBlank() }
+                ?: return@withContext false
+            val epochHour = BlindMailboxManager.currentEpochHour()
+            val mailboxHashes = LinkedHashSet<String>()
+
+            // Register current hour + next 6 hours (7h window overlaps 6h OS JobScheduler refresh)
+            val accountBytes = myAccountId.toByteArray(StandardCharsets.UTF_8)
+            for (hourOffset in 0L..6L) {
+                val hashBytes = BlindMailboxManager.computeMailboxId(accountBytes, epochHour + hourOffset)
+                mailboxHashes.add(BlindMailboxManager.toHex(hashBytes))
+            }
+
+            val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
+            val groupHashes = collectActiveGroupMailboxHashes(
+                conversationDao = ConversationDao(db),
+                ratchetDao = RatchetSessionDao(db),
+                lookaheadCounters = 2
+            )
+            for ((groupMailboxHex, _) in groupHashes) {
+                if (mailboxHashes.size >= 64) break
+                mailboxHashes.add(groupMailboxHex)
+            }
+
+            if (mailboxHashes.isEmpty()) return@withContext false
+            val response = getAnonymousMessagingService(context).subscribeMailboxWakeups(
+                WakeupSubscriptionRequest(
+                    wakeupToken = cleanToken,
+                    blindedMailboxHashes = mailboxHashes.toList().take(64)
+                )
+            )
+            response.isSuccessful
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun collectActiveGroupMailboxHashes(
+        conversationDao: ConversationDao,
+        ratchetDao: RatchetSessionDao,
+        lookaheadCounters: Int
+    ): List<Pair<String, String>> {
+        val pairs = mutableListOf<Pair<String, String>>()
+        for (conv in conversationDao.getAllConversations()) {
+            if (!conv.conversationId.startsWith("group_")) continue
+            val sessionRecord = ratchetDao.getSession(conv.conversationId) ?: continue
+            try {
+                val epochState = GroupEpochState.deserialize(sessionRecord.serializedSnapshot)
+                for (offset in 0..lookaheadCounters) {
+                    val groupMailboxHex = BlindMailboxManager.deriveGroupMailboxIdHex(
+                        epochState.groupRendezvousSeed,
+                        epochState.epoch,
+                        epochState.messageCounter + offset
+                    )
+                    pairs.add(groupMailboxHex to conv.conversationId)
+                }
+            } catch (_: Exception) {}
+        }
+        return pairs
     }
 
     /**
@@ -4995,6 +4997,7 @@ class MessageRepository(
                 groupMemberDao.saveMembers(memberRecords)
             }
 
+            PushNotificationCoordinator.refreshMailboxWakeupsAsync(context)
             Result.success(record)
         } catch (e: Exception) {
             Result.failure(e)
@@ -5202,6 +5205,7 @@ class MessageRepository(
                 newEpochState.zeroize()
             }
 
+            PushNotificationCoordinator.refreshMailboxWakeupsAsync(context)
             Result.success(getGroupMembers(context, normalizedGroupId))
         } catch (e: Exception) {
             Result.failure(e)
@@ -5812,6 +5816,86 @@ class MessageRepository(
         }
     }
 
+    suspend fun broadcastCallTokenSync(
+        context: Context,
+        payloadBytes: ByteArray
+    ): Int = withContext(Dispatchers.IO) {
+        val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
+        val myAccountId = SessionManager.getInstance(context).getAccountId()
+            ?: AccountDao(db).getAccount()?.accountId
+            ?: return@withContext 0
+        val myKeys = IdentityKeyDao(db).getIdentityKeys() ?: return@withContext 0
+        val messageDao = MessageDao(db)
+
+        val candidatePeers = linkedSetOf<String>()
+        ConversationDao(db).getAllConversations().forEach { conv ->
+            val peerId = conv.peerAccountId
+            val isGroupConv = peerId.startsWith("group_") || conv.conversationId.startsWith("group_")
+            if (!isGroupConv &&
+                peerId.isNotBlank() &&
+                peerId != myAccountId &&
+                !peerId.startsWith("DECOY-") &&
+                !messageDao.isUserBlocked(peerId)
+            ) {
+                candidatePeers.add(peerId)
+            }
+        }
+        ContactDao(db).getAllContacts().forEach { contact ->
+            val peerId = contact.recipientAccountId
+            if (!peerId.isNullOrBlank() &&
+                peerId != myAccountId &&
+                !messageDao.isUserBlocked(peerId)
+            ) {
+                candidatePeers.add(peerId)
+            }
+        }
+
+        var deliveredPeers = 0
+        for (peerId in candidatePeers) {
+            val ok = runCatching {
+                sendSealedAvatarDescriptorToPeer(
+                    context = context,
+                    db = db,
+                    recipientAccountId = peerId,
+                    frameType = FrameType.PROFILE_KEY_SYNC,
+                    descriptorBytes = payloadBytes,
+                    myKeys = myKeys
+                )
+                true
+            }.getOrDefault(false)
+            if (ok) deliveredPeers++
+        }
+        deliveredPeers
+    }
+
+    suspend fun sendCallTokenSyncToPeer(
+        context: Context,
+        recipientAccountId: String,
+        payloadBytes: ByteArray
+    ): Boolean = withContext(Dispatchers.IO) {
+        val cleanPeer = recipientAccountId.trim()
+        if (cleanPeer.isBlank()) return@withContext false
+        val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
+        val myAccountId = SessionManager.getInstance(context).getAccountId()
+            ?: AccountDao(db).getAccount()?.accountId
+            ?: return@withContext false
+        if (cleanPeer == myAccountId || MessageDao(db).isUserBlocked(cleanPeer)) {
+            return@withContext false
+        }
+        val myKeys = IdentityKeyDao(db).getIdentityKeys() ?: return@withContext false
+        return@withContext runCatching {
+            sendSealedAvatarDescriptorToPeer(
+                context = context,
+                db = db,
+                recipientAccountId = cleanPeer,
+                frameType = FrameType.PROFILE_KEY_SYNC,
+                descriptorBytes = payloadBytes,
+                myKeys = myKeys
+            )
+            true
+        }.getOrDefault(false)
+    }
+
     suspend fun broadcastGroupMetaUpdate(
         context: Context,
         groupId: String,
@@ -5980,6 +6064,16 @@ class MessageRepository(
         payload: ByteArray,
         senderCertificate: ByteArray
     ) {
+        if (frameType == FrameType.PROFILE_KEY_SYNC &&
+            app.platform.client.core.call.service.BlindCallTokenManager.isCallTokenSyncPayload(payload)
+        ) {
+            app.platform.client.core.call.service.BlindCallTokenManager.handleInboundCallTokenSync(
+                context = context,
+                payloadBytes = payload,
+                senderCertificate = senderCertificate
+            )
+            return
+        }
         val descriptor = runCatching { SovereignAvatarCrypto.AvatarDescriptor.deserialize(payload) }
             .getOrNull() ?: return
         val signerId = descriptor.signerAccountId

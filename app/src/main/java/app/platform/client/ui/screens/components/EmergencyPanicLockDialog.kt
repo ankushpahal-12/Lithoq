@@ -76,12 +76,17 @@ fun EmergencyPanicLockDialog(
 
     val sheetState = rememberModalBottomSheetState(
         skipPartiallyExpanded = true,
-        confirmValueChange = { !isLoading }
+        confirmValueChange = { targetValue -> targetValue != SheetValue.Hidden || !isLoading }
     )
 
     ModalBottomSheet(
         onDismissRequest = { if (!isLoading) onDismiss() },
         sheetState = sheetState,
+        sheetGesturesEnabled = !isLoading,
+        properties = ModalBottomSheetProperties(
+            shouldDismissOnBackPress = !isLoading,
+            shouldDismissOnClickOutside = !isLoading
+        ),
         containerColor = darkSurface,
         scrimColor = Color.Black.copy(alpha = 0.72f),
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
@@ -233,44 +238,37 @@ fun EmergencyPanicLockDialog(
                     )
                 }
 
-                // Local Wipe Toggle Card
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp),
-                    color = cardSurface,
-                    border = androidx.compose.foundation.BorderStroke(0.8.dp, borderSubtle)
+                // Local Wipe Toggle Row (Cardless)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Zeroize Local Device Storage",
-                                color = textPrimary,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium
-                            )
-                            Text(
-                                text = "Shreds local SQLCipher databases and KeyStore keys",
-                                color = textSecondary,
-                                fontSize = 10.sp
-                            )
-                        }
-
-                        Switch(
-                            checked = wipeLocalStorage,
-                            onCheckedChange = { wipeLocalStorage = it },
-                            colors = SwitchDefaults.colors(
-                                checkedThumbColor = Color.White,
-                                checkedTrackColor = alertCrimson,
-                                uncheckedTrackColor = borderSubtle
-                            )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Zeroize Local Device Storage",
+                            color = textPrimary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            text = "Shreds local SQLCipher databases and KeyStore keys",
+                            color = textSecondary,
+                            fontSize = 11.sp
                         )
                     }
+
+                    Switch(
+                        checked = wipeLocalStorage,
+                        onCheckedChange = { wipeLocalStorage = it },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = alertCrimson,
+                            uncheckedTrackColor = borderSubtle
+                        )
+                    )
                 }
 
                 // Confirmation Checkbox

@@ -40,6 +40,7 @@ data class NotificationPreferences(
     val realtimeSseEnabled: Boolean = true,
     val soundAndVibrationEnabled: Boolean = true,
     val registeredPushToken: String? = null,
+    val wakeupAliasToken: String? = null,
     val lastPushSyncEpochMs: Long = 0L
 ) {
     fun isMutedIndefinitely(): Boolean = mutedUntilEpochMs == Long.MAX_VALUE
@@ -90,7 +91,9 @@ object NotificationPreferencesManager {
     private const val KEY_REALTIME_SSE = "realtime_sse_enabled"
     private const val KEY_SOUND_VIB = "sound_and_vibration_enabled"
     private const val KEY_PUSH_TOKEN = "registered_push_token"
+    private const val KEY_WAKEUP_ALIAS_TOKEN = "wakeup_alias_token"
     private const val KEY_PUSH_SYNC_TS = "last_push_sync_epoch_ms"
+    private const val KEY_FULL_SCREEN_INTENT_PROMPTED = "full_screen_intent_prompted"
 
     private val lock = Any()
 
@@ -133,6 +136,7 @@ object NotificationPreferencesManager {
                 realtimeSseEnabled = prefs.getBoolean(KEY_REALTIME_SSE, true),
                 soundAndVibrationEnabled = prefs.getBoolean(KEY_SOUND_VIB, true),
                 registeredPushToken = prefs.getString(KEY_PUSH_TOKEN, null),
+                wakeupAliasToken = prefs.getString(KEY_WAKEUP_ALIAS_TOKEN, null),
                 lastPushSyncEpochMs = prefs.getLong(KEY_PUSH_SYNC_TS, 0L)
             )
             loaded = true
@@ -187,10 +191,15 @@ object NotificationPreferencesManager {
         return update(context) { it.copy(mutedUntilEpochMs = 0L) }
     }
 
-    fun recordPushTokenSynced(context: Context, token: String): NotificationPreferences {
+    fun recordPushTokenSynced(
+        context: Context,
+        token: String,
+        wakeupAliasToken: String? = null
+    ): NotificationPreferences {
         return update(context) {
             it.copy(
                 registeredPushToken = token,
+                wakeupAliasToken = wakeupAliasToken?.takeIf { alias -> alias.isNotBlank() } ?: it.wakeupAliasToken,
                 lastPushSyncEpochMs = System.currentTimeMillis()
             )
         }
@@ -200,6 +209,7 @@ object NotificationPreferencesManager {
         return update(context) {
             it.copy(
                 registeredPushToken = null,
+                wakeupAliasToken = null,
                 lastPushSyncEpochMs = 0L
             )
         }
@@ -236,8 +246,34 @@ object NotificationPreferencesManager {
             } else {
                 editor.putString(KEY_PUSH_TOKEN, prefsValue.registeredPushToken)
             }
+            if (prefsValue.wakeupAliasToken.isNullOrBlank()) {
+                editor.remove(KEY_WAKEUP_ALIAS_TOKEN)
+            } else {
+                editor.putString(KEY_WAKEUP_ALIAS_TOKEN, prefsValue.wakeupAliasToken)
+            }
             editor.putLong(KEY_PUSH_SYNC_TS, prefsValue.lastPushSyncEpochMs)
             editor.apply()
+        } catch (_: Exception) {
+        }
+    }
+
+    fun hasPromptedFullScreenIntent(context: Context): Boolean {
+        return try {
+            synchronized(lock) {
+                getSharedPrefs(context).getBoolean(KEY_FULL_SCREEN_INTENT_PROMPTED, false)
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun markFullScreenIntentPrompted(context: Context) {
+        try {
+            synchronized(lock) {
+                getSharedPrefs(context).edit()
+                    .putBoolean(KEY_FULL_SCREEN_INTENT_PROMPTED, true)
+                    .apply()
+            }
         } catch (_: Exception) {
         }
     }

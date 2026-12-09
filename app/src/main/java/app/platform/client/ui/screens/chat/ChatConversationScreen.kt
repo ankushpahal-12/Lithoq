@@ -17,6 +17,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -72,6 +74,7 @@ import app.platform.client.ui.screens.chat.settings.MessageFunctions
 import app.platform.client.ui.screens.profile.PeerProfileNavTarget
 import app.platform.client.ui.screens.profile.UserProfileOverlay
 import app.platform.client.ui.screens.settings.components.SettingsBottomSheet
+import app.platform.client.ui.theme.LithoqMotion
 import app.platform.client.ui.theme.LithoqTheme
 import kotlinx.coroutines.launch
 import java.io.File
@@ -453,6 +456,9 @@ fun ChatConversationContent(
 ) {
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val startEncryptedCall = app.platform.client.ui.screens.call.rememberEncryptedCallLauncher(context, scope)
+    val startEncryptedGroupCall = app.platform.client.ui.screens.call.rememberEncryptedGroupCallLauncher(context, scope)
 
     var isGroupInfoOpen by remember { mutableStateOf(false) }
     var isAddMemberPickerOpen by remember { mutableStateOf(false) }
@@ -508,14 +514,14 @@ fun ChatConversationContent(
         }
     }
 
-    // WhatsApp Soft Wallpaper Color & Palette
-    val bgCream = Color(0xFFEFEAE2) // WhatsApp Chat Wallpaper Tint
+    // Arctic Mist Wallpaper & Clean Conversation Palette
+    val bgCream = Color(0xFFEEF5F8)
     val cardWhite = Color(0xFFFFFFFF)
     val primaryTeal = Color(0xFF1E758C)
     val primaryTealDark = Color(0xFF145363)
     val primaryTealLight = Color(0xFF2B8EA6)
-    val textPrimary = Color(0xFF111B21) // WhatsApp Primary Text
-    val textSecondary = Color(0xFF667781) // WhatsApp Subtext
+    val textPrimary = Color(0xFF0F172A)
+    val textSecondary = Color(0xFF64748B)
     val borderLight = Color(0xFFE2E8F0)
     val emeraldAccent = Color(0xFF059669)
 
@@ -523,157 +529,202 @@ fun ChatConversationContent(
         colors = listOf(primaryTeal, primaryTealLight)
     )
 
+    ChatWallpaperBackground(
+        modifier = Modifier.fillMaxSize(),
+        topWash = bgCream,
+        midWash = Color(0xFFF6FAFC),
+        bottomWash = Color(0xFFEAF2F6),
+        patternInk = primaryTeal.copy(alpha = 0.068f)
+    ) {
     Scaffold(
         topBar = {
             Column {
-                if (uiState.isSearchActive) {
-                    val searchMatches = remember(uiState.searchQuery, uiState.messages) {
-                        if (uiState.searchQuery.isBlank()) emptyList()
-                        else uiState.messages.filter { it.text.contains(uiState.searchQuery, ignoreCase = true) }
-                    }
+                AnimatedContent(
+                    targetState = uiState.isSearchActive,
+                    transitionSpec = {
+                        (slideInVertically(
+                            animationSpec = tween(240, easing = LithoqMotion.EmphasizedDecelerate),
+                            initialOffsetY = { -it / 3 }
+                        ) + fadeIn(tween(220, easing = LithoqMotion.StandardEasing))) togetherWith
+                            (slideOutVertically(
+                                animationSpec = tween(180, easing = LithoqMotion.EmphasizedAccelerate),
+                                targetOffsetY = { -it / 4 }
+                            ) + fadeOut(tween(150, easing = LithoqMotion.StandardEasing)))
+                    },
+                    label = "ChatSearchTopBarTransition"
+                ) { searchActive ->
+                    if (searchActive) {
+                        val searchMatches = remember(uiState.searchQuery, uiState.messages) {
+                            if (uiState.searchQuery.isBlank()) emptyList()
+                            else uiState.messages.filter { it.text.contains(uiState.searchQuery, ignoreCase = true) }
+                        }
 
-                    SearchMessageTopBar(
-                        query = uiState.searchQuery,
-                        onQueryChange = onUpdateSearchQuery,
-                        matchCount = searchMatches.size,
-                        currentMatchIndex = uiState.searchMatchIndex,
-                        onPreviousMatch = onPreviousSearchMatch,
-                        onNextMatch = onNextSearchMatch,
-                        onCloseSearch = onCloseSearch,
-                        cardWhite = cardWhite,
-                        textPrimary = textPrimary,
-                        textSecondary = textSecondary,
-                        borderLight = borderLight
-                    )
-                } else {
-                    TopAppBar(
-                        title = {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        if (uiState.isGroup) isGroupInfoOpen = true else onOpenContactInfo()
-                                    }
-                            ) {
-                                // Avatar with Sovereign Gradient Orbit Ring
-                                Box(
+                        SearchMessageTopBar(
+                            query = uiState.searchQuery,
+                            onQueryChange = onUpdateSearchQuery,
+                            matchCount = searchMatches.size,
+                            currentMatchIndex = uiState.searchMatchIndex,
+                            onPreviousMatch = onPreviousSearchMatch,
+                            onNextMatch = onNextSearchMatch,
+                            onCloseSearch = onCloseSearch,
+                            cardWhite = cardWhite,
+                            textPrimary = textPrimary,
+                            textSecondary = textSecondary,
+                            borderLight = borderLight
+                        )
+                    } else {
+                        TopAppBar(
+                            title = {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
                                     modifier = Modifier
-                                        .size(40.dp)
-                                        .clip(CircleShape)
-                                        .background(tealGradient)
-                                        .padding(2.dp)
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            if (uiState.isGroup) isGroupInfoOpen = true else onOpenContactInfo()
+                                        }
                                 ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .clip(CircleShape)
-                                            .background(cardWhite),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        SovereignCircularAvatar(
-                                            identifier = uiState.peerId.ifBlank { uiState.peerName },
-                                            initials = uiState.peerInitials.ifBlank { uiState.peerName.take(2).uppercase() },
-                                            localPath = uiState.peerAvatarUrl,
-                                            size = 36.dp,
-                                            fontSize = 13.sp,
-                                            isHidden = uiState.isBlocked,
-                                            containerColor = cardWhite,
-                                            textColor = primaryTeal,
-                                            fontWeight = FontWeight.Bold
+                                    SovereignCircularAvatar(
+                                        identifier = uiState.peerId.ifBlank { uiState.peerName },
+                                        initials = uiState.peerInitials.ifBlank { uiState.peerName.take(2).uppercase() },
+                                        localPath = uiState.peerAvatarUrl,
+                                        size = 38.dp,
+                                        fontSize = 13.5.sp,
+                                        isHidden = uiState.isBlocked,
+                                        fontWeight = FontWeight.Medium
+                                    )
+
+                                    Spacer(modifier = Modifier.width(11.dp))
+
+                                    // Peer Name & Clean Subtitle
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = uiState.peerName,
+                                            fontSize = 16.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = textPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Spacer(modifier = Modifier.height(1.dp))
+                                        Text(
+                                            text = uiState.statusSubtitle,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.Normal,
+                                            color = textSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            },
+                            navigationIcon = {
+                                IconButton(onClick = onBackClick) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                        contentDescription = "Back",
+                                        tint = textPrimary
+                                    )
+                                }
+                            },
+                            actions = {
+                                if (uiState.isGroup) {
+                                    val memberIds = uiState.groupMembers.mapNotNull { m -> m.id.takeIf { it.isNotBlank() } }
+                                    IconButton(onClick = {
+                                        if (memberIds.isEmpty()) {
+                                            android.widget.Toast.makeText(context, "Group members still syncing.", android.widget.Toast.LENGTH_SHORT).show()
+                                        } else {
+                                            startEncryptedGroupCall(uiState.peerId, uiState.peerName, memberIds, false)
+                                        }
+                                    }) {
+                                        Icon(
+                                            imageVector = Icons.Default.Call,
+                                            contentDescription = "Group Voice Call",
+                                            tint = textPrimary
+                                        )
+                                    }
+                                    IconButton(onClick = {
+                                        if (memberIds.isEmpty()) {
+                                            android.widget.Toast.makeText(context, "Group members still syncing.", android.widget.Toast.LENGTH_SHORT).show()
+                                        } else {
+                                            startEncryptedGroupCall(uiState.peerId, uiState.peerName, memberIds, true)
+                                        }
+                                    }) {
+                                        Icon(
+                                            imageVector = Icons.Default.Videocam,
+                                            contentDescription = "Group Video Call",
+                                            tint = textPrimary
+                                        )
+                                    }
+                                    IconButton(onClick = { isGroupInfoOpen = true }) {
+                                        Icon(
+                                            imageVector = Icons.Default.Info,
+                                            contentDescription = "Group Info",
+                                            tint = primaryTeal
+                                        )
+                                    }
+                                } else {
+                                    IconButton(onClick = {
+                                        if (uiState.isBlocked) {
+                                            android.widget.Toast.makeText(context, "Unblock ${uiState.peerName} to start a call.", android.widget.Toast.LENGTH_SHORT).show()
+                                        } else {
+                                            startEncryptedCall(uiState.peerName, uiState.peerId, false)
+                                        }
+                                    }) {
+                                        Icon(
+                                            imageVector = Icons.Default.Call,
+                                            contentDescription = "Voice Call",
+                                            tint = textPrimary
+                                        )
+                                    }
+                                    IconButton(onClick = {
+                                        if (uiState.isBlocked) {
+                                            android.widget.Toast.makeText(context, "Unblock ${uiState.peerName} to start a video call.", android.widget.Toast.LENGTH_SHORT).show()
+                                        } else {
+                                            startEncryptedCall(uiState.peerName, uiState.peerId, true)
+                                        }
+                                    }) {
+                                        Icon(
+                                            imageVector = Icons.Default.Videocam,
+                                            contentDescription = "Video Call",
+                                            tint = textPrimary
                                         )
                                     }
                                 }
 
-                                Spacer(modifier = Modifier.width(12.dp))
-
-                                // Peer Name & Clean Subtitle
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = uiState.peerName,
-                                        fontSize = 16.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = textPrimary,
-                                        maxLines = 1
-                                    )
-                                    Spacer(modifier = Modifier.height(1.dp))
-                                    Text(
-                                        text = uiState.statusSubtitle,
-                                        fontSize = 11.5.sp,
-                                        fontWeight = FontWeight.Normal,
-                                        color = textSecondary,
-                                        maxLines = 1
-                                    )
-                                }
-                            }
-                        },
-                        navigationIcon = {
-                            IconButton(onClick = onBackClick) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                                    contentDescription = "Back",
-                                    tint = textPrimary
+                                // WhatsApp Three-Dot Overflow Menu (⋮)
+                                ThreeDotOverflowMenu(
+                                    isExpanded = uiState.isThreeDotMenuOpen,
+                                    onDismissRequest = { onToggleThreeDotMenu(false) },
+                                    onToggleMenu = { onToggleThreeDotMenu(null) },
+                                    onSearchClick = onOpenSearch,
+                                    onStarredMessagesClick = onOpenStarredMessages,
+                                    onContactOrGroupInfoClick = {
+                                        if (uiState.isGroup) isGroupInfoOpen = true else onOpenContactInfo()
+                                    },
+                                    onMediaClick = {
+                                        isMediaLinksOpen = true
+                                    },
+                                    onMuteClick = {
+                                        isChatNotificationsOpen = true
+                                    },
+                                    isGroup = uiState.isGroup,
+                                    isMuted = uiState.isMuted,
+                                    isBlocked = uiState.isBlocked,
+                                    peerDisplayName = uiState.peerName,
+                                    onBlockToggleClick = { showOverflowBlockConfirm = true },
+                                    primaryTeal = primaryTeal,
+                                    cardWhite = cardWhite,
+                                    textPrimary = textPrimary,
+                                    textSecondary = textSecondary,
+                                    borderLight = borderLight
                                 )
-                            }
-                        },
-                        actions = {
-                            if (uiState.isGroup) {
-                                IconButton(onClick = { isGroupInfoOpen = true }) {
-                                    Icon(
-                                        imageVector = Icons.Default.Info,
-                                        contentDescription = "Group Info",
-                                        tint = primaryTeal
-                                    )
-                                }
-                            } else {
-                                IconButton(onClick = { /* Secure Audio Call */ }) {
-                                    Icon(
-                                        imageVector = Icons.Default.Call,
-                                        contentDescription = "Voice Call",
-                                        tint = textPrimary
-                                    )
-                                }
-                                IconButton(onClick = { /* Secure Video Call */ }) {
-                                    Icon(
-                                        imageVector = Icons.Default.Videocam,
-                                        contentDescription = "Video Call",
-                                        tint = textPrimary
-                                    )
-                                }
-                            }
-
-                            // WhatsApp Three-Dot Overflow Menu (⋮)
-                            ThreeDotOverflowMenu(
-                                isExpanded = uiState.isThreeDotMenuOpen,
-                                onDismissRequest = { onToggleThreeDotMenu(false) },
-                                onToggleMenu = { onToggleThreeDotMenu(null) },
-                                onSearchClick = onOpenSearch,
-                                onStarredMessagesClick = onOpenStarredMessages,
-                                onContactOrGroupInfoClick = {
-                                    if (uiState.isGroup) isGroupInfoOpen = true else onOpenContactInfo()
-                                },
-                                onMediaClick = {
-                                    isMediaLinksOpen = true
-                                },
-                                onMuteClick = {
-                                    isChatNotificationsOpen = true
-                                },
-                                isGroup = uiState.isGroup,
-                                isMuted = uiState.isMuted,
-                                isBlocked = uiState.isBlocked,
-                                peerDisplayName = uiState.peerName,
-                                onBlockToggleClick = { showOverflowBlockConfirm = true },
-                                primaryTeal = primaryTeal,
-                                cardWhite = cardWhite,
-                                textPrimary = textPrimary,
-                                textSecondary = textSecondary,
-                                borderLight = borderLight
+                            },
+                            colors = TopAppBarDefaults.topAppBarColors(
+                                containerColor = cardWhite
                             )
-                        },
-                        colors = TopAppBarDefaults.topAppBarColors(
-                            containerColor = cardWhite
                         )
-                    )
+                        HorizontalDivider(thickness = 0.6.dp, color = Color(0xFFE2E8F0))
+                    }
                 }
 
                 if (!uiState.isGroup && !uiState.isSearchActive) {
@@ -722,11 +773,19 @@ fun ChatConversationContent(
             }
         },
     bottomBar = {
-        // WhatsApp-Style Floating Input Composer Bar
-        Surface(
-            color = bgCream,
+        // Floating Composer Bar over continuous edge-to-edge wallpaper
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(
+                            Color.Transparent,
+                            Color(0xFFEAF2F6).copy(alpha = 0.78f),
+                            Color(0xFFEAF2F6).copy(alpha = 0.94f)
+                        )
+                    )
+                )
                 .imePadding()
                 .navigationBarsPadding()
         ) {
@@ -812,19 +871,20 @@ fun ChatConversationContent(
                                     .heightIn(min = 42.dp)
                             )
                         } else {
-                            // Compact WhatsApp Rounded Text Input Capsule
+                            // Floating Rounded Input Capsule
                             Surface(
                                 modifier = Modifier
                                     .weight(1f)
-                                    .heightIn(min = 40.dp, max = 96.dp),
-                                shape = RoundedCornerShape(22.dp),
+                                    .heightIn(min = 44.dp, max = 104.dp),
+                                shape = RoundedCornerShape(24.dp),
                                 color = cardWhite,
-                                shadowElevation = 1.dp
+                                border = BorderStroke(0.5.dp, Color(0xFFDCE7EE)),
+                                shadowElevation = 2.dp
                             ) {
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(horizontal = 4.dp, vertical = 4.dp),
+                                        .padding(horizontal = 6.dp, vertical = 4.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     // Emoji button
@@ -907,10 +967,10 @@ fun ChatConversationContent(
                         // Compact Circular Action Button (Send, Locked-Voice Send, or Press/Tap Mic)
                         val showSendAction = isComposing || (uiState.isRecordingVoice && uiState.isRecordingLocked)
                         val micModifier = if (showSendAction) {
-                            Modifier.size(42.dp)
+                            Modifier.size(44.dp)
                         } else {
                             Modifier
-                                .size(if (uiState.isRecordingVoice) 50.dp else 42.dp)
+                                .size(if (uiState.isRecordingVoice) 50.dp else 44.dp)
                                 .pointerInput(canSendMessages) {
                                     if (!canSendMessages) return@pointerInput
                                     awaitEachGesture {
@@ -1009,13 +1069,12 @@ fun ChatConversationContent(
             }
         }
     },
-        containerColor = bgCream
+        containerColor = Color.Transparent
     ) { innerPadding ->
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding)
-                .background(bgCream)
+                .padding(top = innerPadding.calculateTopPadding())
         ) {
             LazyColumn(
                 state = listState,
@@ -1023,9 +1082,12 @@ fun ChatConversationContent(
                     .fillMaxSize()
                     .padding(horizontal = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(3.dp),
-                contentPadding = PaddingValues(top = 8.dp, bottom = 12.dp)
+                contentPadding = PaddingValues(
+                    top = 8.dp,
+                    bottom = innerPadding.calculateBottomPadding() + 12.dp
+                )
             ) {
-                // E2EE & Sovereign Privacy Notice Badge
+                // Privacy Notice Pill
                 item {
                     Box(
                         modifier = Modifier
@@ -1034,25 +1096,24 @@ fun ChatConversationContent(
                         contentAlignment = Alignment.Center
                     ) {
                         Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = cardWhite.copy(alpha = 0.92f),
-                            border = BorderStroke(0.6.dp, borderLight),
-                            shadowElevation = 0.5.dp
+                            shape = CircleShape,
+                            color = cardWhite.copy(alpha = 0.88f),
+                            shadowElevation = 1.dp
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier.padding(horizontal = 13.dp, vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.Lock,
                                     contentDescription = null,
-                                    tint = emeraldAccent,
+                                    tint = primaryTeal,
                                     modifier = Modifier.size(12.dp)
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
-                                    text = "Messages are end-to-end encrypted ",
-                                    fontSize = 11.sp,
+                                    text = "End-to-end encrypted",
+                                    fontSize = 11.5.sp,
                                     fontWeight = FontWeight.Medium,
                                     color = textSecondary
                                 )
@@ -1061,60 +1122,58 @@ fun ChatConversationContent(
                     }
                 }
 
-                
-                // Chat Messages Bubbles or Clean Sovereign Empty State
+                // Chat Messages Bubbles or Clean Empty State
                 if (uiState.messages.isEmpty()) {
                     item {
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(top = 40.dp, bottom = 24.dp)
-                                .padding(horizontal = 16.dp),
+                                .padding(top = 44.dp, bottom = 24.dp)
+                                .padding(horizontal = 20.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             Surface(
                                 modifier = app.platform.client.ui.theme.lithoqMaxWidth(
                                     app.platform.client.ui.theme.LithoqMetrics.maxFormWidth
                                 ),
-                                shape = RoundedCornerShape(20.dp),
-                                color = cardWhite,
-                                border = BorderStroke(0.8.dp, borderLight),
-                                shadowElevation = 0.5.dp
+                                shape = RoundedCornerShape(22.dp),
+                                color = cardWhite.copy(alpha = 0.92f),
+                                shadowElevation = 2.dp
                             ) {
                                 Column(
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(vertical = 28.dp, horizontal = 20.dp)
+                                        .padding(vertical = 26.dp, horizontal = 22.dp)
                                 ) {
                                     Box(
                                         modifier = Modifier
-                                            .size(54.dp)
+                                            .size(52.dp)
                                             .clip(CircleShape)
-                                            .background(primaryTeal.copy(alpha = 0.10f)),
+                                            .background(Color(0xFFE6F4F8)),
                                         contentAlignment = Alignment.Center
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Default.Shield,
+                                            imageVector = Icons.Default.ChatBubbleOutline,
                                             contentDescription = null,
                                             tint = primaryTeal,
-                                            modifier = Modifier.size(26.dp)
+                                            modifier = Modifier.size(24.dp)
                                         )
                                     }
                                     Spacer(modifier = Modifier.height(14.dp))
                                     Text(
-                                        text = "No messages here yet",
-                                        fontSize = 15.sp,
+                                        text = "No messages yet",
+                                        fontSize = 15.5.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         color = textPrimary
                                     )
                                     Spacer(modifier = Modifier.height(6.dp))
                                     Text(
-                                        text = "Messages and media in this conversation are Encrypted.  No third party or server can read them.",
-                                        fontSize = 12.sp,
+                                        text = "Say hello to ${uiState.peerName.ifBlank { "start chatting" }}. Messages stay private between you.",
+                                        fontSize = 12.5.sp,
                                         color = textSecondary,
                                         textAlign = TextAlign.Center,
-                                        lineHeight = 17.sp
+                                        lineHeight = 18.sp
                                     )
                                 }
                             }
@@ -1135,22 +1194,21 @@ fun ChatConversationContent(
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(vertical = 6.dp),
+                                    .padding(vertical = 8.dp),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Surface(
-                                    shape = RoundedCornerShape(8.dp),
-                                    color = cardWhite.copy(alpha = 0.92f),
-                                    border = BorderStroke(0.5.dp, Color(0xFFDCD6CD)),
-                                    shadowElevation = 0.5.dp
+                                    shape = CircleShape,
+                                    color = cardWhite.copy(alpha = 0.88f),
+                                    shadowElevation = 1.dp
                                 ) {
                                     Text(
                                         text = ChatDateFormatter.formatDateSeparator(entry.anchorTimestampMillis),
-                                        fontSize = 10.5.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = Color(0xFF54656F),
-                                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 3.5.dp),
-                                        letterSpacing = 0.5.sp
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = Color(0xFF475569),
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                                        letterSpacing = 0.3.sp
                                     )
                                 }
                             }
@@ -1346,7 +1404,7 @@ fun ChatConversationContent(
                 exit = scaleOut() + fadeOut(),
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(end = 12.dp, bottom = 12.dp)
+                    .padding(end = 12.dp, bottom = innerPadding.calculateBottomPadding() + 12.dp)
             ) {
                 Surface(
                     onClick = {
@@ -1357,7 +1415,7 @@ fun ChatConversationContent(
                     shape = CircleShape,
                     color = cardWhite,
                     shadowElevation = 3.dp,
-                    border = BorderStroke(0.6.dp, borderLight),
+                    border = BorderStroke(0.5.dp, Color(0xFFE1EBF0)),
                     modifier = Modifier.size(38.dp)
                 ) {
                     Box(contentAlignment = Alignment.Center) {
@@ -1371,6 +1429,7 @@ fun ChatConversationContent(
                 }
             }
         }
+    }
     }
 
     // WhatsApp-Grade Safety Number Bottom Sheet
@@ -1497,6 +1556,7 @@ fun ChatConversationContent(
             onDismiss = { isGroupSettingsOpen = false },
             groupName = uiState.peerName,
             groupInitials = uiState.peerInitials,
+            groupAvatarLocalPath = uiState.peerAvatarUrl,
             members = uiState.groupMembers,
             policies = uiState.groupPolicies,
             onUpdatePolicies = onUpdateGroupPolicies,
@@ -1588,7 +1648,6 @@ fun ChatConversationContent(
     )
 
     // Real Seamless Peer User Profile Screen (1-to-1 chat header / overflow entry)
-    val context = androidx.compose.ui.platform.LocalContext.current
     UserProfileOverlay(
         isOpen = uiState.isContactInfoOpen && !uiState.isGroup,
         peerId = uiState.peerId,
@@ -1597,11 +1656,19 @@ fun ChatConversationContent(
         initialIsBlocked = uiState.isBlocked,
         onClose = onCloseContactInfo,
         onMessageClick = { _, _, _ -> onCloseContactInfo() },
-        onAudioCallClick = { _, name ->
-            android.widget.Toast.makeText(context, "Starting encrypted audio call with $name", android.widget.Toast.LENGTH_SHORT).show()
+        onAudioCallClick = { peerId, name ->
+            if (uiState.isBlocked) {
+                android.widget.Toast.makeText(context, "Unblock $name to start a call.", android.widget.Toast.LENGTH_SHORT).show()
+            } else {
+                startEncryptedCall(name, peerId.ifBlank { uiState.peerId }, false)
+            }
         },
-        onVideoCallClick = { _, name ->
-            android.widget.Toast.makeText(context, "Starting encrypted video call with $name", android.widget.Toast.LENGTH_SHORT).show()
+        onVideoCallClick = { peerId, name ->
+            if (uiState.isBlocked) {
+                android.widget.Toast.makeText(context, "Unblock $name to start a video call.", android.widget.Toast.LENGTH_SHORT).show()
+            } else {
+                startEncryptedCall(name, peerId.ifBlank { uiState.peerId }, true)
+            }
         },
         onBlockStateChanged = { peerId, nowBlocked ->
             onSyncBlockStateFromProfile(peerId, nowBlocked)
@@ -1635,11 +1702,19 @@ fun ChatConversationContent(
             isGroupInfoOpen = false
             onOpenPeerChatFromProfile?.invoke(peerId, displayName, username)
         },
-        onAudioCallClick = { _, name ->
-            android.widget.Toast.makeText(context, "Starting encrypted audio call with $name", android.widget.Toast.LENGTH_SHORT).show()
+        onAudioCallClick = { peerId, name ->
+            if (selectedMemberIsBlocked) {
+                android.widget.Toast.makeText(context, "Unblock $name to start a call.", android.widget.Toast.LENGTH_SHORT).show()
+            } else {
+                startEncryptedCall(name, peerId, false)
+            }
         },
-        onVideoCallClick = { _, name ->
-            android.widget.Toast.makeText(context, "Starting encrypted video call with $name", android.widget.Toast.LENGTH_SHORT).show()
+        onVideoCallClick = { peerId, name ->
+            if (selectedMemberIsBlocked) {
+                android.widget.Toast.makeText(context, "Unblock $name to start a video call.", android.widget.Toast.LENGTH_SHORT).show()
+            } else {
+                startEncryptedCall(name, peerId, true)
+            }
         },
         onBlockStateChanged = { peerId, nowBlocked ->
             onSyncBlockStateFromProfile(peerId, nowBlocked)
@@ -2271,11 +2346,11 @@ fun QuotedReplyPreviewBar(
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 8.dp, vertical = 2.dp),
-        shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        shape = RoundedCornerShape(14.dp),
         color = cardWhite,
-        border = BorderStroke(0.6.dp, borderLight),
-        shadowElevation = 1.dp
+        border = BorderStroke(0.5.dp, Color(0xFFDCE7EE)),
+        shadowElevation = 2.dp
     ) {
         Row(
             modifier = Modifier
@@ -2349,10 +2424,9 @@ fun SystemEventMessageBubble(
         contentAlignment = Alignment.Center
     ) {
         Surface(
-            shape = RoundedCornerShape(12.dp),
-            color = cardWhite.copy(alpha = 0.92f),
-            border = BorderStroke(0.6.dp, borderLight),
-            shadowElevation = 0.5.dp
+            shape = CircleShape,
+            color = cardWhite.copy(alpha = 0.88f),
+            shadowElevation = 1.dp
         ) {
             Row(
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
@@ -2498,11 +2572,11 @@ fun ChatConversationRichPreview() {
         ChatConversationContent(
             uiState = ChatUiState(
                 peerId = DemoTestChatData.DEMO_CHAT_ALICE_ID,
-                peerName = "Alice Vance",
+                peerName = "Alice Rivera",
                 peerUsername = "@alice",
-                peerInitials = "AV",
+                peerInitials = "AR",
                 isGroup = false,
-                statusSubtitle = "Online • End-to-End Encrypted",
+                statusSubtitle = "End-to-end encrypted",
                 messages = previewMessages,
                 inputText = draftText,
                 replyingToMessage = replyingTo,
@@ -2549,9 +2623,9 @@ fun ChatConversationGroupPreview() {
         ChatConversationContent(
             uiState = ChatUiState(
                 peerId = DemoTestChatData.DEMO_GROUP_CORE_ID,
-                peerName = "Engineering Core",
+                peerName = "Product Team",
                 peerUsername = "@eng_core",
-                peerInitials = "EC",
+                peerInitials = "PT",
                 isGroup = true,
                 statusSubtitle = "3 members",
                 messages = groupMessages,
@@ -2574,7 +2648,7 @@ fun ChatConversationEmptyPreview() {
                 peerName = "Dr. Maya Lin",
                 peerUsername = "@maya",
                 peerInitials = "ML",
-                statusSubtitle = "Online • End-to-End Encrypted",
+                statusSubtitle = "End-to-end encrypted",
                 messages = emptyList()
             ),
             onBackClick = {}
@@ -2590,10 +2664,10 @@ fun ChatConversationTabletPreview() {
         ChatConversationContent(
             uiState = ChatUiState(
                 peerId = DemoTestChatData.DEMO_CHAT_ALICE_ID,
-                peerName = "Alice Vance",
+                peerName = "Alice Rivera",
                 peerUsername = "@alice",
-                peerInitials = "AV",
-                statusSubtitle = "Online • End-to-End Encrypted",
+                peerInitials = "AR",
+                statusSubtitle = "End-to-end encrypted",
                 messages = tabletMessages,
                 pinnedMessage = tabletMessages.firstOrNull { it.isPinned },
                 isSafetyNumberVerified = true

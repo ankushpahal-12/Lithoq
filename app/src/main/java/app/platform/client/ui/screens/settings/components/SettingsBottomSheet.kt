@@ -125,12 +125,17 @@ fun SettingsBottomSheet(
 
     val sheetState = rememberModalBottomSheetState(
         skipPartiallyExpanded = true,
-        confirmValueChange = { !isDismissBlocked }
+        confirmValueChange = { targetValue -> targetValue != SheetValue.Hidden || !isDismissBlocked }
     )
 
     ModalBottomSheet(
         onDismissRequest = { if (!isDismissBlocked) onDismiss() },
         sheetState = sheetState,
+        sheetGesturesEnabled = !isDismissBlocked,
+        properties = ModalBottomSheetProperties(
+            shouldDismissOnBackPress = !isDismissBlocked,
+            shouldDismissOnClickOutside = !isDismissBlocked
+        ),
         containerColor = containerColor,
         scrimColor = Color.Black.copy(alpha = 0.62f),
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
@@ -264,7 +269,7 @@ fun SettingsBottomSheet(
 }
 
 /**
- * Consistent inline status / error callout used inside Settings bottom sheets and sub-screens.
+ * Cardless inline status / error notice used inside Settings bottom sheets and sub-screens.
  */
 @Composable
 fun SettingsCalloutBanner(
@@ -273,19 +278,14 @@ fun SettingsCalloutBanner(
     borderColor: Color,
     textColor: Color
 ) {
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(12.dp),
-        color = containerColor,
-        border = BorderStroke(1.dp, borderColor)
-    ) {
-        Text(
-            text = message,
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-            fontSize = 12.sp,
-            color = textColor,
-            lineHeight = 16.sp,
-            fontWeight = FontWeight.Medium
-        )
-    }
+    Text(
+        text = message,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 2.dp),
+        fontSize = 12.sp,
+        color = textColor,
+        lineHeight = 16.sp,
+        fontWeight = FontWeight.Medium
+    )
 }

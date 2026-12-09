@@ -1,6 +1,7 @@
 package app.platform.client.repository
 
 import android.content.Context
+import app.platform.client.core.crypto.vault.BackupEnclaveOprfClient
 import app.platform.client.core.crypto.vault.ChatBackupCrypto
 import app.platform.client.core.crypto.vault.HardwareSplitShareCustodyManager
 import app.platform.client.core.database.dao.ContactDao
@@ -11,6 +12,7 @@ import app.platform.client.core.database.dao.MessageDao
 import app.platform.client.core.database.dao.MessageRecord
 import app.platform.client.core.database.engine.LithoqDatabase
 import app.platform.client.core.network.NetworkModule
+import app.platform.client.core.network.api.BackupOprfEvaluateRequest
 import app.platform.client.core.network.api.ChatBackupStatusResponse
 import app.platform.client.core.network.api.ConfigureDuressPinRequest
 import app.platform.client.core.network.api.DownloadChatBackupRequest
@@ -58,6 +60,7 @@ class ChatBackupRepository {
         pin6: String?
     ): NetworkResult<ChatBackupStatusResponse> = withContext(Dispatchers.Default) {
         var envelope: HardwareSplitShareCustodyManager.ArmedCustodyEnvelope? = null
+        var oprfMaterial: BackupEnclaveOprfClient.OprfDerivedMaterials? = null
         try {
             val sessionManager = SessionManager.getInstance(context)
             val accountId = sessionManager.getAccountId()
@@ -66,13 +69,40 @@ class ChatBackupRepository {
                 )
 
             val cleanedPin = pin6?.trim()?.takeIf { it.isNotEmpty() }
+            var authProofToSend: String? = null
+            var scalarTicketToSend: String? = null
+
             envelope = if (cleanedPin != null) {
                 if (!cleanedPin.matches(Regex("^[0-9]{6}$"))) {
                     return@withContext NetworkResult.Failure.NetworkError(
                         IllegalArgumentException("Backup PIN must be strictly 6 numeric digits.")
                     )
                 }
-                HardwareSplitShareCustodyManager.armSplitShareCustody(context, accountId, cleanedPin)
+                val blinded = BackupEnclaveOprfClient.blindPin(
+                    BackupEnclaveOprfClient.SCOPE_CHAT_BACKUP, accountId, cleanedPin
+                )
+                val evalRes = NetworkModule.execute(context) { api ->
+                    api.evaluateBackupOprf(
+                        BackupOprfEvaluateRequest(
+                            scope = BackupEnclaveOprfClient.SCOPE_CHAT_BACKUP,
+                            purpose = "REGISTER",
+                            blindedPointBase64 = blinded.blindedPointBase64
+                        )
+                    )
+                }
+                if (evalRes is NetworkResult.Failure) {
+                    return@withContext evalRes
+                }
+                val evalBody = (evalRes as NetworkResult.Success).data
+                oprfMaterial = BackupEnclaveOprfClient.unblindPinChallenge(blinded, evalBody.evaluatedPointBase64)
+                authProofToSend = oprfMaterial.authProofBase64
+                scalarTicketToSend = evalBody.registrationScalarTicket
+                HardwareSplitShareCustodyManager.armSplitShareCustody(
+                    context = context,
+                    accountId = accountId,
+                    pin6 = cleanedPin,
+                    oprfHardeningSecret = oprfMaterial.keyWrapSecret
+                )
             } else {
                 HardwareSplitShareCustodyManager.reconstructZeroFrictionCustodyEnvelope(context, accountId)
                     ?: return@withContext NetworkResult.Failure.NetworkError(
@@ -96,13 +126,15 @@ class ChatBackupRepository {
             NetworkModule.execute(context) { api ->
                 api.uploadEncryptedChats(
                     UploadChatBackupRequest(
-                        pin = cleanedPin,
+                        pin = null,
                         encryptedChatBlobBase64 = encrypted.encryptedChatBlobBase64,
                         chatSaltBase64 = envelope.chatSaltBase64,
                         wrappedChatKeyBase64 = envelope.wrappedChatKeyBase64,
                         blobSha256 = encrypted.blobSha256,
                         conversationCount = encrypted.conversationCount,
-                        messageCount = encrypted.messageCount
+                        messageCount = encrypted.messageCount,
+                        vaultAuthProofBase64 = authProofToSend,
+                        registrationScalarTicket = scalarTicketToSend
                     )
                 )
             }
@@ -110,6 +142,7 @@ class ChatBackupRepository {
             NetworkResult.Failure.NetworkError(e)
         } finally {
             envelope?.chatBackupKey?.let { SecureZeroizer.wipe(it) }
+            oprfMaterial?.wipe()
         }
     }
 
@@ -122,6 +155,8 @@ class ChatBackupRepository {
         pin6: String
     ): Result<ChatRestoreOutcome> = withContext(Dispatchers.Default) {
         var chatBackupKey: ByteArray? = null
+        var oprfMaterial: BackupEnclaveOprfClient.OprfDerivedMaterials? = null
+        var duressMaterial: BackupEnclaveOprfClient.OprfDerivedMaterials? = null
         try {
             val cleanPin = pin6.trim()
             if (!cleanPin.matches(Regex("^[0-9]{6}$"))) {
@@ -131,8 +166,42 @@ class ChatBackupRepository {
             val accountId = SessionManager.getInstance(context).getAccountId()
                 ?: return@withContext Result.failure(IllegalStateException("Not authenticated."))
 
+            val blindedChat = BackupEnclaveOprfClient.blindPin(BackupEnclaveOprfClient.SCOPE_CHAT_BACKUP, accountId, cleanPin)
+            val blindedDuress = BackupEnclaveOprfClient.blindPin(BackupEnclaveOprfClient.SCOPE_DURESS, accountId, cleanPin)
+
+            val evalRes = NetworkModule.execute(context) { api ->
+                api.evaluateBackupOprf(
+                    BackupOprfEvaluateRequest(
+                        scope = BackupEnclaveOprfClient.SCOPE_CHAT_BACKUP,
+                        purpose = "RECOVER",
+                        blindedPointBase64 = blindedChat.blindedPointBase64,
+                        duressBlindedPointBase64 = blindedDuress.blindedPointBase64
+                    )
+                )
+            }
+            if (evalRes is NetworkResult.Failure) {
+                return@withContext Result.failure(Exception(evalRes.message))
+            }
+            val evalBody = (evalRes as NetworkResult.Success).data
+            val downloadRequest = if (evalBody.oprfVersion >= 2 && evalBody.evaluatedPointBase64.isNotBlank()) {
+                oprfMaterial = BackupEnclaveOprfClient.unblindPinChallenge(blindedChat, evalBody.evaluatedPointBase64)
+                val duressProof = evalBody.duressEvaluatedPointBase64
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { evalPt ->
+                        BackupEnclaveOprfClient.unblindPinChallenge(blindedDuress, evalPt).also { duressMaterial = it }.authProofBase64
+                    }
+                DownloadChatBackupRequest(
+                    pin = null,
+                    challengeId = evalBody.challengeId,
+                    vaultAuthProofBase64 = oprfMaterial!!.authProofBase64,
+                    duressAuthProofBase64 = duressProof
+                )
+            } else {
+                DownloadChatBackupRequest(pin = cleanPin)
+            }
+
             val downloadRes = NetworkModule.execute(context) { api ->
-                api.downloadEncryptedChats(DownloadChatBackupRequest(pin = cleanPin))
+                api.downloadEncryptedChats(downloadRequest)
             }
 
             when (downloadRes) {
@@ -158,7 +227,8 @@ class ChatBackupRepository {
                     chatBackupKey = HardwareSplitShareCustodyManager.unwrapChatKeyWithPin(
                         pin6 = cleanPin,
                         wrappedChatKeyBase64 = data.wrappedChatKeyBase64,
-                        chatSaltBase64 = data.chatSaltBase64
+                        chatSaltBase64 = data.chatSaltBase64,
+                        oprfHardeningSecret = oprfMaterial?.keyWrapSecret
                     )
 
                     val archive = ChatBackupCrypto.decryptChatArchive(
@@ -243,7 +313,8 @@ class ChatBackupRepository {
                         pin6 = cleanPin,
                         existingChatBackupKey = chatBackupKey,
                         existingWrappedKeyBase64 = data.wrappedChatKeyBase64,
-                        existingSaltBase64 = data.chatSaltBase64
+                        existingSaltBase64 = data.chatSaltBase64,
+                        oprfHardeningSecret = oprfMaterial?.keyWrapSecret
                     )
 
                     Result.success(
@@ -261,6 +332,8 @@ class ChatBackupRepository {
             Result.failure(Exception("Decryption failed: check your 6-digit PIN or backup integrity (${e.message})."))
         } finally {
             chatBackupKey?.let { SecureZeroizer.wipe(it) }
+            oprfMaterial?.wipe()
+            duressMaterial?.wipe()
         }
     }
 
@@ -298,8 +371,39 @@ class ChatBackupRepository {
             }
 
             if (cleanDuress != null) {
+                val accountId = SessionManager.getInstance(context).getAccountId().orEmpty()
+                val duressReq = if (accountId.isNotBlank()) {
+                    val blindedDuress = BackupEnclaveOprfClient.blindPin(
+                        BackupEnclaveOprfClient.SCOPE_DURESS, accountId, cleanDuress
+                    )
+                    val evalRes = NetworkModule.execute(context) { api ->
+                        api.evaluateBackupOprf(
+                            BackupOprfEvaluateRequest(
+                                scope = BackupEnclaveOprfClient.SCOPE_DURESS,
+                                purpose = "REGISTER",
+                                blindedPointBase64 = blindedDuress.blindedPointBase64
+                            )
+                        )
+                    }
+                    if (evalRes is NetworkResult.Failure) {
+                        return@withContext evalRes
+                    }
+                    val evalBody = (evalRes as NetworkResult.Success).data
+                    val mat = BackupEnclaveOprfClient.unblindPinChallenge(
+                        blindedDuress, evalBody.evaluatedPointBase64
+                    )
+                    val proof = mat.authProofBase64
+                    mat.wipe()
+                    ConfigureDuressPinRequest(
+                        duressPin = null,
+                        duressAuthProofBase64 = proof,
+                        registrationScalarTicket = evalBody.registrationScalarTicket
+                    )
+                } else {
+                    ConfigureDuressPinRequest(duressPin = cleanDuress)
+                }
                 val res = NetworkModule.execute(context) { api ->
-                    api.configureDuressPin(ConfigureDuressPinRequest(duressPin = cleanDuress))
+                    api.configureDuressPin(duressReq)
                 }
                 if (res is NetworkResult.Failure) {
                     return@withContext res

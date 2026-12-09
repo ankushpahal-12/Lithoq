@@ -1,8 +1,6 @@
 package app.platform.client.ui.screens.chat.components.group
 
 import androidx.compose.animation.*
-import androidx.compose.animation.core.tween
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -11,7 +9,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Block
@@ -24,15 +22,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.platform.client.ui.screens.chat.components.SovereignCircularAvatar
 import app.platform.client.ui.screens.chat.components.group.GroupMemberItem
 import app.platform.client.ui.theme.LithoqMetrics
 import app.platform.client.ui.theme.LithoqMotion
-import app.platform.client.ui.theme.responsiveMaxWidth
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -52,10 +53,11 @@ fun ContactListScreen(
     ) {
         val metrics = LithoqMetrics
         val primaryTeal = Color(0xFF1E758C)
-        val cardWhite = Color(0xFFFFFFFF)
+        val surfaceMuted = Color(0xFFF4F7F9)
+        val dividerSubtle = Color(0xFFF1F5F9)
         val textPrimary = Color(0xFF0F172A)
         val textSecondary = Color(0xFF64748B)
-        val borderLight = Color(0xFFE2E8F0)
+        val textMuted = Color(0xFF94A3B8)
 
         var searchQuery by remember { mutableStateOf("") }
         val selectedContactIds = remember { mutableStateListOf<String>() }
@@ -78,68 +80,70 @@ fun ContactListScreen(
         Scaffold(
             topBar = {
                 Surface(
-                    color = cardWhite,
-                    shadowElevation = 1.dp,
-                    border = BorderStroke(1.dp, borderLight)
+                    color = Color.White,
+                    shape = RectangleShape,
+                    shadowElevation = 0.dp
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .statusBarsPadding()
-                            .heightIn(min = 60.dp)
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
+                    Column {
                         Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            IconButton(onClick = onDismiss) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                                    contentDescription = "Back",
-                                    tint = textPrimary
-                                )
-                            }
-
-                            Spacer(modifier = Modifier.width(4.dp))
-
-                            Column {
-                                Text(
-                                    text = titleText,
-                                    fontSize = 16.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = textPrimary
-                                )
-                                Text(
-                                    text = if (selectedContactIds.isEmpty()) "Add members" else "${selectedContactIds.size} of ${contacts.size} selected",
-                                    fontSize = 12.sp,
-                                    color = textSecondary
-                                )
-                            }
-                        }
-
-                        // Top-Right Corner Save Icon [✓] (Moves to Step 2)
-                        IconButton(
-                            onClick = {
-                                if (selectedMembers.isNotEmpty()) {
-                                    onNextClick(selectedMembers)
-                                }
-                            },
-                            enabled = selectedContactIds.isNotEmpty(),
                             modifier = Modifier
-                                .size(38.dp)
-                                .clip(CircleShape)
-                                .background(if (selectedContactIds.isNotEmpty()) primaryTeal else Color(0xFFCBD5E1))
+                                .fillMaxWidth()
+                                .statusBarsPadding()
+                                .heightIn(min = 56.dp)
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.Check,
-                                contentDescription = "Next: Group Details",
-                                tint = Color.White,
-                                modifier = Modifier.size(20.dp)
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                IconButton(onClick = onDismiss) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                        contentDescription = "Back",
+                                        tint = textPrimary
+                                    )
+                                }
+
+                                Spacer(modifier = Modifier.width(4.dp))
+
+                                Column {
+                                    Text(
+                                        text = titleText,
+                                        fontSize = 17.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = textPrimary
+                                    )
+                                    Text(
+                                        text = if (selectedContactIds.isEmpty()) "Choose contacts" else "${selectedContactIds.size} selected",
+                                        fontSize = 12.sp,
+                                        color = textSecondary
+                                    )
+                                }
+                            }
+
+                            IconButton(
+                                onClick = {
+                                    if (selectedMembers.isNotEmpty()) {
+                                        onNextClick(selectedMembers)
+                                    }
+                                },
+                                enabled = selectedContactIds.isNotEmpty(),
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .clip(CircleShape)
+                                    .background(if (selectedContactIds.isNotEmpty()) primaryTeal else Color(0xFFE2E8F0))
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Check,
+                                    contentDescription = "Next",
+                                    tint = if (selectedContactIds.isNotEmpty()) Color.White else textMuted,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
                         }
+                        HorizontalDivider(color = dividerSubtle)
                     }
                 }
             },
@@ -149,6 +153,7 @@ fun ContactListScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(paddingValues)
+                    .navigationBarsPadding()
             ) {
                 // Removable Selected Chips Tray
                 AnimatedVisibility(
@@ -156,17 +161,14 @@ fun ContactListScreen(
                     enter = expandVertically() + fadeIn(),
                     exit = shrinkVertically() + fadeOut()
                 ) {
-                    Surface(
-                        color = Color(0xFFF8FAFC),
-                        border = BorderStroke(1.dp, borderLight),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
                         LazyRow(
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                            contentPadding = PaddingValues(horizontal = metrics.screenPaddingH, vertical = 10.dp),
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             items(selectedMembers, key = { it.id }) { member ->
+                                val hasCustomBg = member.avatarBg != Color(0xFFE2E8F0)
                                 Column(
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                     modifier = Modifier
@@ -174,27 +176,23 @@ fun ContactListScreen(
                                         .padding(horizontal = 2.dp)
                                 ) {
                                     Box(modifier = Modifier.size(46.dp)) {
-                                        Box(
-                                            modifier = Modifier
-                                                .fillMaxSize()
-                                                .clip(CircleShape)
-                                                .background(member.avatarBg),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Text(
-                                                text = member.initials.ifBlank { member.name.take(2).uppercase() },
-                                                fontWeight = FontWeight.Bold,
-                                                fontSize = 14.sp,
-                                                color = member.avatarColor
-                                            )
-                                        }
+                                        SovereignCircularAvatar(
+                                            identifier = member.id,
+                                            initials = member.initials.ifBlank { member.name.take(2).uppercase() },
+                                            localPath = null,
+                                            size = 46.dp,
+                                            fontSize = 14.sp,
+                                            containerColor = if (hasCustomBg) member.avatarBg else null,
+                                            textColor = if (hasCustomBg) member.avatarColor else Color.White,
+                                            fontWeight = FontWeight.Bold
+                                        )
 
-                                        // Tiny Close Badge (✕)
                                         Box(
                                             modifier = Modifier
                                                 .size(17.dp)
                                                 .clip(CircleShape)
-                                                .background(Color(0xFF64748B))
+                                                .background(textSecondary)
+                                                .border(1.5.dp, Color.White, CircleShape)
                                                 .align(Alignment.TopEnd),
                                             contentAlignment = Alignment.Center
                                         ) {
@@ -202,16 +200,16 @@ fun ContactListScreen(
                                                 imageVector = Icons.Default.Close,
                                                 contentDescription = "Remove",
                                                 tint = Color.White,
-                                                modifier = Modifier.size(11.dp)
+                                                modifier = Modifier.size(10.dp)
                                             )
                                         }
                                     }
 
-                                    Spacer(modifier = Modifier.height(3.dp))
+                                    Spacer(modifier = Modifier.height(4.dp))
 
                                     Text(
                                         text = member.name.split(" ").firstOrNull() ?: member.name,
-                                        fontSize = 11.sp,
+                                        fontSize = 11.5.sp,
                                         color = textPrimary,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
@@ -219,36 +217,57 @@ fun ContactListScreen(
                                 }
                             }
                         }
+                        HorizontalDivider(color = dividerSubtle)
                     }
                 }
 
-                // Search Field
-                OutlinedTextField(
-                    value = searchQuery,
-                    onValueChange = { searchQuery = it },
+                // Clean Pill Search Field
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 8.dp),
-                    placeholder = { Text("Search by name or @username...", fontSize = 13.5.sp) },
-                    leadingIcon = {
-                        Icon(
-                            imageVector = Icons.Default.Search,
-                            contentDescription = null,
-                            tint = textSecondary,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    },
-                    singleLine = true,
-                    shape = RoundedCornerShape(12.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = primaryTeal,
-                        unfocusedBorderColor = borderLight,
-                        focusedContainerColor = Color(0xFFF8FAFC),
-                        unfocusedContainerColor = Color(0xFFF8FAFC)
+                        .padding(horizontal = metrics.screenPaddingH, vertical = 10.dp)
+                        .clip(CircleShape)
+                        .background(surfaceMuted)
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Search,
+                        contentDescription = null,
+                        tint = textMuted,
+                        modifier = Modifier.size(18.dp)
                     )
-                )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Box(modifier = Modifier.weight(1f)) {
+                        if (searchQuery.isEmpty()) {
+                            Text(
+                                text = "Search contacts",
+                                color = textMuted,
+                                fontSize = 14.sp
+                            )
+                        }
+                        BasicTextField(
+                            value = searchQuery,
+                            onValueChange = { searchQuery = it },
+                            singleLine = true,
+                            cursorBrush = SolidColor(primaryTeal),
+                            textStyle = TextStyle(color = textPrimary, fontSize = 14.sp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    if (searchQuery.isNotEmpty()) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Clear search",
+                            tint = textSecondary,
+                            modifier = Modifier
+                                .size(18.dp)
+                                .clickable { searchQuery = "" }
+                        )
+                    }
+                }
 
-                HorizontalDivider(color = Color(0xFFF1F5F9))
+                HorizontalDivider(color = dividerSubtle)
 
                 // Scrollable Contacts List
                 if (filteredContacts.isEmpty()) {
@@ -270,129 +289,133 @@ fun ContactListScreen(
                         )
                     }
                 } else {
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(bottom = 24.dp)
-                ) {
-                    items(filteredContacts, key = { it.id }) { contact ->
-                        val isChecked = selectedContactIds.contains(contact.id)
-                        val normId = contact.id.trim().lowercase()
-                        val normHandle = contact.username.trim().removePrefix("@").lowercase()
-                        val isBlockedContact = blockedIdentifiers.isNotEmpty() &&
-                            ((normId.isNotBlank() && blockedIdentifiers.contains(normId)) ||
-                                (normHandle.isNotBlank() && blockedIdentifiers.contains(normHandle)))
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(bottom = 24.dp)
+                    ) {
+                        items(filteredContacts, key = { it.id }) { contact ->
+                            val isChecked = selectedContactIds.contains(contact.id)
+                            val normId = contact.id.trim().lowercase()
+                            val normHandle = contact.username.trim().removePrefix("@").lowercase()
+                            val isBlockedContact = blockedIdentifiers.isNotEmpty() &&
+                                ((normId.isNotBlank() && blockedIdentifiers.contains(normId)) ||
+                                    (normHandle.isNotBlank() && blockedIdentifiers.contains(normHandle)))
+                            val hasCustomBg = contact.avatarBg != Color(0xFFE2E8F0)
 
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    if (isChecked) {
-                                        selectedContactIds.remove(contact.id)
-                                    } else {
-                                        selectedContactIds.add(contact.id)
-                                    }
-                                }
-                                .padding(horizontal = 16.dp, vertical = 11.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
                             Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        if (isChecked) {
+                                            selectedContactIds.remove(contact.id)
+                                        } else {
+                                            selectedContactIds.add(contact.id)
+                                        }
+                                    }
+                                    .padding(horizontal = metrics.screenPaddingH, vertical = 11.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.weight(1f)
+                                horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(44.dp)
-                                        .clip(CircleShape)
-                                        .background(if (isBlockedContact) Color(0xFFF1F5F9) else contact.avatarBg),
-                                    contentAlignment = Alignment.Center
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.weight(1f)
                                 ) {
-                                    Text(
-                                        text = contact.initials.ifBlank { contact.name.take(2).uppercase() },
-                                        fontWeight = FontWeight.Bold,
+                                    SovereignCircularAvatar(
+                                        identifier = contact.id,
+                                        initials = contact.initials.ifBlank { contact.name.take(2).uppercase() },
+                                        localPath = null,
+                                        size = 44.dp,
                                         fontSize = 15.sp,
-                                        color = if (isBlockedContact) Color(0xFF64748B) else contact.avatarColor
+                                        isHidden = isBlockedContact,
+                                        containerColor = when {
+                                            isBlockedContact -> Color(0xFFF1F5F9)
+                                            hasCustomBg -> contact.avatarBg
+                                            else -> null
+                                        },
+                                        textColor = when {
+                                            isBlockedContact -> Color(0xFF64748B)
+                                            hasCustomBg -> contact.avatarColor
+                                            else -> Color.White
+                                        },
+                                        fontWeight = FontWeight.Bold
                                     )
-                                }
 
-                                Spacer(modifier = Modifier.width(12.dp))
+                                    Spacer(modifier = Modifier.width(12.dp))
 
-                                Column {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        Text(
-                                            text = contact.name,
-                                            fontSize = 14.5.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = textPrimary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        if (isBlockedContact) {
-                                            Surface(
-                                                shape = RoundedCornerShape(999.dp),
-                                                color = Color(0xFFFEF2F2),
-                                                border = BorderStroke(0.6.dp, Color(0xFFFECACA))
-                                            ) {
-                                                Row(
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
-                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                                    Column {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Text(
+                                                text = contact.name,
+                                                fontSize = 15.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = textPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            if (isBlockedContact) {
+                                                Surface(
+                                                    shape = CircleShape,
+                                                    color = Color(0xFFFEF2F2)
                                                 ) {
-                                                    Icon(
-                                                        imageVector = Icons.Default.Block,
-                                                        contentDescription = "Blocked",
-                                                        tint = Color(0xFFDC2626),
-                                                        modifier = Modifier.size(10.dp)
-                                                    )
-                                                    Text(
-                                                        text = "Blocked",
-                                                        fontSize = 10.sp,
-                                                        fontWeight = FontWeight.Bold,
-                                                        color = Color(0xFFDC2626)
-                                                    )
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Default.Block,
+                                                            contentDescription = "Blocked",
+                                                            tint = Color(0xFFDC2626),
+                                                            modifier = Modifier.size(10.dp)
+                                                        )
+                                                        Text(
+                                                            text = "Blocked",
+                                                            fontSize = 10.sp,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            color = Color(0xFFDC2626)
+                                                        )
+                                                    }
                                                 }
                                             }
                                         }
+                                        Text(
+                                            text = contact.username,
+                                            fontSize = 12.sp,
+                                            color = textSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
                                     }
-                                    Text(
-                                        text = contact.username,
-                                        fontSize = 12.sp,
-                                        color = textSecondary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
                                 }
-                            }
 
-                            // Circular Checkbox
-                            Box(
-                                modifier = Modifier
-                                    .size(24.dp)
-                                    .clip(CircleShape)
-                                    .background(if (isChecked) primaryTeal else Color.Transparent)
-                                    .border(
-                                        width = 2.dp,
-                                        color = if (isChecked) primaryTeal else Color(0xFFCBD5E1),
-                                        shape = CircleShape
-                                    ),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                if (isChecked) {
-                                    Icon(
-                                        imageVector = Icons.Default.Check,
-                                        contentDescription = "Selected",
-                                        tint = Color.White,
-                                        modifier = Modifier.size(15.dp)
-                                    )
+                                Box(
+                                    modifier = Modifier
+                                        .size(24.dp)
+                                        .clip(CircleShape)
+                                        .background(if (isChecked) primaryTeal else Color.Transparent)
+                                        .border(
+                                            width = 2.dp,
+                                            color = if (isChecked) primaryTeal else Color(0xFFCBD5E1),
+                                            shape = CircleShape
+                                        ),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    if (isChecked) {
+                                        Icon(
+                                            imageVector = Icons.Default.Check,
+                                            contentDescription = "Selected",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                    }
                                 }
                             }
+                            HorizontalDivider(color = dividerSubtle)
                         }
-                        HorizontalDivider(color = Color(0xFFF8FAFC))
                     }
-                }
                 }
             }
         }

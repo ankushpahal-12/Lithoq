@@ -53,6 +53,11 @@ interface MessagingApiService {
         @Body request: BatchSyncRequest
     ): Response<BatchSyncResponse>
 
+    @POST("/api/v1/messages/wakeup/subscribe")
+    suspend fun subscribeMailboxWakeups(
+        @Body request: WakeupSubscriptionRequest
+    ): Response<WakeupSubscriptionResponse>
+
 
     // 6. Delivery Receipts & Plausible Deniability
  
@@ -160,6 +165,19 @@ data class BatchSyncResponse(
     val totalMailboxesQueried: Int,
     val activeMailboxesCount: Int,
     val mailboxStatuses: Map<String, MailboxSyncStatus> = emptyMap()
+)
+
+@Serializable
+data class WakeupSubscriptionRequest(
+    val wakeupToken: String,
+    val blindedMailboxHashes: List<String>
+)
+
+@Serializable
+data class WakeupSubscriptionResponse(
+    val status: String = "",
+    val subscribedCount: Int = 0,
+    val ttlSeconds: Long = 0L
 )
 
 @Serializable

@@ -4,7 +4,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.*
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -17,11 +16,11 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ExitToApp
-import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Check
@@ -31,22 +30,26 @@ import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.NotificationsOff
+import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.PersonRemove
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.PermMedia
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
@@ -61,10 +64,10 @@ import app.platform.client.ui.screens.chat.components.FileTransferErrorBottomShe
 import app.platform.client.ui.screens.chat.components.FileTransferErrorMapper
 import app.platform.client.ui.screens.chat.components.FileTransferUiError
 import app.platform.client.ui.screens.chat.components.SovereignCircularAvatar
+import app.platform.client.ui.screens.chat.getSovereignGradient
 import app.platform.client.ui.screens.settings.components.SettingsBottomSheet
 import app.platform.client.ui.theme.LithoqMetrics
 import app.platform.client.ui.theme.LithoqMotion
-import app.platform.client.ui.theme.responsiveMaxWidth
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -94,11 +97,11 @@ fun GroupDetailsScreen(
         val context = LocalContext.current
         val scope = rememberCoroutineScope()
         val primaryTeal = Color(0xFF1E758C)
-        val cardWhite = Color(0xFFFFFFFF)
-        val bgCanvas = Color(0xFFF8FAFC)
+        val surfaceMuted = Color(0xFFF4F7F9)
+        val dividerSubtle = Color(0xFFF1F5F9)
         val textPrimary = Color(0xFF0F172A)
         val textSecondary = Color(0xFF64748B)
-        val borderLight = Color(0xFFE2E8F0)
+        val textMuted = Color(0xFF94A3B8)
 
         var groupName by remember { mutableStateOf("") }
         var groupDesc by remember { mutableStateOf("") }
@@ -216,313 +219,323 @@ fun GroupDetailsScreen(
         Scaffold(
             topBar = {
                 Surface(
-                    color = cardWhite,
-                    shadowElevation = 1.dp,
-                    border = BorderStroke(1.dp, borderLight)
+                    color = Color.White,
+                    shape = RectangleShape,
+                    shadowElevation = 0.dp
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .statusBarsPadding()
-                            .heightIn(min = 60.dp)
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        IconButton(onClick = onDismiss) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                                contentDescription = "Back to Contacts",
-                                tint = textPrimary
-                            )
-                        }
+                    Column {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .statusBarsPadding()
+                                .heightIn(min = 56.dp)
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            IconButton(onClick = onDismiss) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                    contentDescription = "Back",
+                                    tint = textPrimary
+                                )
+                            }
 
-                        Spacer(modifier = Modifier.width(4.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
 
-                        Column {
-                            Text(
-                                text = "New group",
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = textPrimary
-                            )
-                            Text(
-                                text = "Group info",
-                                fontSize = 12.sp,
-                                color = textSecondary
-                            )
+                            Column {
+                                Text(
+                                    text = "New group",
+                                    fontSize = 17.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = textPrimary
+                                )
+                                Text(
+                                    text = "Name and photo",
+                                    fontSize = 12.sp,
+                                    color = textSecondary
+                                )
+                            }
                         }
+                        HorizontalDivider(color = dividerSubtle)
                     }
                 }
             },
-            containerColor = bgCanvas
+            containerColor = Color.White
         ) { paddingValues ->
             Column(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(paddingValues)
+                    .navigationBarsPadding()
                     .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 18.dp, vertical = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
+                    .padding(horizontal = 20.dp, vertical = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(20.dp)
             ) {
-                // Photo Picker & Name Inputs Card
-                Surface(
-                    color = cardWhite,
-                    shape = RoundedCornerShape(20.dp),
-                    border = BorderStroke(1.dp, borderLight)
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
+                    // Circular Group Icon Picker (EXIF/GPS stripped on pick; no cover banner)
+                    Box(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(20.dp)
+                            .clickable { showAvatarSourceSheet = true }
                     ) {
-                        // Circular Group Icon Picker (EXIF/GPS stripped on pick; no cover banner)
+                        val groupAvatarSize = metrics.profileAvatarSize
                         Box(
                             modifier = Modifier
-                                .clickable { showAvatarSourceSheet = true }
+                                .size(groupAvatarSize)
+                                .clip(CircleShape)
+                                .background(getSovereignGradient(groupName.ifBlank { dynamicInitials })),
+                            contentAlignment = Alignment.Center
                         ) {
-                            val groupAvatarSize = metrics.profileAvatarSize
-                            Box(
-                                modifier = Modifier
-                                    .size(groupAvatarSize)
-                                    .clip(CircleShape)
-                                    .background(primaryTeal)
-                                    .border(3.dp, Color.White, CircleShape),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                if (confirmedPreviewBitmap != null) {
-                                    Image(
-                                        bitmap = confirmedPreviewBitmap,
-                                        contentDescription = "Scrubbed circular group icon",
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .clip(CircleShape)
-                                    )
-                                } else {
-                                    Text(
-                                        text = dynamicInitials,
-                                        fontSize = metrics.clampedSp(36f),
-                                        fontWeight = FontWeight.Bold,
-                                        color = Color.White
-                                    )
-                                }
-                            }
-
-                            // Camera Badge
-                            Box(
-                                modifier = Modifier
-                                    .size(32.dp)
-                                    .clip(CircleShape)
-                                    .background(textPrimary)
-                                    .border(2.dp, Color.White, CircleShape)
-                                    .align(Alignment.BottomEnd),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.CameraAlt,
-                                    contentDescription = "Pick circular group icon",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(16.dp)
+                            if (confirmedPreviewBitmap != null) {
+                                Image(
+                                    bitmap = confirmedPreviewBitmap,
+                                    contentDescription = "Group photo",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .clip(CircleShape)
+                                )
+                            } else {
+                                Text(
+                                    text = dynamicInitials,
+                                    fontSize = metrics.clampedSp(34f),
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White
                                 )
                             }
                         }
 
-                        if (confirmedPreviewBitmap != null) {
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Text(
-                                text = "EXIF/GPS stripped • Ready for E2EE upload",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = Color(0xFF059669)
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(CircleShape)
+                                .background(textPrimary)
+                                .border(2.dp, Color.White, CircleShape)
+                                .align(Alignment.BottomEnd),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.CameraAlt,
+                                contentDescription = "Choose group photo",
+                                tint = Color.White,
+                                modifier = Modifier.size(15.dp)
                             )
                         }
+                    }
 
-                        Spacer(modifier = Modifier.height(18.dp))
+                    if (confirmedPreviewBitmap != null) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            text = "Photo added",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = Color(0xFF059669)
+                        )
+                    }
 
-                        // Group Name Field (Required)
-                        Column(modifier = Modifier.fillMaxWidth()) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text(
-                                    text = "Group name (required)",
-                                    fontSize = 12.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = textSecondary
-                                )
-                                Text(
-                                    text = "${groupName.length} / 50",
-                                    fontSize = 12.sp,
-                                    color = textSecondary
-                                )
-                            }
+                    Spacer(modifier = Modifier.height(22.dp))
 
-                            Spacer(modifier = Modifier.height(6.dp))
-
-                            OutlinedTextField(
-                                value = groupName,
-                                onValueChange = {
-                                    if (it.length <= 50) groupName = it
-                                },
-                                modifier = Modifier.fillMaxWidth(),
-                                placeholder = { Text("e.g. Engineering Core") },
-                                singleLine = true,
-                                shape = RoundedCornerShape(12.dp),
-                                colors = OutlinedTextFieldDefaults.colors(
-                                    focusedBorderColor = primaryTeal,
-                                    unfocusedBorderColor = borderLight,
-                                    focusedContainerColor = Color(0xFFF8FAFC),
-                                    unfocusedContainerColor = Color(0xFFF8FAFC)
-                                )
-                            )
-                        }
-
-                        Spacer(modifier = Modifier.height(14.dp))
-
-                        // Group Description Field (Optional)
-                        Column(modifier = Modifier.fillMaxWidth()) {
+                    // Group Name Field
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
                             Text(
-                                text = "Group description (optional)",
-                                fontSize = 12.5.sp,
-                                fontWeight = FontWeight.SemiBold,
+                                text = "GROUP NAME",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 0.8.sp,
                                 color = textSecondary
                             )
+                            Text(
+                                text = "${groupName.length} / 50",
+                                fontSize = 11.5.sp,
+                                color = textMuted
+                            )
+                        }
 
-                            Spacer(modifier = Modifier.height(6.dp))
+                        Spacer(modifier = Modifier.height(8.dp))
 
-                            OutlinedTextField(
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(surfaceMuted)
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            contentAlignment = Alignment.CenterStart
+                        ) {
+                            if (groupName.isEmpty()) {
+                                Text(
+                                    text = "Group name",
+                                    color = textMuted,
+                                    fontSize = 15.sp
+                                )
+                            }
+                            BasicTextField(
+                                value = groupName,
+                                onValueChange = { if (it.length <= 50) groupName = it },
+                                singleLine = true,
+                                cursorBrush = SolidColor(primaryTeal),
+                                textStyle = TextStyle(
+                                    color = textPrimary,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Medium
+                                ),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(16.dp))
+
+                    // Group Description Field (Optional)
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            text = "DESCRIPTION (OPTIONAL)",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.8.sp,
+                            color = textSecondary
+                        )
+
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 84.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(surfaceMuted)
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            contentAlignment = Alignment.TopStart
+                        ) {
+                            if (groupDesc.isEmpty()) {
+                                Text(
+                                    text = "What is this group about?",
+                                    color = textMuted,
+                                    fontSize = 14.5.sp
+                                )
+                            }
+                            BasicTextField(
                                 value = groupDesc,
                                 onValueChange = { groupDesc = it },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 90.dp),
-                                placeholder = { Text("What is this group about?") },
-                                shape = RoundedCornerShape(12.dp),
-                                colors = OutlinedTextFieldDefaults.colors(
-                                    focusedBorderColor = primaryTeal,
-                                    unfocusedBorderColor = borderLight,
-                                    focusedContainerColor = Color(0xFFF8FAFC),
-                                    unfocusedContainerColor = Color(0xFFF8FAFC)
-                                )
+                                cursorBrush = SolidColor(primaryTeal),
+                                textStyle = TextStyle(
+                                    color = textPrimary,
+                                    fontSize = 14.5.sp,
+                                    lineHeight = 20.sp
+                                ),
+                                modifier = Modifier.fillMaxWidth()
                             )
                         }
                     }
                 }
 
-                // Selected Participants Summary Card
-                Surface(
-                    color = cardWhite,
-                    shape = RoundedCornerShape(20.dp),
-                    border = BorderStroke(1.dp, borderLight)
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(16.dp)
+                HorizontalDivider(color = dividerSubtle)
+
+                // Selected Participants Summary
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        text = "MEMBERS · ${selectedMembers.size + 1}",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.8.sp,
+                        color = textSecondary
+                    )
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(
-                            text = "Members (${selectedMembers.size + 1})",
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = textPrimary
-                        )
-
-                        Spacer(modifier = Modifier.height(10.dp))
-
-                        LazyRow(
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            // First Chip: You (Owner)
-                            item {
-                                Surface(
-                                    color = Color(0xFFF1F5F9),
-                                    shape = RoundedCornerShape(24.dp)
+                        item {
+                            Surface(
+                                color = surfaceMuted,
+                                shape = CircleShape
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(start = 4.dp, end = 12.dp, top = 4.dp, bottom = 4.dp)
                                 ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        modifier = Modifier.padding(start = 4.dp, end = 10.dp, top = 4.dp, bottom = 4.dp)
+                                    Box(
+                                        modifier = Modifier
+                                            .size(28.dp)
+                                            .clip(CircleShape)
+                                            .background(primaryTeal),
+                                        contentAlignment = Alignment.Center
                                     ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(28.dp)
-                                                .clip(CircleShape)
-                                                .background(textPrimary),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Text(
-                                                text = "ME",
-                                                color = Color.White,
-                                                fontSize = 11.sp,
-                                                fontWeight = FontWeight.Bold
-                                            )
-                                        }
-                                        Spacer(modifier = Modifier.width(8.dp))
                                         Text(
-                                            text = "You (Owner)",
-                                            fontSize = 12.5.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = textPrimary
+                                            text = "ME",
+                                            color = Color.White,
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.Bold
                                         )
                                     }
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = "You",
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = textPrimary
+                                    )
                                 }
                             }
+                        }
 
-                            // Chosen Contacts
-                            items(selectedMembers, key = { it.id }) { member ->
-                                Surface(
-                                    color = Color(0xFFF1F5F9),
-                                    shape = RoundedCornerShape(24.dp)
+                        items(selectedMembers, key = { it.id }) { member ->
+                            val hasCustomBg = member.avatarBg != Color(0xFFE2E8F0)
+                            Surface(
+                                color = surfaceMuted,
+                                shape = CircleShape
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(start = 4.dp, end = 12.dp, top = 4.dp, bottom = 4.dp)
                                 ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        modifier = Modifier.padding(start = 4.dp, end = 10.dp, top = 4.dp, bottom = 4.dp)
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(28.dp)
-                                                .clip(CircleShape)
-                                                .background(member.avatarBg),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Text(
-                                                text = member.initials.ifBlank { member.name.take(2).uppercase() },
-                                                color = member.avatarColor,
-                                                fontSize = 11.sp,
-                                                fontWeight = FontWeight.Bold
-                                            )
-                                        }
-                                        Spacer(modifier = Modifier.width(8.dp))
-                                        Text(
-                                            text = member.name,
-                                            fontSize = 12.5.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = textPrimary
-                                        )
-                                    }
+                                    SovereignCircularAvatar(
+                                        identifier = member.id,
+                                        initials = member.initials.ifBlank { member.name.take(2).uppercase() },
+                                        localPath = null,
+                                        size = 28.dp,
+                                        fontSize = 10.5.sp,
+                                        containerColor = if (hasCustomBg) member.avatarBg else null,
+                                        textColor = if (hasCustomBg) member.avatarColor else Color.White
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = member.name,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = textPrimary
+                                    )
                                 }
                             }
                         }
                     }
                 }
 
-                // Full-Width Create Group Button
+                Spacer(modifier = Modifier.height(4.dp))
+
+                // Create Group Button
                 Button(
                     onClick = {
                         isCreatingSheetOpen = true
                     },
                     enabled = groupName.trim().isNotBlank(),
-                    shape = RoundedCornerShape(25.dp),
+                    shape = CircleShape,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = primaryTeal,
                         contentColor = Color.White,
-                        disabledContainerColor = Color(0xFFCBD5E1)
+                        disabledContainerColor = Color(0xFFE2E8F0),
+                        disabledContentColor = textMuted
                     ),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(52.dp)
+                        .height(50.dp)
                 ) {
                     Text(
                         text = "Create group",
@@ -539,13 +552,11 @@ fun GroupDetailsScreen(
             }
         }
 
-        // =====================================================================
-        // BOTTOM-TO-UP "CREATING GROUP..." MODAL BOTTOM SHEET
-        // =====================================================================
+        // Creating Group Bottom Sheet
         if (isCreatingSheetOpen) {
             ModalBottomSheet(
-                onDismissRequest = { /* Prevent accidental cancel during crypto derivation */ },
-                containerColor = cardWhite,
+                onDismissRequest = { /* Wait briefly for setup completion */ },
+                containerColor = Color.White,
                 shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
                 dragHandle = {
                     Box(
@@ -561,24 +572,23 @@ fun GroupDetailsScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 22.dp)
-                        .padding(bottom = 36.dp),
+                        .padding(bottom = 32.dp),
                     verticalArrangement = Arrangement.spacedBy(16.dp)
                 ) {
-                    // Header with Spinner & Status
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         if (creationPhase < 4) {
                             CircularProgressIndicator(
-                                modifier = Modifier.size(36.dp),
+                                modifier = Modifier.size(34.dp),
                                 color = primaryTeal,
                                 strokeWidth = 3.dp
                             )
                         } else {
                             Box(
                                 modifier = Modifier
-                                    .size(36.dp)
+                                    .size(34.dp)
                                     .clip(CircleShape)
                                     .background(Color(0xFF059669)),
                                 contentAlignment = Alignment.Center
@@ -587,7 +597,7 @@ fun GroupDetailsScreen(
                                     imageVector = Icons.Default.Check,
                                     contentDescription = "Ready",
                                     tint = Color.White,
-                                    modifier = Modifier.size(20.dp)
+                                    modifier = Modifier.size(18.dp)
                                 )
                             }
                         }
@@ -596,54 +606,50 @@ fun GroupDetailsScreen(
 
                         Column {
                             Text(
-                                text = if (creationPhase < 4) "Creating group..." else "Group Ready!",
+                                text = if (creationPhase < 4) "Creating group..." else "Group created",
                                 fontSize = 17.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = textPrimary
                             )
                             Text(
-                                text = "Setting up group",
-                                fontSize = 12.sp,
-                                color = textSecondary
+                                text = groupName.trim(),
+                                fontSize = 13.sp,
+                                color = textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
 
-                    // 3-Phase Step Progression Card
-                    Surface(
-                        color = Color(0xFFF8FAFC),
-                        shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(1.dp, borderLight),
-                        modifier = Modifier.fillMaxWidth()
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(surfaceMuted)
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            PhaseStepItem(
-                                stepNumber = 1,
-                                label = "Deriving group encryption keys...",
-                                isCurrent = creationPhase == 1,
-                                isDone = creationPhase > 1,
-                                primaryTeal = primaryTeal
-                            )
-                            PhaseStepItem(
-                                stepNumber = 2,
-                                label = "Sharing encrypted keys with members...",
-                                isCurrent = creationPhase == 2,
-                                isDone = creationPhase > 2,
-                                primaryTeal = primaryTeal
-                            )
-                            PhaseStepItem(
-                                stepNumber = 3,
-                                label = "Setting up sovereign blind rendezvous...",
-                                isCurrent = creationPhase == 3,
-                                isDone = creationPhase > 3,
-                                primaryTeal = primaryTeal
-                            )
-                        }
+                        PhaseStepItem(
+                            stepNumber = 1,
+                            label = "Creating group",
+                            isCurrent = creationPhase == 1,
+                            isDone = creationPhase > 1,
+                            primaryTeal = primaryTeal
+                        )
+                        PhaseStepItem(
+                            stepNumber = 2,
+                            label = "Adding ${formatMemberCount(selectedMembers.size)}",
+                            isCurrent = creationPhase == 2,
+                            isDone = creationPhase > 2,
+                            primaryTeal = primaryTeal
+                        )
+                        PhaseStepItem(
+                            stepNumber = 3,
+                            label = "Setting up chat",
+                            isCurrent = creationPhase == 3,
+                            isDone = creationPhase > 3,
+                            primaryTeal = primaryTeal
+                        )
                     }
                 }
             }
@@ -671,7 +677,7 @@ fun GroupDetailsScreen(
 
         AvatarScrubPreviewSheet(
             isOpen = showScrubPreviewSheet,
-            title = "Group Icon Ready",
+            title = "Group photo",
             cleanBytes = pendingPreviewBytes,
             outputMimeType = pendingPreviewMime,
             privacyShieldMode = false,
@@ -805,7 +811,7 @@ fun GroupInfoModal(
     groupName: String,
     groupInitials: String = "",
     groupAvatarLocalPath: String? = null,
-    groupDescription: String = "Official group for sovereign coordination and secure project updates.",
+    groupDescription: String = "",
     members: List<GroupMemberItem> = emptyList(),
     onAddMemberClick: () -> Unit = {},
     onOpenGroupSettings: () -> Unit = {},
@@ -897,34 +903,33 @@ fun GroupInfoModal(
 
         // WhatsApp / Sovereign Clean Color Palette
         val primaryTeal = Color(0xFF1E758C)
-        val primaryTealLight = Color(0xFF2B8EA6)
-        val cardWhite = Color(0xFFFFFFFF)
-        val bgCanvas = Color(0xFFF8FAFC)
+        val tealSoft = Color(0xFFE6F4F8)
+        val amberAccent = Color(0xFFD97706)
+        val amberSoft = Color(0xFFFFFBEB)
+        val surfaceMuted = Color(0xFFF4F7F9)
+        val dividerSubtle = Color(0xFFF1F5F9)
         val textPrimary = Color(0xFF0F172A)
         val textSecondary = Color(0xFF64748B)
-        val borderLight = Color(0xFFE2E8F0)
+        val textMuted = Color(0xFF94A3B8)
         val dangerRed = Color(0xFFDC2626)
-
-        val tealGradient = Brush.linearGradient(
-            colors = listOf(primaryTeal, primaryTealLight)
-        )
 
         val displayInitials = groupInitials.ifBlank {
             groupName.take(2).uppercase()
         }
+        val memberCountLabel = formatMemberCount(members.size)
 
         Scaffold(
             topBar = {
                 Surface(
-                    color = cardWhite,
-                    shadowElevation = if (isScrolled) 2.dp else 0.dp,
-                    border = BorderStroke(1.dp, borderLight)
+                    color = Color.White,
+                    shape = RectangleShape,
+                    shadowElevation = if (isScrolled) 2.dp else 0.dp
                 ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .statusBarsPadding()
-                            .heightIn(min = 60.dp)
+                            .heightIn(min = 56.dp)
                             .padding(horizontal = 8.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
@@ -936,12 +941,11 @@ fun GroupInfoModal(
                             IconButton(onClick = onDismiss) {
                                 Icon(
                                     imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                                    contentDescription = "Back to Chat",
+                                    contentDescription = "Back",
                                     tint = textPrimary
                                 )
                             }
 
-                            // Animated Top-Left Icon + Group Name pinned in the same line on scroll
                             AnimatedVisibility(
                                 visible = isScrolled,
                                 enter = fadeIn(tween(180)) + slideInHorizontally(initialOffsetX = { -20 }),
@@ -955,11 +959,9 @@ fun GroupInfoModal(
                                         identifier = groupName,
                                         initials = displayInitials,
                                         localPath = groupAvatarLocalPath,
-                                        size = 38.dp,
-                                        fontSize = 14.sp,
-                                        containerColor = primaryTeal,
-                                        textColor = Color.White,
-                                        fontWeight = FontWeight.Bold
+                                        size = 36.dp,
+                                        fontSize = 13.5.sp,
+                                        fontWeight = FontWeight.SemiBold
                                     )
 
                                     Spacer(modifier = Modifier.width(10.dp))
@@ -974,7 +976,7 @@ fun GroupInfoModal(
                                             overflow = TextOverflow.Ellipsis
                                         )
                                         Text(
-                                            text = "${members.size} members",
+                                            text = memberCountLabel,
                                             fontSize = 11.5.sp,
                                             color = textSecondary
                                         )
@@ -987,20 +989,20 @@ fun GroupInfoModal(
                             IconButton(onClick = { isOverflowMenuOpen = true }) {
                                 Icon(
                                     imageVector = Icons.Default.MoreVert,
-                                    contentDescription = "More Options",
+                                    contentDescription = "More options",
                                     tint = textSecondary
                                 )
                             }
                             DropdownMenu(
                                 expanded = isOverflowMenuOpen,
                                 onDismissRequest = { isOverflowMenuOpen = false },
-                                containerColor = cardWhite
+                                containerColor = Color.White
                             ) {
                                 if (canAddMembers) {
                                     DropdownMenuItem(
-                                        text = { Text("Add member", color = textPrimary, fontSize = 14.sp) },
+                                        text = { Text("Add members", color = textPrimary, fontSize = 14.sp) },
                                         leadingIcon = {
-                                            Icon(Icons.Default.Add, contentDescription = null, tint = primaryTeal)
+                                            Icon(Icons.Default.PersonAdd, contentDescription = null, tint = primaryTeal)
                                         },
                                         onClick = {
                                             isOverflowMenuOpen = false
@@ -1031,7 +1033,7 @@ fun GroupInfoModal(
                                         Icon(
                                             imageVector = if (isMuted) Icons.Default.NotificationsOff else Icons.Default.Notifications,
                                             contentDescription = null,
-                                            tint = if (isMuted) Color(0xFFD97706) else textSecondary
+                                            tint = if (isMuted) amberAccent else textSecondary
                                         )
                                     },
                                     onClick = {
@@ -1042,7 +1044,7 @@ fun GroupInfoModal(
                                 DropdownMenuItem(
                                     text = { Text("Media, links, and docs", color = textPrimary, fontSize = 14.sp) },
                                     leadingIcon = {
-                                        Icon(Icons.Default.PermMedia, contentDescription = null, tint = textSecondary)
+                                        Icon(Icons.Default.PhotoLibrary, contentDescription = null, tint = textSecondary)
                                     },
                                     onClick = {
                                         isOverflowMenuOpen = false
@@ -1059,7 +1061,7 @@ fun GroupInfoModal(
                                         onOpenGroupSettings()
                                     }
                                 )
-                                HorizontalDivider(color = Color(0xFFF1F5F9))
+                                HorizontalDivider(color = dividerSubtle)
                                 DropdownMenuItem(
                                     text = { Text("Leave group", color = dangerRed, fontSize = 14.sp, fontWeight = FontWeight.Medium) },
                                     leadingIcon = {
@@ -1075,524 +1077,291 @@ fun GroupInfoModal(
                     }
                 }
             },
-            containerColor = bgCanvas
+            containerColor = Color.White
         ) { paddingValues ->
             LazyColumn(
                 state = listState,
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(paddingValues),
-                contentPadding = PaddingValues(bottom = 60.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                    .padding(paddingValues)
+                    .navigationBarsPadding(),
+                contentPadding = PaddingValues(bottom = 40.dp)
             ) {
-                // 1. Center Hero Avatar Box (Smoothly scrolls & hides under sticky top bar)
+                // 1. Center Hero Header (Cardless white layout matching Contact Info)
                 item {
-                    Surface(
-                        color = cardWhite,
-                        modifier = Modifier.fillMaxWidth(),
-                        border = BorderStroke(1.dp, borderLight)
-                    ) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            modifier = Modifier.padding(vertical = 24.dp, horizontal = 20.dp)
-                        ) {
-                            val heroSize = metrics.profileAvatarSize
-                            Box(
-                                modifier = Modifier.let { base ->
-                                    if (canEditGroupAvatar) {
-                                        base.clickable { showIconSourceSheet = true }
-                                    } else {
-                                        base
-                                    }
-                                },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                SovereignCircularAvatar(
-                                    identifier = groupName,
-                                    initials = displayInitials,
-                                    localPath = groupAvatarLocalPath,
-                                    size = heroSize,
-                                    fontSize = metrics.clampedSp(34f),
-                                    containerColor = primaryTeal,
-                                    textColor = Color.White,
-                                    fontWeight = FontWeight.Bold
-                                )
-                                if (canEditGroupAvatar) {
-                                    Box(
-                                        modifier = Modifier
-                                            .align(Alignment.BottomEnd)
-                                            .size(28.dp)
-                                            .clip(CircleShape)
-                                            .background(textPrimary)
-                                            .border(2.dp, Color.White, CircleShape),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.CameraAlt,
-                                            contentDescription = "Edit circular group icon",
-                                            tint = Color.White,
-                                            modifier = Modifier.size(14.dp)
-                                        )
-                                    }
-                                }
-                            }
-
-                            Spacer(modifier = Modifier.height(14.dp))
-
-                            Text(
-                                text = groupName,
-                                fontSize = 20.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = textPrimary
-                            )
-
-                            Spacer(modifier = Modifier.height(3.dp))
-
-                            Text(
-                                text = "${members.size} members",
-                                fontSize = 13.sp,
-                                color = textSecondary
-                            )
-                        }
-                    }
-                }
-
-                // 2. Clean Group Description Card
-                item {
-                    Surface(
-                        color = cardWhite,
-                        modifier = Modifier.fillMaxWidth(),
-                        border = BorderStroke(1.dp, borderLight)
-                    ) {
-                        Column(modifier = Modifier.padding(16.dp)) {
-                            Text(
-                                text = "Description",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = textSecondary
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = groupDescription,
-                                fontSize = 14.sp,
-                                color = textPrimary,
-                                lineHeight = 20.sp
-                            )
-                        }
-                    }
-                }
-
-                // 3. Media, Links & Docs Card
-                item {
-                    Surface(
-                        color = cardWhite,
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { onOpenMediaLinks() },
-                        border = BorderStroke(1.dp, borderLight)
+                            .padding(
+                                top = 8.dp,
+                                bottom = 22.dp,
+                                start = metrics.screenPaddingH,
+                                end = metrics.screenPaddingH
+                            )
+                    ) {
+                        val heroSize = metrics.profileAvatarSize
+                        Box(
+                            modifier = Modifier.let { base ->
+                                if (canEditGroupAvatar) {
+                                    base.clickable { showIconSourceSheet = true }
+                                } else {
+                                    base
+                                }
+                            },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            SovereignCircularAvatar(
+                                identifier = groupName,
+                                initials = displayInitials,
+                                localPath = groupAvatarLocalPath,
+                                size = heroSize,
+                                fontSize = metrics.clampedSp(34f),
+                                fontWeight = FontWeight.Bold
+                            )
+                            if (canEditGroupAvatar) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomEnd)
+                                        .size(30.dp)
+                                        .clip(CircleShape)
+                                        .background(textPrimary)
+                                        .border(2.dp, Color.White, CircleShape),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.CameraAlt,
+                                        contentDescription = "Edit group photo",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(14.dp))
+
+                        Text(
+                            text = groupName,
+                            fontSize = 22.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = textPrimary,
+                            textAlign = TextAlign.Center,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+
+                        Spacer(modifier = Modifier.height(4.dp))
+
+                        Text(
+                            text = "Group • $memberCountLabel",
+                            fontSize = 13.5.sp,
+                            color = textSecondary
+                        )
+
+                        Spacer(modifier = Modifier.height(18.dp))
+
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            if (canAddMembers) {
+                                GroupQuickActionButton(
+                                    icon = Icons.Default.PersonAdd,
+                                    label = "Add",
+                                    iconBg = tealSoft,
+                                    iconTint = primaryTeal,
+                                    textColor = textPrimary,
+                                    onClick = onAddMemberClick
+                                )
+                            }
+                            GroupQuickActionButton(
+                                icon = Icons.Default.Search,
+                                label = "Search",
+                                iconBg = tealSoft,
+                                iconTint = primaryTeal,
+                                textColor = textPrimary,
+                                onClick = {
+                                    searchQuery = ""
+                                    isSearchSheetOpen = true
+                                }
+                            )
+                            GroupQuickActionButton(
+                                icon = if (isMuted) Icons.Default.NotificationsOff else Icons.Default.Notifications,
+                                label = if (isMuted) "Muted" else "Mute",
+                                iconBg = if (isMuted) amberSoft else tealSoft,
+                                iconTint = if (isMuted) amberAccent else primaryTeal,
+                                textColor = textPrimary,
+                                onClick = onOpenGroupNotifications
+                            )
+                            GroupQuickActionButton(
+                                icon = Icons.Default.PhotoLibrary,
+                                label = "Media",
+                                iconBg = tealSoft,
+                                iconTint = primaryTeal,
+                                textColor = textPrimary,
+                                onClick = onOpenMediaLinks
+                            )
+                        }
+                    }
+                    HorizontalDivider(color = dividerSubtle)
+                }
+
+                // 2. Optional Group Description (Shown only when description exists)
+                if (groupDescription.trim().isNotEmpty()) {
+                    item {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = metrics.screenPaddingH, vertical = 16.dp)
+                        ) {
+                            Text(
+                                text = "ABOUT",
+                                color = textSecondary,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 0.8.sp
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = groupDescription.trim(),
+                                fontSize = 14.5.sp,
+                                color = textPrimary,
+                                lineHeight = 21.sp
+                            )
+                        }
+                        HorizontalDivider(color = dividerSubtle)
+                    }
+                }
+
+                // 3. Seamless Group Actions & Settings
+                item {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 14.dp, bottom = 6.dp)
+                    ) {
+                        Text(
+                            text = "MEDIA & SETTINGS",
+                            color = textSecondary,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.8.sp,
+                            modifier = Modifier.padding(horizontal = metrics.screenPaddingH, vertical = 4.dp)
+                        )
+
+                        GroupSeamlessActionRow(
+                            icon = Icons.Default.PhotoLibrary,
+                            iconTint = textSecondary,
+                            title = "Media, links, and docs",
+                            subtitle = "Shared photos, files, and links",
+                            textPrimary = textPrimary,
+                            textSecondary = textSecondary,
+                            trailingColor = textMuted,
+                            horizontalPadding = metrics.screenPaddingH,
+                            onClick = onOpenMediaLinks
+                        )
+
+                        GroupSeamlessActionRow(
+                            icon = if (isMuted) Icons.Default.NotificationsOff else Icons.Default.Notifications,
+                            iconTint = if (isMuted) amberAccent else textSecondary,
+                            title = "Notifications",
+                            subtitle = if (isMuted) "Muted" else "On",
+                            textPrimary = textPrimary,
+                            textSecondary = if (isMuted) amberAccent else textSecondary,
+                            trailingColor = textMuted,
+                            horizontalPadding = metrics.screenPaddingH,
+                            onClick = onOpenGroupNotifications
+                        )
+
+                        GroupSeamlessActionRow(
+                            icon = Icons.Default.Settings,
+                            iconTint = textSecondary,
+                            title = "Group settings",
+                            subtitle = "Permissions and admins",
+                            textPrimary = textPrimary,
+                            textSecondary = textSecondary,
+                            trailingColor = textMuted,
+                            horizontalPadding = metrics.screenPaddingH,
+                            onClick = onOpenGroupSettings
+                        )
+                    }
+                    HorizontalDivider(color = dividerSubtle)
+                }
+
+                // 4. Members Section (Cardless white list)
+                item {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 14.dp, bottom = 6.dp)
                     ) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(16.dp),
+                                .padding(horizontal = metrics.screenPaddingH, vertical = 6.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "Media, links, and docs",
-                                fontSize = 14.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = textPrimary
+                                text = "MEMBERS · ${members.size}",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 0.8.sp,
+                                color = textSecondary
                             )
-                            Icon(
-                                imageVector = Icons.Default.ChevronRight,
-                                contentDescription = null,
-                                tint = textSecondary,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-                    }
-                }
-
-                // 4. Members Section (Up to 6 members preview + View all members with Search icon)
-                item {
-                    Surface(
-                        color = cardWhite,
-                        modifier = Modifier.fillMaxWidth(),
-                        border = BorderStroke(1.dp, borderLight)
-                    ) {
-                        Column {
-                            // Section Header
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 16.dp, vertical = 14.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
+                            if (members.size > 4) {
                                 Text(
-                                    text = "${members.size} members",
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = textPrimary
-                                )
-                            }
-
-                            HorizontalDivider(color = Color(0xFFF1F5F9))
-
-                            if (canAddMembers) {
-                                // Add Member Row
-                                Row(
+                                    text = "Search",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = primaryTeal,
                                     modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable { onAddMemberClick() }
-                                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(40.dp)
-                                            .clip(CircleShape)
-                                            .background(primaryTeal),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.Add,
-                                            contentDescription = "Add Member",
-                                            tint = Color.White,
-                                            modifier = Modifier.size(20.dp)
-                                        )
-                                    }
-                                    Spacer(modifier = Modifier.width(14.dp))
-                                    Text(
-                                        text = "Add member",
-                                        fontSize = 14.5.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = primaryTeal
-                                    )
-                                }
-
-                                HorizontalDivider(color = Color(0xFFF1F5F9))
-                            }
-
-                            // Render first 6 members
-                            val previewMembers = members.take(6)
-                            previewMembers.forEach { member ->
-                                val removable = canManageMembers && member.role != GroupRole.OWNER && member.id != "self"
-                                val canOpenProfile = member.id != "self" && onMemberProfileClick != null
-                                val isMemberBlocked = isGroupMemberBlocked(member, blockedIdentifiers)
-                                MemberRowItem(
-                                    member = member,
-                                    canRemove = removable,
-                                    canViewProfile = canOpenProfile,
-                                    isBlocked = isMemberBlocked,
-                                    onClick = if (canOpenProfile) {
-                                        { onMemberProfileClick?.invoke(member) }
-                                    } else if (removable) {
-                                        {
-                                            rotateIconOnMemberRemove = !groupAvatarLocalPath.isNullOrBlank()
-                                            memberPendingRemoval = member
-                                        }
-                                    } else null,
-                                    onRemoveClick = if (removable) {
-                                        {
-                                            rotateIconOnMemberRemove = !groupAvatarLocalPath.isNullOrBlank()
-                                            memberPendingRemoval = member
-                                        }
-                                    } else null
-                                )
-                                HorizontalDivider(color = Color(0xFFF8FAFC))
-                            }
-
-                            // View All Members row with integrated Search Icon
-                            if (members.size > 6) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
                                         .clickable {
                                             searchQuery = ""
                                             isSearchSheetOpen = true
                                         }
-                                        .background(Color(0xFFF8FAFC))
-                                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(36.dp)
-                                                .clip(CircleShape)
-                                                .background(Color(0xFFE2E8F0)),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Default.Search,
-                                                contentDescription = "Search Members",
-                                                tint = primaryTeal,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                        }
-
-                                        Spacer(modifier = Modifier.width(12.dp))
-
-                                        Column {
-                                            Text(
-                                                text = "View all members",
-                                                fontSize = 14.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = primaryTeal
-                                            )
-                                            Text(
-                                                text = "Search and view all ${members.size} members",
-                                                fontSize = 11.5.sp,
-                                                color = textSecondary
-                                            )
-                                        }
-                                    }
-
-                                    Icon(
-                                        imageVector = Icons.Default.ChevronRight,
-                                        contentDescription = null,
-                                        tint = textSecondary,
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                }
+                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
                             }
                         }
-                    }
-                }
 
-                // 5. Chat Notifications & Group Settings Buttons
-                item {
-                    Spacer(modifier = Modifier.height(2.dp))
-
-                    Surface(
-                        color = cardWhite,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { onOpenGroupNotifications() },
-                        border = BorderStroke(1.dp, borderLight)
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 14.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
+                        if (canAddMembers) {
                             Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.weight(1f)
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onAddMemberClick() }
+                                    .padding(horizontal = metrics.screenPaddingH, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Box(
                                     modifier = Modifier
-                                        .size(40.dp)
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(if (isMuted) Color(0xFFFFFBEB) else Color(0xFFF1F5F9))
-                                        .border(1.dp, borderLight, RoundedCornerShape(12.dp)),
+                                        .size(42.dp)
+                                        .clip(CircleShape)
+                                        .background(tealSoft),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
-                                        imageVector = if (isMuted) Icons.Default.NotificationsOff else Icons.Default.Notifications,
-                                        contentDescription = "Chat Notifications",
-                                        tint = if (isMuted) Color(0xFFD97706) else textPrimary,
+                                        imageVector = Icons.Default.PersonAdd,
+                                        contentDescription = "Add members",
+                                        tint = primaryTeal,
                                         modifier = Modifier.size(20.dp)
                                     )
                                 }
-
-                                Spacer(modifier = Modifier.width(14.dp))
-
-                                Column {
-                                    Text(
-                                        text = "Mute notifications",
-                                        fontSize = 14.5.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = textPrimary
-                                    )
-                                    Text(
-                                        text = if (isMuted) "Muted • Manage group notifications" else "Manage group alerts & privacy",
-                                        fontSize = 12.sp,
-                                        color = if (isMuted) Color(0xFFD97706) else textSecondary
-                                    )
-                                }
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Text(
+                                    text = "Add members",
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = primaryTeal
+                                )
                             }
-                            Icon(
-                                imageVector = Icons.Default.ChevronRight,
-                                contentDescription = null,
-                                tint = textSecondary,
-                                modifier = Modifier.size(20.dp)
-                            )
                         }
-                    }
 
-                    Spacer(modifier = Modifier.height(8.dp))
-
-                    Surface(
-                        color = cardWhite,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { onOpenGroupSettings() },
-                        border = BorderStroke(1.dp, borderLight)
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 14.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(40.dp)
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(Color(0xFFF1F5F9))
-                                        .border(1.dp, borderLight, RoundedCornerShape(12.dp)),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Settings,
-                                        contentDescription = "Group Settings",
-                                        tint = textPrimary,
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                }
-
-                                Spacer(modifier = Modifier.width(14.dp))
-
-                                Column {
-                                    Text(
-                                        text = "Group settings",
-                                        fontSize = 14.5.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = textPrimary
-                                    )
-                                    Text(
-                                        text = "Edit group permissions and admin controls",
-                                        fontSize = 12.sp,
-                                        color = textSecondary
-                                    )
-                                }
-                            }
-
-                            Icon(
-                                imageVector = Icons.Default.ChevronRight,
-                                contentDescription = null,
-                                tint = textSecondary,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-                    }
-                }
-
-                // 6. Danger Zone: Leave Group Button
-                item {
-                    Surface(
-                        color = cardWhite,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { showLeaveConfirmation = true },
-                        border = BorderStroke(1.dp, borderLight)
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 14.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.ExitToApp,
-                                contentDescription = "Leave Group",
-                                tint = dangerRed,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Text(
-                                text = "Leave group",
-                                fontSize = 14.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = dangerRed
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        // Search All Members Bottom Sheet
-        if (isSearchSheetOpen) {
-            ModalBottomSheet(
-                onDismissRequest = { isSearchSheetOpen = false },
-                containerColor = cardWhite,
-                shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
-            ) {
-                Column(
-                    modifier = Modifier
-                        .align(Alignment.CenterHorizontally)
-                        .then(
-                            app.platform.client.ui.theme.lithoqMaxWidth(
-                                app.platform.client.ui.theme.LithoqMetrics.maxSheetWidth
-                            )
-                        )
-                        .fillMaxHeight(0.85f)
-                        .then(app.platform.client.ui.theme.lithoqSheetInsets())
-                        .padding(horizontal = app.platform.client.ui.theme.LithoqMetrics.modalPaddingH)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "All Members (${members.size})",
-                            fontSize = 17.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = textPrimary
-                        )
-                        IconButton(onClick = { isSearchSheetOpen = false }) {
-                            Icon(
-                                imageVector = Icons.Default.Close,
-                                contentDescription = "Close",
-                                tint = textSecondary
-                            )
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(8.dp))
-
-                    OutlinedTextField(
-                        value = searchQuery,
-                        onValueChange = { searchQuery = it },
-                        modifier = Modifier.fillMaxWidth(),
-                        placeholder = { Text("Search by name or @username...") },
-                        leadingIcon = {
-                            Icon(
-                                imageVector = Icons.Default.Search,
-                                contentDescription = null,
-                                tint = textSecondary
-                            )
-                        },
-                        singleLine = true,
-                        shape = RoundedCornerShape(12.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = primaryTeal,
-                            unfocusedBorderColor = borderLight
-                        )
-                    )
-
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    val filteredMembers = members.filter {
-                        it.name.contains(searchQuery, ignoreCase = true) ||
-                        it.username.contains(searchQuery, ignoreCase = true)
-                    }
-
-                    LazyColumn(modifier = Modifier.fillMaxSize()) {
-                        items(filteredMembers) { member ->
+                        val previewMembers = members.take(6)
+                        previewMembers.forEach { member ->
                             val removable = canManageMembers && member.role != GroupRole.OWNER && member.id != "self"
                             val canOpenProfile = member.id != "self" && onMemberProfileClick != null
                             val isMemberBlocked = isGroupMemberBlocked(member, blockedIdentifiers)
@@ -1601,6 +1370,7 @@ fun GroupInfoModal(
                                 canRemove = removable,
                                 canViewProfile = canOpenProfile,
                                 isBlocked = isMemberBlocked,
+                                horizontalPadding = metrics.screenPaddingH,
                                 onClick = if (canOpenProfile) {
                                     { onMemberProfileClick?.invoke(member) }
                                 } else if (removable) {
@@ -1616,28 +1386,234 @@ fun GroupInfoModal(
                                     }
                                 } else null
                             )
-                            HorizontalDivider(color = Color(0xFFF8FAFC))
+                        }
+
+                        if (members.size > 6) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        searchQuery = ""
+                                        isSearchSheetOpen = true
+                                    }
+                                    .padding(horizontal = metrics.screenPaddingH, vertical = 11.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(42.dp)
+                                            .clip(CircleShape)
+                                            .background(surfaceMuted),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Search,
+                                            contentDescription = "View all members",
+                                            tint = primaryTeal,
+                                            modifier = Modifier.size(19.dp)
+                                        )
+                                    }
+
+                                    Spacer(modifier = Modifier.width(12.dp))
+
+                                    Column {
+                                        Text(
+                                            text = "View all members",
+                                            fontSize = 15.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = primaryTeal
+                                        )
+                                        Text(
+                                            text = "See all ${members.size} people in this group",
+                                            fontSize = 12.sp,
+                                            color = textSecondary
+                                        )
+                                    }
+                                }
+
+                                Icon(
+                                    imageVector = Icons.Default.ChevronRight,
+                                    contentDescription = null,
+                                    tint = textMuted,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+                    HorizontalDivider(color = dividerSubtle)
+                }
+
+                // 5. Leave Group
+                item {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showLeaveConfirmation = true }
+                            .padding(horizontal = metrics.screenPaddingH, vertical = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ExitToApp,
+                            contentDescription = "Leave group",
+                            tint = dangerRed,
+                            modifier = Modifier.size(21.dp)
+                        )
+                        Spacer(modifier = Modifier.width(16.dp))
+                        Text(
+                            text = "Leave group",
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = dangerRed
+                        )
+                    }
+                }
+            }
+        }
+
+        // Search All Members Bottom Sheet
+        if (isSearchSheetOpen) {
+            ModalBottomSheet(
+                onDismissRequest = { isSearchSheetOpen = false },
+                containerColor = Color.White,
+                shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.CenterHorizontally)
+                        .then(
+                            app.platform.client.ui.theme.lithoqMaxWidth(
+                                app.platform.client.ui.theme.LithoqMetrics.maxSheetWidth
+                            )
+                        )
+                        .fillMaxHeight(0.85f)
+                        .then(app.platform.client.ui.theme.lithoqSheetInsets())
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = app.platform.client.ui.theme.LithoqMetrics.modalPaddingH),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Members (${members.size})",
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = textPrimary
+                        )
+                        IconButton(onClick = { isSearchSheetOpen = false }) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "Close",
+                                tint = textSecondary
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(6.dp))
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = app.platform.client.ui.theme.LithoqMetrics.modalPaddingH)
+                            .clip(CircleShape)
+                            .background(surfaceMuted)
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Search,
+                            contentDescription = null,
+                            tint = textMuted,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Box(modifier = Modifier.weight(1f)) {
+                            if (searchQuery.isEmpty()) {
+                                Text(
+                                    text = "Search members",
+                                    color = textMuted,
+                                    fontSize = 14.sp
+                                )
+                            }
+                            BasicTextField(
+                                value = searchQuery,
+                                onValueChange = { searchQuery = it },
+                                singleLine = true,
+                                cursorBrush = SolidColor(primaryTeal),
+                                textStyle = TextStyle(color = textPrimary, fontSize = 14.sp),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                        if (searchQuery.isNotEmpty()) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "Clear search",
+                                tint = textSecondary,
+                                modifier = Modifier
+                                    .size(18.dp)
+                                    .clickable { searchQuery = "" }
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    val filteredMembers = members.filter {
+                        it.name.contains(searchQuery, ignoreCase = true) ||
+                            it.username.contains(searchQuery, ignoreCase = true)
+                    }
+
+                    LazyColumn(modifier = Modifier.fillMaxSize()) {
+                        items(filteredMembers, key = { it.id }) { member ->
+                            val removable = canManageMembers && member.role != GroupRole.OWNER && member.id != "self"
+                            val canOpenProfile = member.id != "self" && onMemberProfileClick != null
+                            val isMemberBlocked = isGroupMemberBlocked(member, blockedIdentifiers)
+                            MemberRowItem(
+                                member = member,
+                                canRemove = removable,
+                                canViewProfile = canOpenProfile,
+                                isBlocked = isMemberBlocked,
+                                horizontalPadding = app.platform.client.ui.theme.LithoqMetrics.modalPaddingH,
+                                onClick = if (canOpenProfile) {
+                                    { onMemberProfileClick?.invoke(member) }
+                                } else if (removable) {
+                                    {
+                                        rotateIconOnMemberRemove = !groupAvatarLocalPath.isNullOrBlank()
+                                        memberPendingRemoval = member
+                                    }
+                                } else null,
+                                onRemoveClick = if (removable) {
+                                    {
+                                        rotateIconOnMemberRemove = !groupAvatarLocalPath.isNullOrBlank()
+                                        memberPendingRemoval = member
+                                    }
+                                } else null
+                            )
+                            HorizontalDivider(color = dividerSubtle)
                         }
                     }
                 }
             }
         }
 
-        // Leave Group Confirmation Sheet (Bottom-to-Up)
+        // Leave Group Confirmation Sheet
         SettingsBottomSheet(
             isOpen = showLeaveConfirmation,
             onDismiss = { showLeaveConfirmation = false },
             title = "Leave group?",
-            subtitle = "\"$groupName\"",
+            subtitle = groupName,
             icon = Icons.AutoMirrored.Filled.ExitToApp,
             iconTint = dangerRed,
-            iconBgColor = Color(0xFFFEF2F2)
+            iconBgColor = dangerSoft
         ) {
             Text(
-                text = "Are you sure you want to leave \"$groupName\"? You will stop receiving messages.",
+                text = "Leave \"$groupName\"? You won't receive new messages from this group.",
                 fontSize = 13.5.sp,
-                color = Color(0xFF64748B),
-                lineHeight = 19.sp
+                color = textSecondary,
+                lineHeight = 20.sp
             )
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1688,7 +1664,7 @@ fun GroupInfoModal(
 
         AvatarScrubPreviewSheet(
             isOpen = showIconPreviewSheet,
-            title = "Group Icon Ready",
+            title = "Group photo",
             cleanBytes = pendingIconBytes,
             outputMimeType = pendingIconMime,
             privacyShieldMode = false,
@@ -1724,35 +1700,34 @@ fun GroupInfoModal(
                 subtitle = removingTarget.username.ifBlank { removingTarget.id },
                 icon = Icons.Default.PersonRemove,
                 iconTint = dangerRed,
-                iconBgColor = Color(0xFFFEF2F2)
+                iconBgColor = dangerSoft
             ) {
                 Text(
-                    text = "Removing this member advances the TreeKEM epoch so future messages cannot be read by them.",
-                    fontSize = 13.sp,
+                    text = "${removingTarget.name} will no longer receive messages or see updates in this group.",
+                    fontSize = 13.5.sp,
                     color = textSecondary,
-                    lineHeight = 18.sp
+                    lineHeight = 19.sp
                 )
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(Color(0xFFF8FAFC))
-                        .border(1.dp, borderLight, RoundedCornerShape(12.dp))
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(surfaceMuted)
                         .clickable { rotateIconOnMemberRemove = !rotateIconOnMemberRemove }
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Rotate Group Icon & Shred Old Key",
-                            fontSize = 13.sp,
+                            text = "Reset group photo key",
+                            fontSize = 13.5.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = textPrimary
                         )
                         Text(
-                            text = "Mint fresh E2EE group avatar key and shred the old vault blob",
-                            fontSize = 11.sp,
+                            text = "Refresh encryption for the group photo after removal",
+                            fontSize = 11.5.sp,
                             color = textSecondary
                         )
                     }
@@ -1797,6 +1772,102 @@ fun GroupInfoModal(
 }
 
 @Composable
+private fun GroupQuickActionButton(
+    icon: ImageVector,
+    label: String,
+    iconBg: Color,
+    iconTint: Color,
+    textColor: Color,
+    onClick: () -> Unit
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(48.dp)
+                .clip(CircleShape)
+                .background(iconBg),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = iconTint,
+                modifier = Modifier.size(21.dp)
+            )
+        }
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = label,
+            color = textColor,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium
+        )
+    }
+}
+
+@Composable
+private fun GroupSeamlessActionRow(
+    icon: ImageVector,
+    iconTint: Color,
+    title: String,
+    subtitle: String,
+    textPrimary: Color,
+    textSecondary: Color,
+    trailingColor: Color,
+    horizontalPadding: androidx.compose.ui.unit.Dp,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = horizontalPadding, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = iconTint,
+            modifier = Modifier.size(21.dp)
+        )
+        Spacer(modifier = Modifier.width(16.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                color = textPrimary,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Medium
+            )
+            if (subtitle.isNotBlank()) {
+                Text(
+                    text = subtitle,
+                    color = textSecondary,
+                    fontSize = 12.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+        Icon(
+            imageVector = Icons.Default.ChevronRight,
+            contentDescription = null,
+            tint = trailingColor,
+            modifier = Modifier.size(18.dp)
+        )
+    }
+}
+
+private fun formatMemberCount(count: Int): String {
+    return if (count == 1) "1 member" else "$count members"
+}
+
+@Composable
 private fun GroupAvatarSourceBottomSheet(
     isOpen: Boolean,
     hasExistingIcon: Boolean,
@@ -1813,13 +1884,13 @@ private fun GroupAvatarSourceBottomSheet(
     SettingsBottomSheet(
         isOpen = true,
         onDismiss = onDismiss,
-        title = "Circular Group Icon",
-        subtitle = "EXIF, GPS & camera metadata are removed before upload",
+        title = "Group photo",
+        subtitle = "Location and camera details are removed automatically",
         icon = Icons.Default.CameraAlt,
         iconTint = primaryTeal,
         iconBgColor = tealSoft
     ) {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1831,16 +1902,16 @@ private fun GroupAvatarSourceBottomSheet(
             ) {
                 Box(
                     modifier = Modifier
-                        .size(38.dp)
-                        .clip(RoundedCornerShape(10.dp))
+                        .size(40.dp)
+                        .clip(CircleShape)
                         .background(tealSoft),
                     contentAlignment = Alignment.Center
                 ) {
-                    Icon(Icons.Default.PhotoLibrary, contentDescription = null, tint = primaryTeal)
+                    Icon(Icons.Default.PhotoLibrary, contentDescription = null, tint = primaryTeal, modifier = Modifier.size(20.dp))
                 }
                 Column {
-                    Text("Choose from Gallery", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                    Text("1:1 circle crop • 524,304 B Sphinx onion upload", fontSize = 11.5.sp, color = Color(0xFF64748B))
+                    Text("Choose from gallery", fontWeight = FontWeight.SemiBold, fontSize = 14.5.sp, color = Color(0xFF0F172A))
+                    Text("Pick an existing photo", fontSize = 12.sp, color = Color(0xFF64748B))
                 }
             }
             Row(
@@ -1854,16 +1925,16 @@ private fun GroupAvatarSourceBottomSheet(
             ) {
                 Box(
                     modifier = Modifier
-                        .size(38.dp)
-                        .clip(RoundedCornerShape(10.dp))
+                        .size(40.dp)
+                        .clip(CircleShape)
                         .background(tealSoft),
                     contentAlignment = Alignment.Center
                 ) {
-                    Icon(Icons.Default.CameraAlt, contentDescription = null, tint = primaryTeal)
+                    Icon(Icons.Default.CameraAlt, contentDescription = null, tint = primaryTeal, modifier = Modifier.size(20.dp))
                 }
                 Column {
-                    Text("Take Photo", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                    Text("Scrubbed cleanly in RAM before upload", fontSize = 11.5.sp, color = Color(0xFF64748B))
+                    Text("Take photo", fontWeight = FontWeight.SemiBold, fontSize = 14.5.sp, color = Color(0xFF0F172A))
+                    Text("Capture a new group photo", fontSize = 12.sp, color = Color(0xFF64748B))
                 }
             }
             if (hasExistingIcon) {
@@ -1878,16 +1949,16 @@ private fun GroupAvatarSourceBottomSheet(
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(38.dp)
-                            .clip(RoundedCornerShape(10.dp))
+                            .size(40.dp)
+                            .clip(CircleShape)
                             .background(Color(0xFFFEF2F2)),
                         contentAlignment = Alignment.Center
                     ) {
-                        Icon(Icons.Default.DeleteForever, contentDescription = null, tint = dangerRed)
+                        Icon(Icons.Default.DeleteForever, contentDescription = null, tint = dangerRed, modifier = Modifier.size(20.dp))
                     }
                     Column {
-                        Text("Remove & Shred Group Icon", fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = dangerRed)
-                        Text("Destroys vault blob & clears members' icon caches", fontSize = 11.5.sp, color = Color(0xFF64748B))
+                        Text("Remove photo", fontWeight = FontWeight.SemiBold, fontSize = 14.5.sp, color = dangerRed)
+                        Text("Revert to group initials", fontSize = 12.sp, color = Color(0xFF64748B))
                     }
                 }
             }
@@ -1912,14 +1983,16 @@ private fun MemberRowItem(
     canRemove: Boolean = false,
     canViewProfile: Boolean = false,
     isBlocked: Boolean = false,
+    horizontalPadding: androidx.compose.ui.unit.Dp = 20.dp,
     onClick: (() -> Unit)? = null,
     onRemoveClick: (() -> Unit)? = null
 ) {
+    val hasCustomBg = member.avatarBg != Color(0xFFE2E8F0)
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .let { if (onClick != null) it.clickable(onClick = onClick) else it }
-            .padding(horizontal = 16.dp, vertical = 10.dp),
+            .padding(horizontal = horizontalPadding, vertical = 10.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -1927,27 +2000,32 @@ private fun MemberRowItem(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.weight(1f)
         ) {
-            Box(
-                modifier = Modifier
-                    .size(42.dp)
-                    .clip(CircleShape)
-                    .background(if (isBlocked) Color(0xFFF1F5F9) else member.avatarBg),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = member.initials.ifBlank { member.name.take(2).uppercase() },
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 14.sp,
-                    color = if (isBlocked) Color(0xFF64748B) else member.avatarColor
-                )
-            }
+            SovereignCircularAvatar(
+                identifier = member.id,
+                initials = member.initials.ifBlank { member.name.take(2).uppercase() },
+                localPath = null,
+                size = 42.dp,
+                fontSize = 14.sp,
+                isHidden = isBlocked,
+                containerColor = when {
+                    isBlocked -> Color(0xFFF1F5F9)
+                    hasCustomBg -> member.avatarBg
+                    else -> null
+                },
+                textColor = when {
+                    isBlocked -> Color(0xFF64748B)
+                    hasCustomBg -> member.avatarColor
+                    else -> Color.White
+                },
+                fontWeight = FontWeight.Bold
+            )
 
             Spacer(modifier = Modifier.width(12.dp))
 
             Column {
                 Text(
                     text = member.name,
-                    fontSize = 14.5.sp,
+                    fontSize = 15.sp,
                     fontWeight = FontWeight.Medium,
                     color = Color(0xFF0F172A),
                     maxLines = 1,
@@ -1963,25 +2041,19 @@ private fun MemberRowItem(
             }
         }
 
-        // Subtle unhighlighted role tag + blocked chip when applicable
-        val tagBorderColor = Color(0xFFCBD5E1)
-        val tagBg = Color(0xFFF8FAFC)
-        val tagTextColor = Color(0xFF64748B)
-
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             if (isBlocked) {
                 Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = Color(0xFFFEF2F2),
-                    border = BorderStroke(0.6.dp, Color(0xFFFECACA))
+                    shape = CircleShape,
+                    color = Color(0xFFFEF2F2)
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(3.dp),
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Default.Block,
@@ -1991,45 +2063,40 @@ private fun MemberRowItem(
                         )
                         Text(
                             text = "Blocked",
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
                             color = Color(0xFFDC2626)
                         )
                     }
                 }
             }
-            Surface(
-                shape = RoundedCornerShape(6.dp),
-                color = tagBg,
-                border = BorderStroke(1.dp, tagBorderColor)
-            ) {
-                Text(
-                    text = when (member.role) {
-                        GroupRole.OWNER -> "Owner"
-                        GroupRole.ADMIN -> "Admin"
-                        GroupRole.MEMBER -> "Member"
-                    },
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = tagTextColor,
-                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                )
+            if (member.role != GroupRole.MEMBER) {
+                Surface(
+                    shape = CircleShape,
+                    color = if (member.role == GroupRole.OWNER) Color(0xFFE6F4F8) else Color(0xFFF1F5F9)
+                ) {
+                    Text(
+                        text = if (member.role == GroupRole.OWNER) "Owner" else "Admin",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (member.role == GroupRole.OWNER) Color(0xFF1E758C) else Color(0xFF64748B),
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
             }
             if (canRemove) {
-                Spacer(modifier = Modifier.width(6.dp))
                 IconButton(
                     onClick = { (onRemoveClick ?: onClick)?.invoke() },
                     modifier = Modifier.size(30.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Default.PersonRemove,
-                        contentDescription = "Manage or remove member",
+                        contentDescription = "Remove member",
                         tint = Color(0xFFDC2626),
                         modifier = Modifier.size(16.dp)
                     )
                 }
             } else if (canViewProfile) {
-                Spacer(modifier = Modifier.width(6.dp))
                 Icon(
                     imageVector = Icons.Default.ChevronRight,
                     contentDescription = "View profile",
@@ -2058,6 +2125,7 @@ fun GroupInfoModalPreview() {
         isOpen = true,
         onDismiss = {},
         groupName = "Engineering Core",
+        groupDescription = "Release planning and sprint updates.",
         members = sampleMembers
     )
 }

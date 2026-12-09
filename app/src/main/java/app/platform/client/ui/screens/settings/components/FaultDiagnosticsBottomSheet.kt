@@ -62,69 +62,54 @@ fun CorrelatedFaultBottomSheet(
         headerBadgeBg = accentBg,
         headerBadgeTextColor = accentColor
     ) {
-        Surface(
+        Column(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(12.dp),
-            color = accentBg,
-            border = BorderStroke(1.dp, accentColor.copy(alpha = 0.3f))
+            verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            Column(
-                modifier = Modifier.padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                Text(
-                    text = "CORRELATION REFERENCE",
-                    fontSize = 10.5.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = accentColor,
-                    letterSpacing = 0.6.sp
-                )
-                Text(
-                    text = "${active.faultId} • corr=${active.correlationId}",
-                    fontSize = 12.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    color = textPrimary
-                )
-                val targetSummary = buildString {
-                    append(GlobalFaultHandler.formatTimestamp(active.timestampMs))
-                    active.endpointOrComponent?.let { append(" • $it") }
-                    active.httpStatus?.let { append(" (HTTP $it)") }
-                }
-                Text(
-                    text = targetSummary,
-                    fontSize = 11.5.sp,
-                    color = textSecondary
-                )
+            Text(
+                text = "CORRELATION REFERENCE",
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.Bold,
+                color = accentColor,
+                letterSpacing = 0.6.sp
+            )
+            Text(
+                text = "${active.faultId} • corr=${active.correlationId}",
+                fontSize = 12.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                color = textPrimary
+            )
+            val targetSummary = buildString {
+                append(GlobalFaultHandler.formatTimestamp(active.timestampMs))
+                active.endpointOrComponent?.let { append(" • $it") }
+                active.httpStatus?.let { append(" (HTTP $it)") }
             }
+            Text(
+                text = targetSummary,
+                fontSize = 11.5.sp,
+                color = textSecondary
+            )
         }
 
-        Surface(
+        Column(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(12.dp),
-            color = Color(0xFFF8FAFC),
-            border = BorderStroke(1.dp, borderLight)
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Column(
-                modifier = Modifier.padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
+            Text(
+                text = active.message,
+                fontSize = 13.sp,
+                color = textPrimary,
+                lineHeight = 18.sp
+            )
+            active.stackPreview?.let { stack ->
                 Text(
-                    text = active.message,
-                    fontSize = 13.sp,
-                    color = textPrimary,
-                    lineHeight = 18.sp
+                    text = stack,
+                    fontSize = 10.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = textSecondary,
+                    lineHeight = 15.sp
                 )
-                active.stackPreview?.let { stack ->
-                    HorizontalDivider(color = borderLight)
-                    Text(
-                        text = stack,
-                        fontSize = 10.5.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = textSecondary,
-                        lineHeight = 15.sp
-                    )
-                }
             }
         }
 
@@ -216,30 +201,25 @@ fun FaultDiagnosticsBottomSheet(
         }
     ) {
         if (faults.isEmpty()) {
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp),
-                color = emeraldBg,
-                border = BorderStroke(1.dp, emeraldActive.copy(alpha = 0.3f))
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                Column(
-                    modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Text(
-                        text = "ALL SUBSYSTEMS HEALTHY",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = emeraldActive,
-                        letterSpacing = 0.6.sp
-                    )
-                    Text(
-                        text = "No uncaught exceptions, background prekey sync errors, or server HTTP 5xx faults have been recorded.",
-                        fontSize = 12.5.sp,
-                        color = textPrimary,
-                        lineHeight = 17.sp
-                    )
-                }
+                Text(
+                    text = "ALL SUBSYSTEMS HEALTHY",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = emeraldActive,
+                    letterSpacing = 0.6.sp
+                )
+                Text(
+                    text = "No uncaught exceptions, background prekey sync errors, or server HTTP 5xx faults have been recorded.",
+                    fontSize = 12.5.sp,
+                    color = textPrimary,
+                    lineHeight = 17.sp
+                )
             }
         } else {
             faults.forEach { item ->
@@ -251,84 +231,79 @@ fun FaultDiagnosticsBottomSheet(
                     FaultSeverity.CRITICAL, FaultSeverity.ERROR -> crimsonBg
                     FaultSeverity.WARNING -> amberBg
                 }
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(14.dp),
-                    color = Color(0xFFF8FAFC),
-                    border = BorderStroke(1.dp, borderLight)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
-                    Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                        Surface(
+                            modifier = Modifier.weight(1f, fill = false),
+                            color = badgeBg,
+                            shape = RoundedCornerShape(8.dp)
                         ) {
-                            Surface(
-                                modifier = Modifier.weight(1f, fill = false),
-                                color = badgeBg,
-                                shape = RoundedCornerShape(8.dp)
-                            ) {
-                                Text(
-                                    text = "${item.severity.label} • ${item.source.label}",
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                                    fontSize = 10.5.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = badgeColor,
-                                    maxLines = 1,
-                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
-                                )
-                            }
-                            Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = GlobalFaultHandler.formatTimestamp(item.timestampMs),
-                                fontSize = 11.sp,
-                                color = textSecondary,
-                                maxLines = 1
+                                text = "${item.severity.label} • ${item.source.label}",
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = badgeColor,
+                                maxLines = 1,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                             )
                         }
-
+                        Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = item.title,
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = textPrimary
-                        )
-
-                        Text(
-                            text = item.message,
-                            fontSize = 12.sp,
+                            text = GlobalFaultHandler.formatTimestamp(item.timestampMs),
+                            fontSize = 11.sp,
                             color = textSecondary,
-                            lineHeight = 16.sp
+                            maxLines = 1
                         )
+                    }
 
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                    Text(
+                        text = item.title,
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = textPrimary
+                    )
+
+                    Text(
+                        text = item.message,
+                        fontSize = 12.sp,
+                        color = textSecondary,
+                        lineHeight = 16.sp
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "${item.faultId} • ${item.correlationId.take(18)}",
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = primaryTeal,
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(
+                            onClick = {
+                                clipboardManager.setText(
+                                    AnnotatedString(GlobalFaultHandler.buildCopyableDiagnosticReport(item))
+                                )
+                                Toast.makeText(context, "Copied ${item.faultId}", Toast.LENGTH_SHORT).show()
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                         ) {
-                            Text(
-                                text = "${item.faultId} • ${item.correlationId.take(18)}",
-                                fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace,
-                                color = primaryTeal,
-                                maxLines = 1,
-                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
-                            TextButton(
-                                onClick = {
-                                    clipboardManager.setText(
-                                        AnnotatedString(GlobalFaultHandler.buildCopyableDiagnosticReport(item))
-                                    )
-                                    Toast.makeText(context, "Copied ${item.faultId}", Toast.LENGTH_SHORT).show()
-                                },
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                            ) {
-                                Text("Copy", color = primaryTeal, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
-                            }
+                            Text("Copy", color = primaryTeal, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
                         }
                     }
                 }

@@ -29,7 +29,7 @@ class LithoqDatabase private constructor(
 
     companion object {
         const val DATABASE_NAME = "lithoq_sovereign_identity.db"
-        const val DATABASE_VERSION = 10
+        const val DATABASE_VERSION = 12
 
         @Volatile
         private var instance: LithoqDatabase? = null
@@ -357,6 +357,8 @@ class LithoqDatabase private constructor(
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_groups_active ON groups (is_archived, updated_at);")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_group_receipts_msg ON group_message_receipts (message_id);")
         applyAvatarAndTrustSchemaV8(db)
+        applyCallLogsSchemaV11(db)
+        applyCallWakeupTokensSchemaV12(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -519,6 +521,52 @@ class LithoqDatabase private constructor(
         if (oldVersion < 10) {
             try { db.execSQL("ALTER TABLE messages ADD COLUMN sender_username TEXT;") } catch (_: Exception) {}
         }
+        if (oldVersion < 11) {
+            applyCallLogsSchemaV11(db)
+        }
+        if (oldVersion < 12) {
+            applyCallWakeupTokensSchemaV12(db)
+        }
+    }
+
+    private fun applyCallWakeupTokensSchemaV12(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS peer_call_wakeup_tokens (
+                peer_account_id TEXT NOT NULL,
+                device_tag TEXT NOT NULL,
+                wakeup_token TEXT NOT NULL,
+                issued_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (peer_account_id, device_tag)
+            );
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_peer_call_wakeup_peer ON peer_call_wakeup_tokens (peer_account_id, updated_at DESC);")
+    }
+
+    private fun applyCallLogsSchemaV11(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS call_logs (
+                call_id TEXT PRIMARY KEY NOT NULL,
+                peer_key TEXT NOT NULL,
+                peer_account_id TEXT,
+                peer_display_name TEXT NOT NULL,
+                peer_username TEXT,
+                direction TEXT NOT NULL,
+                is_video INTEGER NOT NULL DEFAULT 0,
+                outcome TEXT NOT NULL,
+                started_at INTEGER NOT NULL,
+                connected_at INTEGER,
+                ended_at INTEGER NOT NULL,
+                duration_seconds INTEGER NOT NULL DEFAULT 0
+            );
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_call_logs_started ON call_logs (started_at DESC);")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_call_logs_peer ON call_logs (peer_key, started_at DESC);")
     }
 
     private fun applyAvatarAndTrustSchemaV8(db: SQLiteDatabase) {

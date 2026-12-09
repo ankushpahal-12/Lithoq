@@ -1,0 +1,3 @@
+package = app.platform.shared.crypto.ffi
+headers = lithoq_crypto_core.h
+headerFilter = lithoq_crypto_core.h

@@ -1,8 +1,6 @@
 package app.platform.client.ui.screens.chat.settings
 
 import androidx.compose.animation.*
-import androidx.compose.animation.core.tween
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -20,13 +18,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.platform.client.core.database.dao.GroupPolicyRecord
+import app.platform.client.ui.screens.chat.components.SovereignCircularAvatar
 import app.platform.client.ui.screens.chat.components.group.GroupMemberItem
 import app.platform.client.ui.screens.chat.components.group.GroupRole
 import app.platform.client.ui.theme.LithoqMetrics
@@ -39,6 +40,7 @@ fun GroupSettingsScreen(
     onDismiss: () -> Unit,
     groupName: String,
     groupInitials: String = "",
+    groupAvatarLocalPath: String? = null,
     members: List<GroupMemberItem> = emptyList(),
     policies: GroupPolicyRecord = GroupPolicyRecord(groupId = ""),
     onUpdatePolicies: (GroupPolicyRecord) -> Unit = {},
@@ -51,11 +53,11 @@ fun GroupSettingsScreen(
     ) {
         val metrics = LithoqMetrics
         val primaryTeal = Color(0xFF1E758C)
-        val cardWhite = Color(0xFFFFFFFF)
-        val bgCanvas = Color(0xFFF8FAFC)
+        val tealSoft = Color(0xFFE6F4F8)
+        val dividerSubtle = Color(0xFFF1F5F9)
         val textPrimary = Color(0xFF0F172A)
         val textSecondary = Color(0xFF64748B)
-        val borderLight = Color(0xFFE2E8F0)
+        val textMuted = Color(0xFF94A3B8)
 
         val displayInitials = groupInitials.ifBlank {
             groupName.take(2).uppercase()
@@ -88,86 +90,81 @@ fun GroupSettingsScreen(
         Scaffold(
             topBar = {
                 Surface(
-                    color = cardWhite,
-                    shadowElevation = 1.dp,
-                    border = BorderStroke(1.dp, borderLight)
+                    color = Color.White,
+                    shape = RectangleShape,
+                    shadowElevation = 0.dp
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .statusBarsPadding()
-                            .heightIn(min = 60.dp)
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        IconButton(onClick = onDismiss) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                                contentDescription = "Back",
-                                tint = textPrimary
-                            )
-                        }
-
-                        Spacer(modifier = Modifier.width(4.dp))
-
-                        // Corner Profile: Group photo on left, group name in front of photo
-                        Box(
+                    Column {
+                        Row(
                             modifier = Modifier
-                                .size(40.dp)
-                                .clip(CircleShape)
-                                .background(primaryTeal),
-                            contentAlignment = Alignment.Center
+                                .fillMaxWidth()
+                                .statusBarsPadding()
+                                .heightIn(min = 56.dp)
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(
-                                text = displayInitials,
-                                color = Color.White,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 15.sp
-                            )
-                        }
+                            IconButton(onClick = onDismiss) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                    contentDescription = "Back",
+                                    tint = textPrimary
+                                )
+                            }
 
-                        Spacer(modifier = Modifier.width(12.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
 
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = groupName,
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = textPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                            SovereignCircularAvatar(
+                                identifier = groupName,
+                                initials = displayInitials,
+                                localPath = groupAvatarLocalPath,
+                                size = 36.dp,
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.SemiBold
                             )
-                            Text(
-                                text = "Group settings",
-                                fontSize = 12.sp,
-                                color = textSecondary
-                            )
+
+                            Spacer(modifier = Modifier.width(12.dp))
+
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = groupName,
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "Group settings",
+                                    fontSize = 12.sp,
+                                    color = textSecondary
+                                )
+                            }
                         }
+                        HorizontalDivider(color = dividerSubtle)
                     }
                 }
             },
-            containerColor = bgCanvas
+            containerColor = Color.White
         ) { paddingValues ->
             LazyColumn(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(paddingValues),
-                contentPadding = PaddingValues(vertical = 12.dp, horizontal = 0.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
+                    .padding(paddingValues)
+                    .navigationBarsPadding(),
+                contentPadding = PaddingValues(top = 8.dp, bottom = 32.dp)
             ) {
                 // SECTION 1: Joining the group
                 item {
                     SettingsCategoryBlock(
-                        title = "Joining the group",
-                        primaryTeal = primaryTeal,
-                        cardWhite = cardWhite,
-                        borderLight = borderLight
+                        title = "JOINING THE GROUP",
+                        headerColor = textSecondary,
+                        horizontalPadding = metrics.screenPaddingH
                     ) {
-                        // 1. Add new member (Icon in front, Clean, No subtext)
                         SettingActionRow(
                             icon = Icons.Default.PersonAdd,
-                            title = "Add new member",
+                            title = "Add members",
                             value = addMemberOption,
+                            horizontalPadding = metrics.screenPaddingH,
                             onClick = {
                                 val next = if (addMemberOption == "All members") "Only admins" else "All members"
                                 addMemberOption = next
@@ -175,9 +172,6 @@ fun GroupSettingsScreen(
                             }
                         )
 
-                        HorizontalDivider(color = Color(0xFFF1F5F9))
-
-                        // 2. Require Admin approval (Icon in front, Clean, Switch toggle)
                         val toggleApproval = {
                             val next = !requireAdminApproval
                             requireAdminApproval = next
@@ -188,7 +182,7 @@ fun GroupSettingsScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clickable { toggleApproval() }
-                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                                .padding(horizontal = metrics.screenPaddingH, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
@@ -196,12 +190,17 @@ fun GroupSettingsScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 modifier = Modifier.weight(1f)
                             ) {
-                                SettingIconBox(icon = Icons.Default.Security, primaryTeal = primaryTeal)
-                                Spacer(modifier = Modifier.width(12.dp))
+                                Icon(
+                                    imageVector = Icons.Default.Security,
+                                    contentDescription = null,
+                                    tint = textSecondary,
+                                    modifier = Modifier.size(21.dp)
+                                )
+                                Spacer(modifier = Modifier.width(16.dp))
                                 Text(
-                                    text = "Require admin approval",
-                                    fontSize = 14.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
+                                    text = "Approve new members",
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Medium,
                                     color = textPrimary
                                 )
                             }
@@ -218,21 +217,21 @@ fun GroupSettingsScreen(
                             )
                         }
                     }
+                    HorizontalDivider(color = dividerSubtle)
                 }
 
                 // SECTION 2: Messaging
                 item {
                     SettingsCategoryBlock(
-                        title = "Messaging",
-                        primaryTeal = primaryTeal,
-                        cardWhite = cardWhite,
-                        borderLight = borderLight
+                        title = "MESSAGING",
+                        headerColor = textSecondary,
+                        horizontalPadding = metrics.screenPaddingH
                     ) {
-                        // 1. Send new messages (Icon in front, Clean, Selector)
                         SettingActionRow(
                             icon = Icons.Default.Chat,
-                            title = "Send new messages",
+                            title = "Send messages",
                             value = sendMessagesOption,
+                            horizontalPadding = metrics.screenPaddingH,
                             onClick = {
                                 val next = if (sendMessagesOption == "All members") "Only admins" else "All members"
                                 sendMessagesOption = next
@@ -240,14 +239,12 @@ fun GroupSettingsScreen(
                             }
                         )
 
-                        HorizontalDivider(color = Color(0xFFF1F5F9))
-
-                        // 2. Send Everyone History (Icon in front, Selector, NO toggle)
                         val historyOptions = listOf("Only admins & owner", "Only admins", "All members")
                         SettingActionRow(
                             icon = Icons.Default.History,
-                            title = "Send everyone history",
+                            title = "Share message history",
                             value = sendHistoryOption,
+                            horizontalPadding = metrics.screenPaddingH,
                             onClick = {
                                 val nextIndex = (historyOptions.indexOf(sendHistoryOption) + 1) % historyOptions.size
                                 val next = historyOptions[nextIndex]
@@ -256,21 +253,21 @@ fun GroupSettingsScreen(
                             }
                         )
                     }
+                    HorizontalDivider(color = dividerSubtle)
                 }
 
                 // SECTION 3: Managing the group
                 item {
                     SettingsCategoryBlock(
-                        title = "Managing the group",
-                        primaryTeal = primaryTeal,
-                        cardWhite = cardWhite,
-                        borderLight = borderLight
+                        title = "MANAGING THE GROUP",
+                        headerColor = textSecondary,
+                        horizontalPadding = metrics.screenPaddingH
                     ) {
-                        // 1. Edit group settings (Icon in front, Clean, Selector)
                         SettingActionRow(
                             icon = Icons.Default.Edit,
-                            title = "Edit group settings",
+                            title = "Edit group info",
                             value = editSettingsOption,
+                            horizontalPadding = metrics.screenPaddingH,
                             onClick = {
                                 val next = if (editSettingsOption == "Only admins") "All members" else "Only admins"
                                 editSettingsOption = next
@@ -278,14 +275,12 @@ fun GroupSettingsScreen(
                             }
                         )
 
-                        HorizontalDivider(color = Color(0xFFF1F5F9))
-
-                        // 2. Group admins (Opens bottom-to-top sheet with save icon in right corner)
                         val adminCount = selectedAdminIds.size
                         SettingActionRow(
                             icon = Icons.Default.People,
                             title = "Group admins",
                             value = "$adminCount admin${if (adminCount == 1) "" else "s"}",
+                            horizontalPadding = metrics.screenPaddingH,
                             onClick = {
                                 isAdminSheetOpen = true
                             }
@@ -295,24 +290,21 @@ fun GroupSettingsScreen(
             }
         }
 
-        // =====================================================================
-        // BOTTOM-TO-UP GROUP ADMINS DIALOG (With SAVE ICON in Right Corner)
-        // =====================================================================
+        // Group Admins Selection Sheet
         if (isAdminSheetOpen) {
             var draftAdmins by remember { mutableStateOf(selectedAdminIds) }
 
             ModalBottomSheet(
                 onDismissRequest = { isAdminSheetOpen = false },
-                containerColor = cardWhite,
+                containerColor = Color.White,
                 shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
             ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .fillMaxHeight(0.82f)
-                        .padding(horizontal = 18.dp)
+                        .padding(horizontal = 20.dp)
                 ) {
-                    // Header Row with Save Icon in the Right Corner
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -337,7 +329,6 @@ fun GroupSettingsScreen(
                             )
                         }
 
-                        // Save Icon in Right Corner
                         IconButton(
                             onClick = {
                                 selectedAdminIds = draftAdmins
@@ -351,23 +342,23 @@ fun GroupSettingsScreen(
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Check,
-                                contentDescription = "Save Admins",
+                                contentDescription = "Save admins",
                                 tint = Color.White,
                                 modifier = Modifier.size(20.dp)
                             )
                         }
                     }
 
-                    HorizontalDivider(color = Color(0xFFF1F5F9))
+                    HorizontalDivider(color = dividerSubtle)
 
-                    // Members List with Admin Checkboxes
                     LazyColumn(
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(vertical = 8.dp)
                     ) {
-                        items(members) { member ->
+                        items(members, key = { it.id }) { member ->
                             val isOwner = member.role == GroupRole.OWNER
                             val isChecked = isOwner || draftAdmins.contains(member.id)
+                            val hasCustomBg = member.avatarBg != Color(0xFFE2E8F0)
 
                             Row(
                                 modifier = Modifier
@@ -384,32 +375,28 @@ fun GroupSettingsScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(42.dp)
-                                            .clip(CircleShape)
-                                            .background(member.avatarBg),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            text = member.initials.ifBlank { member.name.take(2).uppercase() },
-                                            fontWeight = FontWeight.Bold,
-                                            fontSize = 14.sp,
-                                            color = member.avatarColor
-                                        )
-                                    }
+                                    SovereignCircularAvatar(
+                                        identifier = member.id,
+                                        initials = member.initials.ifBlank { member.name.take(2).uppercase() },
+                                        localPath = null,
+                                        size = 42.dp,
+                                        fontSize = 14.sp,
+                                        containerColor = if (hasCustomBg) member.avatarBg else null,
+                                        textColor = if (hasCustomBg) member.avatarColor else Color.White,
+                                        fontWeight = FontWeight.Bold
+                                    )
 
                                     Spacer(modifier = Modifier.width(12.dp))
 
                                     Column {
                                         Text(
                                             text = member.name,
-                                            fontSize = 14.5.sp,
+                                            fontSize = 15.sp,
                                             fontWeight = FontWeight.Medium,
                                             color = textPrimary
                                         )
                                         Text(
-                                            text = member.username + if (isOwner) " • Group Creator" else "",
+                                            text = member.username + if (isOwner) " • Creator" else "",
                                             fontSize = 12.sp,
                                             color = textSecondary
                                         )
@@ -418,16 +405,15 @@ fun GroupSettingsScreen(
 
                                 if (isOwner) {
                                     Surface(
-                                        shape = RoundedCornerShape(6.dp),
-                                        color = Color(0xFFF8FAFC),
-                                        border = BorderStroke(1.dp, Color(0xFFCBD5E1))
+                                        shape = CircleShape,
+                                        color = tealSoft
                                     ) {
                                         Text(
                                             text = "Owner",
                                             fontSize = 11.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            color = textSecondary,
-                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = primaryTeal,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                                         )
                                     }
                                 } else {
@@ -446,7 +432,7 @@ fun GroupSettingsScreen(
                                         if (isChecked) {
                                             Icon(
                                                 imageVector = Icons.Default.Check,
-                                                contentDescription = "Selected Admin",
+                                                contentDescription = "Selected admin",
                                                 tint = Color.White,
                                                 modifier = Modifier.size(15.dp)
                                             )
@@ -454,7 +440,7 @@ fun GroupSettingsScreen(
                                     }
                                 }
                             }
-                            HorizontalDivider(color = Color(0xFFF8FAFC))
+                            HorizontalDivider(color = dividerSubtle)
                         }
                     }
                 }
@@ -466,27 +452,24 @@ fun GroupSettingsScreen(
 @Composable
 private fun SettingsCategoryBlock(
     title: String,
-    primaryTeal: Color,
-    cardWhite: Color,
-    borderLight: Color,
+    headerColor: Color,
+    horizontalPadding: Dp,
     content: @Composable ColumnScope.() -> Unit
 ) {
-    Column {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 14.dp, bottom = 6.dp)
+    ) {
         Text(
             text = title,
-            fontSize = 12.5.sp,
+            fontSize = 11.5.sp,
             fontWeight = FontWeight.Bold,
-            color = primaryTeal,
-            letterSpacing = 0.5.sp,
-            modifier = Modifier.padding(horizontal = 18.dp, vertical = 6.dp)
+            color = headerColor,
+            letterSpacing = 0.8.sp,
+            modifier = Modifier.padding(horizontal = horizontalPadding, vertical = 4.dp)
         )
-        Surface(
-            color = cardWhite,
-            modifier = Modifier.fillMaxWidth(),
-            border = BorderStroke(1.dp, borderLight)
-        ) {
-            Column(content = content)
-        }
+        Column(content = content)
     }
 }
 
@@ -495,13 +478,14 @@ private fun SettingActionRow(
     icon: ImageVector,
     title: String,
     value: String,
+    horizontalPadding: Dp,
     onClick: () -> Unit
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clickable { onClick() }
-            .padding(horizontal = 16.dp, vertical = 14.dp),
+            .padding(horizontal = horizontalPadding, vertical = 13.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
@@ -509,12 +493,17 @@ private fun SettingActionRow(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.weight(1f)
         ) {
-            SettingIconBox(icon = icon, primaryTeal = Color(0xFF1E758C))
-            Spacer(modifier = Modifier.width(12.dp))
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = Color(0xFF64748B),
+                modifier = Modifier.size(21.dp)
+            )
+            Spacer(modifier = Modifier.width(16.dp))
             Text(
                 text = title,
-                fontSize = 14.5.sp,
-                fontWeight = FontWeight.SemiBold,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Medium,
                 color = Color(0xFF0F172A)
             )
         }
@@ -523,7 +512,7 @@ private fun SettingActionRow(
             Text(
                 text = value,
                 fontSize = 13.5.sp,
-                fontWeight = FontWeight.SemiBold,
+                fontWeight = FontWeight.Medium,
                 color = Color(0xFF1E758C)
             )
             Spacer(modifier = Modifier.width(4.dp))
@@ -534,25 +523,6 @@ private fun SettingActionRow(
                 modifier = Modifier.size(18.dp)
             )
         }
-    }
-}
-
-@Composable
-private fun SettingIconBox(icon: ImageVector, primaryTeal: Color) {
-    Box(
-        modifier = Modifier
-            .size(34.dp)
-            .clip(RoundedCornerShape(9.dp))
-            .background(Color(0xFFF1F5F9))
-            .border(1.dp, Color(0xFFE2E8F0), RoundedCornerShape(9.dp)),
-        contentAlignment = Alignment.Center
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = primaryTeal,
-            modifier = Modifier.size(18.dp)
-        )
     }
 }
 

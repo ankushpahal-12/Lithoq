@@ -2,6 +2,8 @@ package app.platform.client.core.notifications
 
 import android.content.Context
 import android.util.Log
+import app.platform.client.core.call.service.BlindCallTokenManager
+import app.platform.client.core.call.service.CallPrivacyPreferencesManager
 import app.platform.client.core.crypto.prekey.PrekeyReplenishmentManager
 import app.platform.client.core.diagnostics.GlobalFaultHandler
 import app.platform.client.core.network.NetworkEnvironmentConfig
@@ -132,6 +134,7 @@ object PushNotificationCoordinator {
     fun initializeAndSync(context: Context) {
         val appContext = context.applicationContext
         SovereignNotificationChannels.ensureChannels(appContext)
+        app.platform.client.repository.CallHistoryRepository.getInstance(appContext).bindToCoordinator()
         ensureSseEventObserver(appContext)
 
         val prefs = NotificationPreferencesManager.getPreferences(appContext)
@@ -202,7 +205,10 @@ object PushNotificationCoordinator {
         return updated
     }
 
-    suspend fun syncPushTokenWithBackend(context: Context): Boolean {
+    suspend fun syncPushTokenWithBackend(
+        context: Context,
+        rotateWakeupToken: Boolean = false
+    ): Boolean {
         val appContext = context.applicationContext
         val sessionManager = SessionManager.getInstance(appContext)
         if (!sessionManager.isLoggedIn()) return false
@@ -215,7 +221,7 @@ object PushNotificationCoordinator {
 
         val deviceId = sessionManager.getDeviceId()
         val resolvedToken = resolveFcmTokenOrSovereignFallback(appContext, deviceId)
-        return registerResolvedPushToken(appContext, sessionManager, resolvedToken)
+        return registerResolvedPushToken(appContext, sessionManager, resolvedToken, rotateWakeupToken)
     }
 
     fun onFcmTokenRefreshed(context: Context, newToken: String) {
@@ -227,14 +233,15 @@ object PushNotificationCoordinator {
             if (!sessionManager.isLoggedIn() || isDemoSession(appContext)) {
                 return@launch
             }
-            registerResolvedPushToken(appContext, sessionManager, trimmed)
+            registerResolvedPushToken(appContext, sessionManager, trimmed, rotateWakeupToken = false)
         }
     }
 
     private suspend fun registerResolvedPushToken(
         appContext: Context,
         sessionManager: SessionManager,
-        pushToken: String
+        pushToken: String,
+        rotateWakeupToken: Boolean = false
     ): Boolean {
         val deviceId = sessionManager.getDeviceId()
         val result = NetworkModule.execute(appContext) { api ->
@@ -242,19 +249,61 @@ object PushNotificationCoordinator {
                 request = RegisterPushTokenRequest(
                     deviceId = deviceId,
                     platform = "ANDROID",
-                    pushToken = pushToken
+                    pushToken = pushToken,
+                    rotateWakeupToken = if (rotateWakeupToken) true else null
                 )
             )
         }
         return when (result) {
             is NetworkResult.Success -> {
-                NotificationPreferencesManager.recordPushTokenSynced(appContext, pushToken)
+                val wakeupToken = result.data.wakeupToken.takeIf { it.isNotBlank() }
+                NotificationPreferencesManager.recordPushTokenSynced(appContext, pushToken, wakeupToken)
+                CallPrivacyPreferencesManager.recordOwnCallWakeupToken(appContext, wakeupToken)
+                syncMailboxWakeups(appContext, wakeupToken)
+                coordinatorScope.launch {
+                    BlindCallTokenManager.broadcastOwnCallWakeupTokenIfNeeded(
+                        context = appContext,
+                        explicitWakeupToken = wakeupToken,
+                        force = rotateWakeupToken
+                    )
+                }
                 true
             }
             is NetworkResult.Failure -> {
                 Log.w(TAG, "Push token registration deferred: ${result.message}")
                 false
             }
+        }
+    }
+
+    suspend fun syncMailboxWakeups(
+        context: Context,
+        explicitWakeupToken: String? = null
+    ): Boolean {
+        val appContext = context.applicationContext
+        val sessionManager = SessionManager.getInstance(appContext)
+        if (!sessionManager.isLoggedIn() || isDemoSession(appContext)) {
+            return false
+        }
+        val prefs = NotificationPreferencesManager.getPreferences(appContext)
+        if (!prefs.notificationsEnabled) {
+            return false
+        }
+        val wakeupToken = explicitWakeupToken?.takeIf { it.isNotBlank() }
+            ?: prefs.wakeupAliasToken?.takeIf { it.isNotBlank() }
+            ?: return false
+        return try {
+            MessageRepository().syncMailboxWakeups(appContext, wakeupToken)
+        } catch (t: Throwable) {
+            Log.d(TAG, "Mailbox wakeup subscription deferred: ${t.message}")
+            false
+        }
+    }
+
+    fun refreshMailboxWakeupsAsync(context: Context) {
+        val appContext = context.applicationContext
+        coordinatorScope.launch {
+            syncMailboxWakeups(appContext)
         }
     }
 
@@ -277,6 +326,7 @@ object PushNotificationCoordinator {
         } catch (_: Throwable) {
         } finally {
             NotificationPreferencesManager.clearPushTokenRegistration(appContext)
+            CallPrivacyPreferencesManager.clearSessionTokenState(appContext)
         }
     }
 
@@ -356,6 +406,7 @@ object PushNotificationCoordinator {
     suspend fun handleRemoteFcmWakeup(context: Context, data: Map<String, String>) {
         val appContext = context.applicationContext
         SovereignNotificationChannels.ensureChannels(appContext)
+        app.platform.client.repository.CallHistoryRepository.getInstance(appContext).bindToCoordinator()
 
         val sessionManager = SessionManager.getInstance(appContext)
         if (!sessionManager.isLoggedIn() || isDemoSession(appContext)) {
@@ -385,7 +436,15 @@ object PushNotificationCoordinator {
             title = data["title"]?.takeIf { it.isNotBlank() },
             message = data["message"]?.takeIf { it.isNotBlank() },
             timestamp = data["timestamp"]?.takeIf { it.isNotBlank() },
-            status = data["status"]?.takeIf { it.isNotBlank() }
+            status = data["status"]?.takeIf { it.isNotBlank() },
+            callId = data["callId"]?.takeIf { it.isNotBlank() },
+            sealedInvite = data["sealedInvite"]?.takeIf { it.isNotBlank() },
+            mode = data["mode"]?.takeIf { it.isNotBlank() },
+            isVideo = data["isVideo"]?.takeIf { it.isNotBlank() },
+            reason = data["reason"]?.takeIf { it.isNotBlank() },
+            calleeProof = data["calleeProof"]?.takeIf { it.isNotBlank() },
+            wakeupToken = data["wakeupToken"]?.takeIf { it.isNotBlank() },
+            groupId = data["groupId"]?.takeIf { it.isNotBlank() }
         )
         handleIncomingEvent(appContext, event)
     }
@@ -478,6 +537,23 @@ object PushNotificationCoordinator {
                 PrekeyReplenishmentManager.onLowPrekeysAlertReceived(appContext)
             }
 
+            "DEVICE_SYNC_AVAILABLE" -> {
+                // Silent zero-knowledge multi-device delta pull
+                coordinatorScope.launch {
+                    try {
+                        app.platform.client.core.sync.CompanionDeviceSyncManager.pullAndMergeEncryptedEnvelopes(
+                            appContext
+                        )
+                    } catch (_: Exception) {
+                        // Safe no-op; next pull retry will catch up without data loss.
+                    }
+                }
+            }
+
+            "CALL_INCOMING", "CALL_CANCEL", "CALL_REJECT", "ACCEPTED_ELSEWHERE", "CALL_ENDED" -> {
+                dispatchCallWakeupEvent(appContext, eventType, event)
+            }
+
             "SECURITY_ALERT" -> {
                 val alertTitle = event.title ?: "Sovereign Security Alert"
                 val alertMsg = event.message ?: "Security state changed on your account."
@@ -535,6 +611,156 @@ object PushNotificationCoordinator {
                     )
                 }
             }
+        }
+    }
+
+    private fun dispatchCallWakeupEvent(
+        context: Context,
+        normalizedEventType: String,
+        event: NotificationEventDto
+    ) {
+        val callId = event.callId?.takeIf { it.isNotBlank() } ?: return
+        val coordinator = app.platform.client.core.call.service.CallCoordinator.getInstance(context)
+
+        if (normalizedEventType == "CALL_INCOMING") {
+            val mode = when {
+                event.mode.equals("BLIND_WAKEUP", ignoreCase = true) ->
+                    app.platform.client.core.call.service.CallMode.BLIND_WAKEUP
+                event.mode.equals("GROUP_SFU_TREEKEM", ignoreCase = true) ->
+                    app.platform.client.core.call.service.CallMode.GROUP_SFU_TREEKEM
+                else -> app.platform.client.core.call.service.CallMode.ACCOUNT_FANOUT
+            }
+
+            var resolvedPeerAccountId = event.accountId
+            var resolvedCandidateName = event.title
+            var resolvedCalleeProof = event.calleeProof
+            var resolvedIsVideo = event.isVideo.equals("true", ignoreCase = true)
+            var resolvedGroupId = event.groupId
+            var deferredBlindUnlock = false
+
+            if (mode == app.platform.client.core.call.service.CallMode.BLIND_WAKEUP) {
+                val resolution = BlindCallTokenManager.resolveIncomingBlindInvite(context, event.sealedInvite)
+                when {
+                    resolution.lockedUntilUnlock -> {
+                        deferredBlindUnlock = true
+                        resolvedPeerAccountId = null
+                        resolvedCandidateName = null
+                        resolvedCalleeProof = null
+                    }
+                    resolution.verifiedInvite != null -> {
+                        val verified = resolution.verifiedInvite
+                        resolvedPeerAccountId = verified.callerAccountId
+                        resolvedCandidateName = verified.callerDisplayName
+                        resolvedCalleeProof = verified.calleeProof
+                        resolvedIsVideo = verified.isVideo || resolvedIsVideo
+                    }
+                    else -> {
+                        Log.w(TAG, "Suppressed unverified or invalid BLIND_WAKEUP call invite ($callId).")
+                        return
+                    }
+                }
+            } else if (mode == app.platform.client.core.call.service.CallMode.GROUP_SFU_TREEKEM &&
+                !event.sealedInvite.isNullOrBlank()
+            ) {
+                val groupRes = app.platform.client.core.call.crypto.GroupCallTreeKemCoordinator
+                    .verifyCompactGroupInvite(context, event.sealedInvite)
+                when {
+                    groupRes.lockedUntilUnlock -> {
+                        deferredBlindUnlock = true
+                        resolvedCandidateName = resolvedCandidateName ?: "Encrypted Group Call"
+                    }
+                    groupRes.invite != null -> {
+                        val inv = groupRes.invite
+                        resolvedGroupId = inv.groupId
+                        resolvedPeerAccountId = inv.hostAccountId
+                        resolvedCandidateName = inv.groupTitle.ifBlank { resolvedCandidateName }
+                        resolvedIsVideo = inv.isVideo || resolvedIsVideo
+                    }
+                    else -> {
+                        Log.w(TAG, "Suppressed unverified or invalid GROUP_SFU_TREEKEM call invite ($callId).")
+                        return
+                    }
+                }
+            }
+
+            val securityVerdict = app.platform.client.core.call.service.IncomingCallSecurityGuard
+                .evaluateCallSecurity(
+                    context = context,
+                    peerAccountId = resolvedPeerAccountId,
+                    candidateDisplayName = resolvedCandidateName
+                )
+
+            val peerName = when (securityVerdict) {
+                is app.platform.client.core.call.service.IncomingCallSecurityVerdict.BlockedCaller,
+                app.platform.client.core.call.service.IncomingCallSecurityVerdict.HardLockedOrSessionMissing -> {
+                    Log.w(TAG, "Suppressed incoming call wakeup from blocked or locked caller.")
+                    return
+                }
+
+                is app.platform.client.core.call.service.IncomingCallSecurityVerdict.KtEquivocationBlocked -> {
+                    val alertTitle = "Call Blocked — Key Transparency Alert"
+                    val alertMsg = "An incoming call was blocked because a Key Transparency conflict was detected."
+                    SseNotificationStreamClient.recordFeedEntry(
+                        NotificationFeedEntry(
+                            eventType = "SECURITY_ALERT",
+                            title = alertTitle,
+                            summary = securityVerdict.alertMessage,
+                            suppressedByMuteOrOff = false
+                        )
+                    )
+                    SovereignNotificationChannels.postNotification(
+                        context = context,
+                        title = alertTitle,
+                        message = alertMsg,
+                        isSecurityAlert = true
+                    )
+                    return
+                }
+
+                is app.platform.client.core.call.service.IncomingCallSecurityVerdict.UnverifiedKeyChangeBlocked -> {
+                    val alertTitle = "Call Held — Security Code Changed"
+                    val alertMsg = "Incoming call from ${securityVerdict.peerName} was held. Open chat to verify safety number."
+                    SseNotificationStreamClient.recordFeedEntry(
+                        NotificationFeedEntry(
+                            eventType = "SECURITY_ALERT",
+                            title = alertTitle,
+                            summary = alertMsg,
+                            suppressedByMuteOrOff = false
+                        )
+                    )
+                    SovereignNotificationChannels.postNotification(
+                        context = context,
+                        title = alertTitle,
+                        message = alertMsg,
+                        isSecurityAlert = true
+                    )
+                    return
+                }
+
+                is app.platform.client.core.call.service.IncomingCallSecurityVerdict.Allowed -> {
+                    if (deferredBlindUnlock || securityVerdict.deferredUntilUnlock) {
+                        "Lithoq"
+                    } else {
+                        securityVerdict.resolvedDisplayName?.takeIf { it.isNotBlank() } ?: "Lithoq Call"
+                    }
+                }
+            }
+
+            coordinator.onIncomingCallSignal(
+                app.platform.client.core.call.service.IncomingCallSignal(
+                    callId = callId,
+                    mode = mode,
+                    isVideo = resolvedIsVideo,
+                    peerDisplayName = peerName,
+                    peerAccountId = resolvedPeerAccountId,
+                    sealedInvite = event.sealedInvite,
+                    calleeProof = resolvedCalleeProof,
+                    wakeupToken = event.wakeupToken,
+                    groupId = resolvedGroupId
+                )
+            )
+        } else {
+            coordinator.onCallLifecycleSignal(normalizedEventType, callId, event.reason)
         }
     }
 

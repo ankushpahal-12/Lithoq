@@ -73,3 +73,7 @@
 -keep class app.platform.client.core.notifications.LithoqFirebaseMessagingService { *; }
 -keep class com.google.firebase.messaging.** { *; }
 -keep class com.google.firebase.iid.** { *; }
+
+# 8. WebRTC Native JNI Bindings & FrameCryptor
+-keep class org.webrtc.** { *; }
+-dontwarn org.webrtc.**

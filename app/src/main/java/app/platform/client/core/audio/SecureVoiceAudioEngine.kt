@@ -16,6 +16,7 @@ import android.media.MediaRecorder
 import android.media.PlaybackParams
 import android.os.Build
 import app.platform.client.core.security.antiforensic.SecureZeroizer
+import app.platform.client.core.security.privacy.DisplayPrivacyShield
 import app.platform.client.core.security.storage.SovereignMediaCache
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -31,6 +32,8 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
 import java.util.Base64
+import java.util.Collections
+import java.util.WeakHashMap
 import kotlin.math.abs
 import kotlin.math.sqrt
 
@@ -126,6 +129,47 @@ object WaveformCodec {
 }
 
 /**
+ * Coordinates interrupting active voice-note recording or playback when a WebRTC call takes
+ * exclusive VOICE_COMMUNICATION audio focus.
+ */
+object SecureVoiceAudioCoordinator {
+    private val recorders = Collections.newSetFromMap(WeakHashMap<InMemoryVoiceRecorder, Boolean>())
+    private val players = Collections.newSetFromMap(WeakHashMap<InAppSecureAudioPlayer, Boolean>())
+
+    @Synchronized
+    internal fun registerRecorder(recorder: InMemoryVoiceRecorder) {
+        recorders.add(recorder)
+    }
+
+    @Synchronized
+    internal fun unregisterRecorder(recorder: InMemoryVoiceRecorder) {
+        recorders.remove(recorder)
+    }
+
+    @Synchronized
+    internal fun registerPlayer(player: InAppSecureAudioPlayer) {
+        players.add(player)
+    }
+
+    @Synchronized
+    internal fun unregisterPlayer(player: InAppSecureAudioPlayer) {
+        players.remove(player)
+    }
+
+    fun interruptAllForCall() {
+        val (activeRecorders, activePlayers) = synchronized(this) {
+            recorders.toList() to players.toList()
+        }
+        activeRecorders.forEach { recorder ->
+            try { recorder.cancelAndWipe() } catch (_: Exception) {}
+        }
+        activePlayers.forEach { player ->
+            try { player.stopAndWipe() } catch (_: Exception) {}
+        }
+    }
+}
+
+/**
  * Zero-Disk Asynchronous Voice Note Recorder:
  * Captures PCM via AudioRecord -> encodes AAC-LC in hardware/software MediaCodec ->
  * builds a metadata-free ISO-BMFF (.m4a) container purely in RAM with creation_time=0
@@ -159,6 +203,7 @@ class InMemoryVoiceRecorder(
     fun start(): Boolean {
         if (recordingActive) return true
         clearBuffers()
+        SecureVoiceAudioCoordinator.registerRecorder(this)
 
         val candidates = intArrayOf(24_000, 16_000, 44_100)
         var selectedRate = -1
@@ -344,6 +389,7 @@ class InMemoryVoiceRecorder(
     }
 
     fun cancelAndWipe() {
+        SecureVoiceAudioCoordinator.unregisterRecorder(this)
         recordingActive = false
         captureJob?.cancel()
         captureJob = null
@@ -769,17 +815,20 @@ class InAppSecureAudioPlayer(
     ) {
         val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         audioManager = am
+        DisplayPrivacyShield.enforceNoAudioCapture(context)
         requestAudioFocus(am)
+        SecureVoiceAudioCoordinator.registerPlayer(this)
 
         val mp = MediaPlayer()
         mediaPlayer = mp
 
         try {
             mp.setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build()
+                DisplayPrivacyShield.applyNoAudioCapturePolicy(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                ).build()
             )
             configureDataSource(mp)
             mp.setOnPreparedListener { prepared ->
@@ -858,6 +907,7 @@ class InAppSecureAudioPlayer(
     }
 
     fun stopAndWipe() {
+        SecureVoiceAudioCoordinator.unregisterPlayer(this)
         tickerJob?.cancel()
         tickerJob = null
         val mp = mediaPlayer
@@ -903,10 +953,11 @@ class InAppSecureAudioPlayer(
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
                     .setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                            .build()
+                        DisplayPrivacyShield.applyNoAudioCapturePolicy(
+                            AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        ).build()
                     )
                     .build()
                 focusRequest = req

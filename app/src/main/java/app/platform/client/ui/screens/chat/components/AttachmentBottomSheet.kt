@@ -1,6 +1,7 @@
 package app.platform.client.ui.screens.chat.components
 
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -9,6 +10,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.CameraAlt
@@ -17,11 +19,11 @@ import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.LooksOne
 import androidx.compose.material.icons.filled.PictureAsPdf
-import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -53,8 +55,8 @@ fun AttachmentBottomSheet(
     isStrictFlattenPdfEnabled: Boolean = false,
     onStrictFlattenPdfToggle: (Boolean) -> Unit = {},
     cardWhite: Color = Color(0xFFFFFFFF),
-    textPrimary: Color = Color(0xFF111B21),
-    primaryTeal: Color = Color(0xFF00A884)
+    textPrimary: Color = Color(0xFF0F172A),
+    primaryTeal: Color = Color(0xFF1E758C)
 ) {
     if (!isOpen) return
 
@@ -84,14 +86,15 @@ fun AttachmentBottomSheet(
             ) {
                 Column(modifier = Modifier.padding(bottom = 16.dp)) {
                     Text(
-                        text = "Share Securely",
-                        fontSize = 16.sp,
+                        text = "Attach",
+                        fontSize = 17.sp,
                         fontWeight = FontWeight.Bold,
                         color = textPrimary
                     )
+                    Spacer(modifier = Modifier.height(2.dp))
                     Text(
-                        text = "Select 1 or up to 10 files per encrypted batch",
-                        fontSize = 11.5.sp,
+                        text = "Choose photos, videos, audio, or up to 10 files",
+                        fontSize = 12.5.sp,
                         color = Color(0xFF64748B)
                     )
                 }
@@ -106,28 +109,28 @@ fun AttachmentBottomSheet(
                         icon = Icons.Default.Description,
                         title = "Document",
                         onClick = onDocumentClick,
-                        primaryTeal = primaryTeal,
+                        accentTint = Color(0xFF6366F1),
                         textPrimary = textPrimary
                     )
                     AttachmentOption(
                         icon = Icons.Default.Image,
                         title = "Photos",
                         onClick = onGalleryClick,
-                        primaryTeal = primaryTeal,
+                        accentTint = primaryTeal,
                         textPrimary = textPrimary
                     )
                     AttachmentOption(
                         icon = Icons.Default.CameraAlt,
                         title = "Camera",
                         onClick = onCameraClick,
-                        primaryTeal = primaryTeal,
+                        accentTint = Color(0xFFE11D48),
                         textPrimary = textPrimary
                     )
                     AttachmentOption(
                         icon = Icons.Default.AudioFile,
                         title = "Audio",
                         onClick = onAudioClick,
-                        primaryTeal = primaryTeal,
+                        accentTint = Color(0xFF059669),
                         textPrimary = textPrimary
                     )
                 }
@@ -136,8 +139,8 @@ fun AttachmentBottomSheet(
 
                 AttachmentSecurityToggleCard(
                     icon = Icons.Default.LooksOne,
-                    title = "View once (Burn after viewing)",
-                    subtitle = "Opens once inside Lithoq with screenshots, forwarding & export blocked",
+                    title = "View once",
+                    subtitle = "Recipient can open it once; screenshots & forwarding blocked",
                     checked = isViewOnceEnabled,
                     onCheckedChange = onViewOnceToggle,
                     activeColor = Color(0xFFD97706),
@@ -148,8 +151,8 @@ fun AttachmentBottomSheet(
 
                 AttachmentSecurityToggleCard(
                     icon = Icons.Default.Shield,
-                    title = "Strict Flatten PDF",
-                    subtitle = "Rasterizes PDF pages to block /ObjStm, scripts & actions (disables text selection)",
+                    title = "Flatten PDF as images",
+                    subtitle = "Strips interactive scripts & links (text won't be selectable)",
                     checked = isStrictFlattenPdfEnabled,
                     onCheckedChange = onStrictFlattenPdfToggle,
                     activeColor = primaryTeal,
@@ -170,27 +173,29 @@ private fun AttachmentSecurityToggleCard(
     activeColor: Color,
     textPrimary: Color
 ) {
-    val bgColor = if (checked) activeColor.copy(alpha = 0.09f) else Color(0xFFF8FAFC)
-    val borderColor = if (checked) activeColor.copy(alpha = 0.45f) else Color(0xFFE2E8F0)
+    val bgColor by animateColorAsState(
+        targetValue = if (checked) activeColor.copy(alpha = 0.09f) else Color(0xFFF8FAFC),
+        animationSpec = tween(160),
+        label = "AttachmentToggleBg"
+    )
     Surface(
         onClick = { onCheckedChange(!checked) },
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(16.dp),
         color = bgColor,
-        border = BorderStroke(1.dp, borderColor),
         modifier = Modifier.fillMaxWidth()
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
+                .padding(horizontal = 13.dp, vertical = 11.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Box(
                 modifier = Modifier
-                    .size(34.dp)
+                    .size(36.dp)
                     .clip(CircleShape)
-                    .background(activeColor.copy(alpha = if (checked) 0.18f else 0.10f)),
+                    .background(activeColor.copy(alpha = if (checked) 0.16f else 0.10f)),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
@@ -203,15 +208,15 @@ private fun AttachmentSecurityToggleCard(
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = title,
-                    fontSize = 13.sp,
+                    fontSize = 13.5.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = textPrimary
                 )
                 Text(
                     text = subtitle,
-                    fontSize = 11.sp,
+                    fontSize = 11.5.sp,
                     color = Color(0xFF64748B),
-                    lineHeight = 14.sp
+                    lineHeight = 15.sp
                 )
             }
             Switch(
@@ -231,15 +236,15 @@ private fun AttachmentOption(
     icon: ImageVector,
     title: String,
     onClick: () -> Unit,
-    primaryTeal: Color,
+    accentTint: Color,
     textPrimary: Color
 ) {
     val metrics = LithoqMetrics
-    val circleSize = if (metrics.isNarrow) 46.dp else 52.dp
+    val circleSize = if (metrics.isNarrow) 50.dp else 56.dp
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier
-            .clip(RoundedCornerShape(14.dp))
+            .clip(RoundedCornerShape(16.dp))
             .clickable(onClick = onClick)
             .padding(if (metrics.isNarrow) 10.dp else 12.dp)
     ) {
@@ -247,20 +252,20 @@ private fun AttachmentOption(
             modifier = Modifier
                 .size(circleSize)
                 .clip(CircleShape)
-                .background(primaryTeal.copy(alpha = 0.12f)),
+                .background(accentTint.copy(alpha = 0.12f)),
             contentAlignment = Alignment.Center
         ) {
             Icon(
                 imageVector = icon,
                 contentDescription = title,
-                tint = primaryTeal,
-                modifier = Modifier.size(circleSize * 0.46f)
+                tint = accentTint,
+                modifier = Modifier.size(circleSize * 0.44f)
             )
         }
         Spacer(modifier = Modifier.height(8.dp))
         Text(
             text = title,
-            fontSize = 12.sp,
+            fontSize = 12.5.sp,
             fontWeight = FontWeight.Medium,
             color = textPrimary
         )
@@ -328,17 +333,17 @@ fun BatchMediaSendSheet(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Send ${validItems.size} Encrypted ${if (validItems.size == 1) "File" else "Files"}",
-                            fontSize = 16.sp,
+                            text = "Send ${validItems.size} ${if (validItems.size == 1) "file" else "files"}",
+                            fontSize = 17.sp,
                             fontWeight = FontWeight.Bold,
                             color = textPrimary
                         )
                         Text(
                             text = buildString {
-                                append("${items.size} selected / 10 max")
-                                if (sizeSummary.isNotBlank()) append(" • $sizeSummary")
+                                append("${items.size} of 10 selected")
+                                if (sizeSummary.isNotBlank()) append(" · $sizeSummary")
                             },
-                            fontSize = 11.5.sp,
+                            fontSize = 12.sp,
                             color = Color(0xFF64748B)
                         )
                     }
@@ -349,8 +354,7 @@ fun BatchMediaSendSheet(
 
                 Surface(
                     shape = RoundedCornerShape(12.dp),
-                    color = Color(0xFFECFDF5),
-                    border = BorderStroke(1.dp, Color(0xFFA7F3D0)),
+                    color = Color(0xFFF0F8FA),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(
@@ -361,14 +365,14 @@ fun BatchMediaSendSheet(
                         Icon(
                             imageVector = Icons.Default.Shield,
                             contentDescription = null,
-                            tint = Color(0xFF059669),
+                            tint = primaryTeal,
                             modifier = Modifier.size(16.dp)
                         )
                         Text(
-                            text = "EXIF/GPS & document metadata scrubbed locally • Encrypted staging at rest",
-                            fontSize = 11.5.sp,
+                            text = "Location and file metadata stripped before sending",
+                            fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
-                            color = Color(0xFF065F46)
+                            color = Color(0xFF334155)
                         )
                     }
                 }
@@ -384,9 +388,8 @@ fun BatchMediaSendSheet(
                             else -> Icons.Default.Description
                         }
                         Surface(
-                            shape = RoundedCornerShape(12.dp),
+                            shape = RoundedCornerShape(14.dp),
                             color = if (isErr) Color(0xFFFEF2F2) else Color(0xFFF8FAFC),
-                            border = BorderStroke(1.dp, if (isErr) Color(0xFFFECACA) else Color(0xFFE2E8F0)),
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Row(
@@ -473,8 +476,8 @@ fun BatchMediaSendSheet(
 
                 AttachmentSecurityToggleCard(
                     icon = Icons.Default.LooksOne,
-                    title = "View once (Burn after viewing)",
-                    subtitle = "Applies burn-after-view protection to every file in this batch",
+                    title = "View once",
+                    subtitle = "Recipient can open these files once",
                     checked = isViewOnceEnabled,
                     onCheckedChange = onViewOnceToggle,
                     activeColor = Color(0xFFD97706),
@@ -484,8 +487,8 @@ fun BatchMediaSendSheet(
                 if (hasPdf) {
                     AttachmentSecurityToggleCard(
                         icon = Icons.Default.Shield,
-                        title = "Strict Flatten PDF",
-                        subtitle = "Rasterizes queued PDFs to block /ObjStm & scripts",
+                        title = "Flatten PDF as images",
+                        subtitle = "Strips interactive scripts & links (text won't be selectable)",
                         checked = isStrictFlattenPdfEnabled,
                         onCheckedChange = onStrictFlattenPdfToggle,
                         activeColor = primaryTeal,
@@ -498,20 +501,20 @@ fun BatchMediaSendSheet(
                     enabled = validItems.isNotEmpty(),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(min = LithoqMetrics.smallButtonMinHeight),
-                    shape = RoundedCornerShape(14.dp),
+                        .heightIn(min = LithoqMetrics.buttonMinHeight),
+                    shape = CircleShape,
                     colors = ButtonDefaults.buttonColors(containerColor = primaryTeal)
                 ) {
-                    Icon(Icons.Default.Send, contentDescription = null, tint = Color.White, modifier = Modifier.size(17.dp))
+                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, tint = Color.White, modifier = Modifier.size(17.dp))
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
                         text = if (validItems.isNotEmpty()) {
-                            "Encrypt & Send ${validItems.size} ${if (validItems.size == 1) "File" else "Files"}"
+                            "Send ${validItems.size} ${if (validItems.size == 1) "file" else "files"}"
                         } else {
                             "Remove invalid files to send"
                         },
                         color = Color.White,
-                        fontWeight = FontWeight.Bold
+                        fontWeight = FontWeight.SemiBold
                     )
                 }
             }

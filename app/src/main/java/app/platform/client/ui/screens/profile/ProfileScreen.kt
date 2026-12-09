@@ -7,7 +7,6 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -15,6 +14,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -27,15 +27,19 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -44,22 +48,11 @@ import app.platform.client.ui.screens.chat.components.AvatarScrubPreviewSheet
 import app.platform.client.ui.screens.chat.components.FileTransferErrorBottomSheet
 import app.platform.client.ui.screens.chat.components.QrCodeCanvas
 import app.platform.client.ui.screens.chat.components.SovereignCircularAvatar
-import app.platform.client.ui.screens.chat.getSovereignGradient
 import app.platform.client.ui.screens.settings.components.SettingsBottomSheet
 import app.platform.client.ui.theme.LithoqMetrics
 import app.platform.client.ui.theme.LithoqMotion
 import app.platform.client.ui.theme.responsiveMaxWidth
 
-/**
- * Real Sovereign Profile Tab.
- *
- * Focuses exclusively on genuine account identity & contact lifecycle:
- * - Zero hardcoded mock defaults or fake cover/preview placeholders
- * - Edge-to-edge zero-radius white top strip + Settings & QR triggers
- * - Editable Display Name, Sovereign Account ID + QR share, Recovery Email,
- *   and 2-step OTP Contact Number/Email Migration
- * - Direct routing to the dedicated SettingsScreen (which houses Linked Devices)
- */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ProfileScreen(
@@ -86,18 +79,18 @@ fun ProfileScreen(
         bitmap?.let { viewModel.onAvatarCameraBitmapCaptured(context, it) }
     }
 
-    val bgScreen = Color(0xFFF8FAFC)
-    val cardWhite = Color(0xFFFFFFFF)
-    val fieldBg = Color(0xFFFAFAFA)
+    val surfaceMuted = Color(0xFFF4F7F9)
+    val dividerSubtle = Color(0xFFF1F5F9)
     val primaryTeal = Color(0xFF1E758C)
     val tealSoft = Color(0xFFE6F4F8)
     val textPrimary = Color(0xFF0F172A)
     val textSecondary = Color(0xFF64748B)
     val textMuted = Color(0xFF94A3B8)
-    val borderLight = Color(0xFFE2E8F0)
     val emeraldActive = Color(0xFF059669)
-    val emeraldBg = Color(0xFFECFDF5)
     val crimsonRed = Color(0xFFDC2626)
+
+    var showVisibilitySheet by remember { mutableStateOf(false) }
+    var showAutoRefreshSheet by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         viewModel.loadProfile(context)
@@ -121,540 +114,559 @@ fun ProfileScreen(
         }
     }
 
+    val scrollState = rememberScrollState()
+    val isScrolled by remember { derivedStateOf { scrollState.value > 12 } }
     val metrics = LithoqMetrics
+
+    val visibilityLabel = when (uiState.avatarVisibility) {
+        "EVERYONE" -> "Everyone"
+        "NOBODY" -> "Nobody"
+        else -> "Contacts only"
+    }
+    val autoRefreshLabel = when (uiState.avatarRotateDays) {
+        7 -> "Every 7 days"
+        30 -> "Every 30 days"
+        else -> "Off"
+    }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(bgScreen),
+            .background(Color.White),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        // ── 1. Edge-to-Edge White Sticky Top Strip (Zero Border Radius) ──
+        // Clean Flat Top Bar (Zero card elevation or heavy border at rest)
         Surface(
             modifier = Modifier.fillMaxWidth(),
             shape = RectangleShape,
-            color = cardWhite,
-            shadowElevation = 2.dp
+            color = Color.White,
+            shadowElevation = if (isScrolled) 2.dp else 0.dp
         ) {
-            Column(modifier = Modifier.fillMaxWidth()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .statusBarsPadding()
-                        .heightIn(min = 56.dp)
-                        .padding(horizontal = metrics.screenPaddingH),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "Profile",
-                        color = textPrimary,
-                        fontSize = metrics.clampedSp(19f),
-                        fontWeight = FontWeight.ExtraBold,
-                        letterSpacing = (-0.3).sp
-                    )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .heightIn(min = 56.dp)
+                    .padding(horizontal = metrics.screenPaddingH),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Profile",
+                    color = textPrimary,
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = (-0.4).sp
+                )
 
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        IconButton(onClick = { viewModel.setQrSheetVisible(true) }) {
-                            Icon(
-                                imageVector = Icons.Default.QrCode2,
-                                contentDescription = "My Identity QR",
-                                tint = primaryTeal
-                            )
-                        }
-                        IconButton(onClick = onNavigateToSettings) {
-                            Icon(
-                                imageVector = Icons.Default.Settings,
-                                contentDescription = "Settings",
-                                tint = textPrimary
-                            )
-                        }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    IconButton(onClick = { viewModel.setQrSheetVisible(true) }) {
+                        Icon(
+                            imageVector = Icons.Default.QrCode2,
+                            contentDescription = "My QR code",
+                            tint = primaryTeal
+                        )
+                    }
+                    IconButton(onClick = onNavigateToSettings) {
+                        Icon(
+                            imageVector = Icons.Default.Settings,
+                            contentDescription = "Settings",
+                            tint = textSecondary
+                        )
                     }
                 }
-                HorizontalDivider(thickness = 1.dp, color = borderLight)
             }
         }
 
-        // ── 2. Scrollable Real Identity Content ──
+        // Seamless Cardless Pure-White Profile Content
         Column(
             modifier = Modifier
                 .weight(1f)
                 .responsiveMaxWidth(metrics.maxFormWidth)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = metrics.screenPaddingH, vertical = metrics.sectionSpacing),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+                .verticalScroll(scrollState)
+                .padding(bottom = 28.dp)
         ) {
-            // Identity Hero Card
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(18.dp),
-                color = cardWhite,
-                border = BorderStroke(1.dp, borderLight)
+            // ── Hero Avatar & Name (Matching Contact Info & Group Info) ──
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(
+                        top = 12.dp,
+                        bottom = 22.dp,
+                        start = metrics.screenPaddingH,
+                        end = metrics.screenPaddingH
+                    )
             ) {
-                Column(
+                Box(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                        .size(metrics.profileAvatarSize + 4.dp)
+                        .clickable { viewModel.openAvatarSourceSheet() },
+                    contentAlignment = Alignment.Center
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(14.dp)
+                    SovereignCircularAvatar(
+                        identifier = uiState.accountId.ifBlank { uiState.username },
+                        initials = initials,
+                        localPath = uiState.avatarLocalPath,
+                        size = metrics.profileAvatarSize,
+                        fontSize = metrics.clampedSp(34f),
+                        isHidden = uiState.isDuressHidden,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .size(30.dp)
+                            .clip(CircleShape)
+                            .background(textPrimary)
+                            .border(2.dp, Color.White, CircleShape),
+                        contentAlignment = Alignment.Center
                     ) {
-                        // Circular E2EE Avatar with Camera Badge (U2 — no cover banner)
-                        Box(
-                            modifier = Modifier
-                                .size(64.dp)
-                                .clickable { viewModel.openAvatarSourceSheet() },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            SovereignCircularAvatar(
-                                identifier = uiState.accountId.ifBlank { uiState.username },
-                                initials = initials,
-                                localPath = uiState.avatarLocalPath,
-                                size = 60.dp,
-                                fontSize = 20.sp,
-                                isHidden = uiState.isDuressHidden,
-                                fontWeight = FontWeight.ExtraBold
-                            )
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.BottomEnd)
-                                    .size(22.dp)
-                                    .clip(CircleShape)
-                                    .background(primaryTeal)
-                                    .border(2.dp, Color.White, CircleShape),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.CameraAlt,
-                                    contentDescription = "Edit circular profile photo",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(12.dp)
-                                )
-                            }
-                        }
-
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(3.dp)
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Text(
-                                    text = uiState.displayName.ifBlank { "Loading..." },
-                                    color = textPrimary,
-                                    fontSize = 18.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f, fill = false)
-                                )
-                                Surface(
-                                    color = if (uiState.isDemoMode) tealSoft else emeraldBg,
-                                    shape = RoundedCornerShape(6.dp)
-                                ) {
-                                    Text(
-                                        text = if (uiState.isDemoMode) "TEST" else uiState.accountStatus,
-                                        color = if (uiState.isDemoMode) primaryTeal else emeraldActive,
-                                        fontSize = 9.5.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                    )
-                                }
-                            }
-
-                            Text(
-                                text = buildString {
-                                    append(uiState.username.ifBlank { "@user" })
-                                    uiState.createdAtDisplay?.let {
-                                        append(" • Joined ")
-                                        append(it)
-                                    }
-                                },
-                                color = textSecondary,
-                                fontSize = 13.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-
-                        IconButton(
-                            onClick = { viewModel.openEditNameDialog() },
-                            modifier = Modifier
-                                .size(36.dp)
-                                .clip(CircleShape)
-                                .background(Color(0xFFF1F5F9))
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Edit,
-                                contentDescription = "Edit Display Name",
-                                tint = primaryTeal,
-                                modifier = Modifier.size(17.dp)
-                            )
-                        }
+                        Icon(
+                            imageVector = Icons.Default.CameraAlt,
+                            contentDescription = "Edit profile photo",
+                            tint = Color.White,
+                            modifier = Modifier.size(15.dp)
+                        )
                     }
+                }
 
-                    // Sovereign Account ID Strip
+                Spacer(modifier = Modifier.height(14.dp))
+
+                Text(
+                    text = uiState.displayName.ifBlank { "Profile" },
+                    color = textPrimary,
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.Center,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+
+                Spacer(modifier = Modifier.height(4.dp))
+
+                Text(
+                    text = buildString {
+                        append(uiState.username.ifBlank { "@user" })
+                        uiState.createdAtDisplay?.let {
+                            append(" • Joined ")
+                            append(it)
+                        }
+                    },
+                    color = textSecondary,
+                    fontSize = 13.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+
+                if (uiState.isDemoMode) {
+                    Spacer(modifier = Modifier.height(8.dp))
                     Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .clickable {
-                                if (uiState.accountId.isNotBlank()) {
-                                    clipboardManager.setText(AnnotatedString(uiState.accountId))
-                                    Toast.makeText(context, "Account ID copied", Toast.LENGTH_SHORT).show()
-                                }
-                            },
-                        shape = RoundedCornerShape(12.dp),
-                        color = Color(0xFFF8FAFC),
-                        border = BorderStroke(1.dp, borderLight)
+                        color = tealSoft,
+                        shape = CircleShape
                     ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(
-                                    text = "SOVEREIGN ACCOUNT ID",
-                                    color = textMuted,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    letterSpacing = 0.7.sp
-                                )
-                                Text(
-                                    text = uiState.accountId.ifBlank { "Not available" },
-                                    color = textPrimary,
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    fontFamily = FontFamily.Monospace
-                                )
-                            }
-
-                            Icon(
-                                imageVector = Icons.Default.ContentCopy,
-                                contentDescription = "Copy Account ID",
-                                tint = primaryTeal,
-                                modifier = Modifier.size(17.dp)
-                            )
-                        }
+                        Text(
+                            text = "Demo account",
+                            color = primaryTeal,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
+                        )
                     }
                 }
-            }
 
-            // Section: Avatar Privacy (Circular Photo E2EE Controls)
-            ProfileSectionHeader("AVATAR PRIVACY")
+                Spacer(modifier = Modifier.height(18.dp))
 
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(16.dp),
-                color = cardWhite,
-                border = BorderStroke(1.dp, borderLight)
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterHorizontally),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            text = "Who can receive your encrypted photo",
-                            color = textPrimary,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            listOf(
-                                "CONTACTS_ONLY" to "Contacts",
-                                "EVERYONE" to "Everyone",
-                                "NOBODY" to "Nobody"
-                            ).forEach { (visKey, label) ->
-                                val selected = uiState.avatarVisibility == visKey
-                                FilterChip(
-                                    selected = selected,
-                                    onClick = { viewModel.updateAvatarVisibility(context, visKey) },
-                                    label = {
-                                        Text(
-                                            text = label,
-                                            fontSize = 11.sp,
-                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
-                                        )
-                                    },
-                                    colors = FilterChipDefaults.filterChipColors(
-                                        selectedContainerColor = primaryTeal,
-                                        selectedLabelColor = Color.White,
-                                        containerColor = fieldBg,
-                                        labelColor = textSecondary
-                                    )
-                                )
-                            }
-                        }
-                        Text(
-                            text = when (uiState.avatarVisibility) {
-                                "EVERYONE" -> "Blob ID discoverable, decryption key shared only inside E2EE chats."
-                                "NOBODY" -> "Hidden for all peers with zero server pointer."
-                                else -> "Zero server pointer on :8081; keys shared only with verified contacts."
-                            },
-                            color = textSecondary,
-                            fontSize = 11.sp
-                        )
-                    }
-
-                    RowDivider(borderLight)
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { viewModel.togglePrivacyShield(context, !uiState.privacyShieldMode) }
-                            .padding(vertical = 2.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Privacy Shield (Low-Detail 320px)",
-                                color = textPrimary,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Text(
-                                text = "Softens detail on next photo pick; EXIF/GPS always removed",
-                                color = textSecondary,
-                                fontSize = 11.sp
-                            )
-                        }
-                        Switch(
-                            checked = uiState.privacyShieldMode,
-                            onCheckedChange = { viewModel.togglePrivacyShield(context, it) }
-                        )
-                    }
-
-                    RowDivider(borderLight)
-
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            text = "Auto-Rotate & Crypto-Shred Old Photo",
-                            color = textPrimary,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            listOf(
-                                0 to "Off",
-                                7 to "Weekly (7d)",
-                                30 to "Monthly (30d)"
-                            ).forEach { (days, label) ->
-                                val selected = uiState.avatarRotateDays == days
-                                FilterChip(
-                                    selected = selected,
-                                    onClick = { viewModel.updateAvatarRotateDays(context, days) },
-                                    label = {
-                                        Text(
-                                            text = label,
-                                            fontSize = 11.sp,
-                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
-                                        )
-                                    },
-                                    colors = FilterChipDefaults.filterChipColors(
-                                        selectedContainerColor = primaryTeal,
-                                        selectedLabelColor = Color.White,
-                                        containerColor = fieldBg,
-                                        labelColor = textSecondary
-                                    )
-                                )
-                            }
-                        }
-                    }
-
-                    if (!uiState.avatarLocalPath.isNullOrBlank()) {
-                        RowDivider(borderLight)
-                        OutlinedButton(
-                            onClick = { viewModel.removeAndShredUserAvatar(context) },
-                            enabled = !uiState.isSaving && !uiState.isUploadingAvatar,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = LithoqMetrics.smallButtonMinHeight),
-                            shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(1.dp, crimsonRed.copy(alpha = 0.35f)),
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = crimsonRed)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.DeleteOutline,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "Remove & Shred Photo",
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                    }
-                }
-            }
-
-            // Section: Account & Contacts
-            ProfileSectionHeader("ACCOUNT & CONTACTS")
-
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(16.dp),
-                color = cardWhite,
-                border = BorderStroke(1.dp, borderLight)
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 4.dp)
-                ) {
-                    ProfileDetailRow(
-                        label = "Display Name",
-                        value = uiState.displayName.ifBlank { "Not set" },
-                        actionLabel = "Edit",
-                        actionColor = primaryTeal,
-                        onActionClick = { viewModel.openEditNameDialog() }
-                    )
-
-                    RowDivider(borderLight)
-
-                    ProfileDetailRow(
-                        label = "Username",
-                        value = uiState.username.ifBlank { "Not set" }
-                    )
-
-                    RowDivider(borderLight)
-
-                    ProfileDetailRow(
-                        label = if (uiState.contactType.equals("EMAIL", ignoreCase = true)) {
-                            "Primary Email"
-                        } else {
-                            "Primary Contact"
-                        },
-                        value = uiState.contactNumber,
-                        actionLabel = "Change",
-                        actionColor = primaryTeal,
-                        onActionClick = { viewModel.openContactMigrationSheet() }
-                    )
-
-                    RowDivider(borderLight)
-
-                    ProfileDetailRow(
-                        label = "Recovery Email",
-                        value = uiState.emailId,
-                        valueColor = if (uiState.emailId == "Not configured") textMuted else textPrimary,
-                        actionLabel = if (uiState.emailId == "Not configured") "Add" else "Edit",
-                        actionColor = primaryTeal,
-                        onActionClick = { viewModel.openRecoveryEmailDialog() }
-                    )
-                }
-            }
-
-            // Section: Preferences & Settings
-            ProfileSectionHeader("ACCOUNT TOOLS")
-
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(16.dp),
-                color = cardWhite,
-                border = BorderStroke(1.dp, borderLight)
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 4.dp)
-                ) {
-                    ProfileActionRow(
-                        icon = Icons.Default.QrCode2,
-                        title = "Identity QR Code",
-                        subtitle = "Share your Account ID for verified encrypted chats",
-                        iconTint = primaryTeal,
+                    SelfProfileQuickAction(
+                        icon = Icons.Default.Edit,
+                        label = "Edit name",
                         iconBg = tealSoft,
+                        iconTint = primaryTeal,
+                        textColor = textPrimary,
+                        onClick = { viewModel.openEditNameDialog() }
+                    )
+                    SelfProfileQuickAction(
+                        icon = Icons.Default.QrCode2,
+                        label = "QR code",
+                        iconBg = tealSoft,
+                        iconTint = primaryTeal,
+                        textColor = textPrimary,
                         onClick = { viewModel.setQrSheetVisible(true) }
                     )
-
-                    RowDivider(borderLight)
-
-                    ProfileActionRow(
-                        icon = Icons.Default.Settings,
-                        title = "Settings",
-                        subtitle = "Linked devices, encryption keys, watchdog & security",
+                    SelfProfileQuickAction(
+                        icon = Icons.Default.ContentCopy,
+                        label = "Copy ID",
+                        iconBg = tealSoft,
                         iconTint = primaryTeal,
-                        iconBg = Color(0xFFF1F5F9),
-                        onClick = onNavigateToSettings
+                        textColor = textPrimary,
+                        onClick = {
+                            if (uiState.accountId.isNotBlank()) {
+                                clipboardManager.setText(AnnotatedString(uiState.accountId))
+                                Toast.makeText(context, "Account ID copied", Toast.LENGTH_SHORT).show()
+                            }
+                        }
                     )
-
-                    RowDivider(borderLight)
-
-                    ProfileActionRow(
-                        icon = Icons.AutoMirrored.Filled.Logout,
-                        title = "Log Out",
-                        subtitle = "End current session on this phone",
-                        iconTint = crimsonRed,
-                        iconBg = Color(0xFFFEF2F2),
-                        titleColor = crimsonRed,
-                        showChevron = false,
-                        onClick = { viewModel.logout(context, onLogoutClick) }
+                    SelfProfileQuickAction(
+                        icon = Icons.Default.Settings,
+                        label = "Settings",
+                        iconBg = tealSoft,
+                        iconTint = primaryTeal,
+                        textColor = textPrimary,
+                        onClick = onNavigateToSettings
                     )
                 }
             }
 
-            Spacer(modifier = Modifier.height(12.dp))
+            HorizontalDivider(color = dividerSubtle)
+
+            // ── Section: Account Details (Borderless rows) ──
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 16.dp, bottom = 6.dp)
+            ) {
+                ProfileSectionHeader(
+                    title = "ACCOUNT",
+                    modifier = Modifier.padding(horizontal = metrics.screenPaddingH, vertical = 4.dp)
+                )
+
+                ProfileActionRow(
+                    icon = Icons.Default.Person,
+                    title = uiState.displayName.ifBlank { "Set display name" },
+                    subtitle = "Display name",
+                    iconTint = textSecondary,
+                    horizontalPadding = metrics.screenPaddingH,
+                    onClick = { viewModel.openEditNameDialog() }
+                )
+
+                ProfileActionRow(
+                    icon = Icons.Default.AlternateEmail,
+                    title = uiState.username.ifBlank { "@user" },
+                    subtitle = "Username",
+                    iconTint = textSecondary,
+                    horizontalPadding = metrics.screenPaddingH,
+                    showChevron = false,
+                    onClick = {
+                        if (uiState.username.isNotBlank()) {
+                            clipboardManager.setText(AnnotatedString(uiState.username))
+                            Toast.makeText(context, "Username copied", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                )
+
+                ProfileActionRow(
+                    icon = Icons.Default.Badge,
+                    title = uiState.accountId.ifBlank { "Not available" },
+                    subtitle = "Account ID • Tap to copy",
+                    iconTint = textSecondary,
+                    horizontalPadding = metrics.screenPaddingH,
+                    isMonospaceTitle = true,
+                    trailingIcon = Icons.Default.ContentCopy,
+                    onClick = {
+                        if (uiState.accountId.isNotBlank()) {
+                            clipboardManager.setText(AnnotatedString(uiState.accountId))
+                            Toast.makeText(context, "Account ID copied", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                )
+
+                ProfileActionRow(
+                    icon = if (uiState.contactType.equals("EMAIL", ignoreCase = true)) {
+                        Icons.Default.Email
+                    } else {
+                        Icons.Default.Phone
+                    },
+                    title = uiState.contactNumber,
+                    subtitle = if (uiState.contactType.equals("EMAIL", ignoreCase = true)) {
+                        "Primary email • Tap to change"
+                    } else {
+                        "Primary phone • Tap to change"
+                    },
+                    iconTint = textSecondary,
+                    horizontalPadding = metrics.screenPaddingH,
+                    onClick = { viewModel.openContactMigrationSheet() }
+                )
+
+                ProfileActionRow(
+                    icon = Icons.Default.MarkEmailRead,
+                    title = uiState.emailId,
+                    subtitle = "Recovery email",
+                    iconTint = textSecondary,
+                    titleColor = if (uiState.emailId == "Not configured") textMuted else textPrimary,
+                    horizontalPadding = metrics.screenPaddingH,
+                    onClick = { viewModel.openRecoveryEmailDialog() }
+                )
+            }
+
+            HorizontalDivider(color = dividerSubtle)
+
+            // ── Section: Photo Privacy (No outlined chip cards) ──
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 16.dp, bottom = 6.dp)
+            ) {
+                ProfileSectionHeader(
+                    title = "PHOTO PRIVACY",
+                    modifier = Modifier.padding(horizontal = metrics.screenPaddingH, vertical = 4.dp)
+                )
+
+                ProfileActionRow(
+                    icon = Icons.Default.Visibility,
+                    title = "Who can see my photo",
+                    subtitle = visibilityLabel,
+                    iconTint = textSecondary,
+                    horizontalPadding = metrics.screenPaddingH,
+                    onClick = { showVisibilitySheet = true }
+                )
+
+                ProfileActionRow(
+                    icon = Icons.Default.Autorenew,
+                    title = "Auto-refresh photo",
+                    subtitle = autoRefreshLabel,
+                    iconTint = textSecondary,
+                    horizontalPadding = metrics.screenPaddingH,
+                    onClick = { showAutoRefreshSheet = true }
+                )
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { viewModel.togglePrivacyShield(context, !uiState.privacyShieldMode) }
+                        .padding(horizontal = metrics.screenPaddingH, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Shield,
+                            contentDescription = null,
+                            tint = textSecondary,
+                            modifier = Modifier.size(21.dp)
+                        )
+                        Spacer(modifier = Modifier.width(16.dp))
+                        Column {
+                            Text(
+                                text = "Privacy shield",
+                                color = textPrimary,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = "Use a softer, lower-detail profile photo",
+                                color = textSecondary,
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
+                    Switch(
+                        checked = uiState.privacyShieldMode,
+                        onCheckedChange = { viewModel.togglePrivacyShield(context, it) }
+                    )
+                }
+
+                if (!uiState.avatarLocalPath.isNullOrBlank()) {
+                    ProfileActionRow(
+                        icon = Icons.Default.DeleteOutline,
+                        title = "Remove profile photo",
+                        subtitle = "Revert to your initials",
+                        iconTint = crimsonRed,
+                        titleColor = crimsonRed,
+                        showChevron = false,
+                        horizontalPadding = metrics.screenPaddingH,
+                        onClick = {
+                            if (!uiState.isSaving && !uiState.isUploadingAvatar) {
+                                viewModel.removeAndShredUserAvatar(context)
+                            }
+                        }
+                    )
+                }
+            }
+
+            HorizontalDivider(color = dividerSubtle)
+
+            // ── Section: Session & App ──
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 12.dp)
+            ) {
+                ProfileActionRow(
+                    icon = Icons.Default.Settings,
+                    title = "Settings",
+                    subtitle = "Linked devices, privacy, and security",
+                    iconTint = textSecondary,
+                    horizontalPadding = metrics.screenPaddingH,
+                    onClick = onNavigateToSettings
+                )
+
+                ProfileActionRow(
+                    icon = Icons.AutoMirrored.Filled.Logout,
+                    title = "Log out",
+                    subtitle = "Sign out on this phone",
+                    iconTint = crimsonRed,
+                    titleColor = crimsonRed,
+                    showChevron = false,
+                    horizontalPadding = metrics.screenPaddingH,
+                    onClick = { viewModel.logout(context, onLogoutClick) }
+                )
+            }
+        }
+    }
+
+    // ── Photo Visibility Selector Bottom Sheet ──
+    SettingsBottomSheet(
+        isOpen = showVisibilitySheet,
+        onDismiss = { showVisibilitySheet = false },
+        title = "Who can see my photo",
+        subtitle = "Choose who can view your profile photo",
+        icon = Icons.Default.Visibility,
+        iconTint = primaryTeal,
+        iconBgColor = tealSoft
+    ) {
+        val visibilityOptions = listOf(
+            Triple("CONTACTS_ONLY", "Contacts only", "Only people saved in your contacts can see your photo"),
+            Triple("EVERYONE", "Everyone", "Anyone on Lithoq can see your photo"),
+            Triple("NOBODY", "Nobody", "Your profile shows initials instead of a photo")
+        )
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            visibilityOptions.forEach { (key, label, caption) ->
+                val selected = uiState.avatarVisibility == key
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (selected) tealSoft else Color.Transparent)
+                        .clickable {
+                            showVisibilitySheet = false
+                            viewModel.updateAvatarVisibility(context, key)
+                        }
+                        .padding(horizontal = 12.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = label,
+                            color = if (selected) primaryTeal else textPrimary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = caption,
+                            color = textSecondary,
+                            fontSize = 12.sp
+                        )
+                    }
+                    if (selected) {
+                        Icon(
+                            imageVector = Icons.Default.Check,
+                            contentDescription = "Selected",
+                            tint = primaryTeal,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // ── Photo Auto-Refresh Selector Bottom Sheet ──
+    SettingsBottomSheet(
+        isOpen = showAutoRefreshSheet,
+        onDismiss = { showAutoRefreshSheet = false },
+        title = "Auto-refresh photo",
+        subtitle = "Periodically rotate your encrypted photo key",
+        icon = Icons.Default.Autorenew,
+        iconTint = primaryTeal,
+        iconBgColor = tealSoft
+    ) {
+        val refreshOptions = listOf(
+            0 to "Off",
+            7 to "Every 7 days",
+            30 to "Every 30 days"
+        )
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            refreshOptions.forEach { (days, label) ->
+                val selected = uiState.avatarRotateDays == days
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (selected) tealSoft else Color.Transparent)
+                        .clickable {
+                            showAutoRefreshSheet = false
+                            viewModel.updateAvatarRotateDays(context, days)
+                        }
+                        .padding(horizontal = 12.dp, vertical = 13.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = label,
+                        color = if (selected) primaryTeal else textPrimary,
+                        fontSize = 15.sp,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+                    )
+                    if (selected) {
+                        Icon(
+                            imageVector = Icons.Default.Check,
+                            contentDescription = "Selected",
+                            tint = primaryTeal,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+            }
         }
     }
 
     // =========================================================================
-    // 1. EDIT DISPLAY NAME SHEET (Bottom-to-Up)
+    // 1. EDIT DISPLAY NAME SHEET
     // =========================================================================
     SettingsBottomSheet(
         isOpen = uiState.isEditNameDialogOpen,
         onDismiss = { viewModel.closeEditNameDialog() },
-        title = "Edit Display Name",
-        subtitle = "Shown to your contacts inside encrypted chats",
+        title = "Edit display name",
+        subtitle = "Shown to your contacts in chats",
         icon = Icons.Default.Edit,
         isDismissBlocked = uiState.isSaving
     ) {
-        OutlinedTextField(
-            value = uiState.tempDisplayName,
-            onValueChange = { viewModel.onTempDisplayNameChange(it) },
-            placeholder = {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(surfaceMuted)
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            contentAlignment = Alignment.CenterStart
+        ) {
+            if (uiState.tempDisplayName.isEmpty()) {
                 Text(
                     text = "Enter display name",
                     color = textMuted,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    fontSize = 15.sp
                 )
-            },
-            singleLine = true,
-            maxLines = 1,
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(14.dp),
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedContainerColor = fieldBg,
-                unfocusedContainerColor = fieldBg,
-                focusedBorderColor = primaryTeal,
-                unfocusedBorderColor = borderLight,
-                focusedTextColor = textPrimary,
-                unfocusedTextColor = textPrimary,
-                cursorColor = primaryTeal
+            }
+            BasicTextField(
+                value = uiState.tempDisplayName,
+                onValueChange = { viewModel.onTempDisplayNameChange(it) },
+                singleLine = true,
+                cursorBrush = SolidColor(primaryTeal),
+                textStyle = TextStyle(color = textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium),
+                modifier = Modifier.fillMaxWidth()
             )
-        )
+        }
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -684,13 +696,13 @@ fun ProfileScreen(
     }
 
     // =========================================================================
-    // 2. CONTACT NUMBER / EMAIL MIGRATION MODAL SHEET (2-Step OTP)
+    // 2. UPDATE PHONE OR EMAIL SHEET
     // =========================================================================
     if (uiState.showContactMigrationSheet) {
         ModalBottomSheet(
             onDismissRequest = { viewModel.closeContactMigrationSheet() },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            containerColor = cardWhite,
+            containerColor = Color.White,
             shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
             dragHandle = {
                 Box(
@@ -722,20 +734,20 @@ fun ProfileScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (uiState.contactMigrationOtpSent) "Verify New Contact" else "Change Primary Contact",
+                            text = if (uiState.contactMigrationOtpSent) "Verify new contact" else "Change primary contact",
                             color = textPrimary,
-                            fontSize = 17.5.sp,
+                            fontSize = 18.sp,
                             fontWeight = FontWeight.Bold
                         )
                         Text(
                             text = if (uiState.contactMigrationOtpSent) {
                                 "Enter the 6-digit code sent to ${uiState.contactMigrationMaskedTarget.ifBlank { uiState.tempNewContactInput }}"
                             } else {
-                                "Migrate your account to a new phone number or email address."
+                                "Update the phone number or email linked to your account."
                             },
                             color = textSecondary,
-                            fontSize = 12.5.sp,
-                            lineHeight = 17.sp
+                            fontSize = 13.sp,
+                            lineHeight = 18.sp
                         )
                     }
 
@@ -745,7 +757,7 @@ fun ProfileScreen(
                         modifier = Modifier
                             .size(32.dp)
                             .clip(CircleShape)
-                            .background(Color(0xFFF1F5F9))
+                            .background(surfaceMuted)
                     ) {
                         Icon(
                             imageVector = Icons.Default.Close,
@@ -768,51 +780,52 @@ fun ProfileScreen(
                         if (!otpSent) {
                             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text(
-                                    text = "NEW MOBILE NUMBER OR EMAIL",
+                                    text = "PHONE OR EMAIL",
                                     color = textSecondary,
-                                    fontSize = 11.sp,
+                                    fontSize = 11.5.sp,
                                     fontWeight = FontWeight.Bold,
                                     letterSpacing = 0.8.sp
                                 )
-                                OutlinedTextField(
-                                    value = uiState.tempNewContactInput,
-                                    onValueChange = { viewModel.onTempNewContactChange(it) },
-                                    modifier = Modifier.fillMaxWidth(),
-                                    placeholder = {
-                                        Text(
-                                            text = "+91 98765 43210 or name@example.com",
-                                            color = textMuted,
-                                            fontSize = 13.5.sp,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    },
-                                    leadingIcon = {
-                                        Icon(
-                                            imageVector = if (uiState.tempNewContactInput.contains("@")) {
-                                                Icons.Default.Email
-                                            } else {
-                                                Icons.Default.Phone
-                                            },
-                                            contentDescription = null,
-                                            tint = primaryTeal,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                    },
-                                    singleLine = true,
-                                    maxLines = 1,
-                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
-                                    shape = RoundedCornerShape(14.dp),
-                                    colors = OutlinedTextFieldDefaults.colors(
-                                        focusedContainerColor = fieldBg,
-                                        unfocusedContainerColor = fieldBg,
-                                        focusedBorderColor = primaryTeal,
-                                        unfocusedBorderColor = borderLight,
-                                        focusedTextColor = textPrimary,
-                                        unfocusedTextColor = textPrimary,
-                                        cursorColor = primaryTeal
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(surfaceMuted)
+                                        .padding(horizontal = 14.dp, vertical = 14.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = if (uiState.tempNewContactInput.contains("@")) {
+                                            Icons.Default.Email
+                                        } else {
+                                            Icons.Default.Phone
+                                        },
+                                        contentDescription = null,
+                                        tint = primaryTeal,
+                                        modifier = Modifier.size(18.dp)
                                     )
-                                )
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Box(modifier = Modifier.weight(1f)) {
+                                        if (uiState.tempNewContactInput.isEmpty()) {
+                                            Text(
+                                                text = "Phone number or email address",
+                                                color = textMuted,
+                                                fontSize = 14.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        BasicTextField(
+                                            value = uiState.tempNewContactInput,
+                                            onValueChange = { viewModel.onTempNewContactChange(it) },
+                                            singleLine = true,
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                                            cursorBrush = SolidColor(primaryTeal),
+                                            textStyle = TextStyle(color = textPrimary, fontSize = 14.5.sp),
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
+                                }
                             }
 
                             if (!uiState.contactMigrationError.isNullOrBlank()) {
@@ -841,7 +854,7 @@ fun ProfileScreen(
                                     )
                                 } else {
                                     Text(
-                                        text = "Send Verification Code",
+                                        text = "Send code",
                                         color = Color.White,
                                         fontSize = 14.5.sp,
                                         fontWeight = FontWeight.Bold
@@ -856,54 +869,51 @@ fun ProfileScreen(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
-                                        text = "6-DIGIT VERIFICATION CODE",
+                                        text = "VERIFICATION CODE",
                                         color = textSecondary,
-                                        fontSize = 11.sp,
+                                        fontSize = 11.5.sp,
                                         fontWeight = FontWeight.Bold,
                                         letterSpacing = 0.8.sp
                                     )
                                     Text(
                                         text = "${uiState.tempContactOtpInput.length}/6",
                                         color = if (uiState.tempContactOtpInput.length == 6) emeraldActive else textMuted,
-                                        fontSize = 11.sp,
+                                        fontSize = 11.5.sp,
                                         fontFamily = FontFamily.Monospace,
                                         fontWeight = FontWeight.SemiBold
                                     )
                                 }
-                                OutlinedTextField(
-                                    value = uiState.tempContactOtpInput,
-                                    onValueChange = { viewModel.onTempContactOtpChange(it) },
-                                    modifier = Modifier.fillMaxWidth(),
-                                    placeholder = {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(surfaceMuted)
+                                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                                    contentAlignment = Alignment.CenterStart
+                                ) {
+                                    if (uiState.tempContactOtpInput.isEmpty()) {
                                         Text(
                                             text = if (uiState.isDemoMode) "Enter 123456" else "Enter 6-digit code",
                                             color = textMuted,
-                                            fontSize = 13.5.sp,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
+                                            fontSize = 14.sp
                                         )
-                                    },
-                                    singleLine = true,
-                                    maxLines = 1,
-                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                                    textStyle = LocalTextStyle.current.copy(
-                                        fontFamily = FontFamily.Monospace,
-                                        fontSize = 16.sp,
-                                        letterSpacing = if (uiState.tempContactOtpInput.isNotEmpty()) 4.sp else 0.5.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = textPrimary
-                                    ),
-                                    shape = RoundedCornerShape(14.dp),
-                                    colors = OutlinedTextFieldDefaults.colors(
-                                        focusedContainerColor = fieldBg,
-                                        unfocusedContainerColor = fieldBg,
-                                        focusedBorderColor = primaryTeal,
-                                        unfocusedBorderColor = borderLight,
-                                        focusedTextColor = textPrimary,
-                                        unfocusedTextColor = textPrimary,
-                                        cursorColor = primaryTeal
+                                    }
+                                    BasicTextField(
+                                        value = uiState.tempContactOtpInput,
+                                        onValueChange = { viewModel.onTempContactOtpChange(it) },
+                                        singleLine = true,
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                                        cursorBrush = SolidColor(primaryTeal),
+                                        textStyle = TextStyle(
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 16.sp,
+                                            letterSpacing = if (uiState.tempContactOtpInput.isNotEmpty()) 4.sp else 0.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = textPrimary
+                                        ),
+                                        modifier = Modifier.fillMaxWidth()
                                     )
-                                )
+                                }
                             }
 
                             if (!uiState.contactMigrationError.isNullOrBlank()) {
@@ -932,7 +942,7 @@ fun ProfileScreen(
                                     )
                                 } else {
                                     Text(
-                                        text = "Verify & Migrate Contact",
+                                        text = "Verify & update",
                                         color = Color.White,
                                         fontSize = 14.5.sp,
                                         fontWeight = FontWeight.Bold
@@ -940,16 +950,12 @@ fun ProfileScreen(
                                 }
                             }
 
-                            OutlinedButton(
+                            TextButton(
                                 onClick = { viewModel.resetContactMigrationToInput() },
                                 enabled = !uiState.isContactMigrating,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = LithoqMetrics.smallButtonMinHeight),
-                                shape = RoundedCornerShape(14.dp),
-                                border = BorderStroke(1.dp, borderLight)
+                                modifier = Modifier.fillMaxWidth()
                             ) {
-                                Text("Change Target Contact", color = textPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+                                Text("Use a different number or email", color = textSecondary, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
                             }
                         }
                     }
@@ -959,47 +965,46 @@ fun ProfileScreen(
     }
 
     // =========================================================================
-    // 3. RECOVERY EMAIL SHEET (Bottom-to-Up)
+    // 3. RECOVERY EMAIL SHEET
     // =========================================================================
     SettingsBottomSheet(
         isOpen = uiState.showRecoveryEmailDialog,
         onDismiss = { viewModel.closeRecoveryEmailDialog() },
-        title = if (uiState.recoveryEmailOtpSent) "Verify Recovery Email" else "Emergency Recovery Email",
+        title = if (uiState.recoveryEmailOtpSent) "Verify recovery email" else "Recovery email",
         subtitle = if (uiState.recoveryEmailOtpSent) {
             "Enter the 6-digit code sent to ${uiState.tempEmailInput}"
         } else {
-            "Receive recovery verification codes if your primary device is lost"
+            "Used to verify your account if you lose access to this phone"
         },
         icon = Icons.Default.Email,
         isDismissBlocked = uiState.isSaving
     ) {
         if (!uiState.recoveryEmailOtpSent) {
-            OutlinedTextField(
-                value = uiState.tempEmailInput,
-                onValueChange = { viewModel.onTempEmailChange(it) },
-                placeholder = {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(surfaceMuted)
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                contentAlignment = Alignment.CenterStart
+            ) {
+                if (uiState.tempEmailInput.isEmpty()) {
                     Text(
                         text = "name@example.com",
                         color = textMuted,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        fontSize = 14.5.sp
                     )
-                },
-                singleLine = true,
-                maxLines = 1,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedContainerColor = fieldBg,
-                    unfocusedContainerColor = fieldBg,
-                    focusedBorderColor = primaryTeal,
-                    unfocusedBorderColor = borderLight,
-                    focusedTextColor = textPrimary,
-                    unfocusedTextColor = textPrimary,
-                    cursorColor = primaryTeal
+                }
+                BasicTextField(
+                    value = uiState.tempEmailInput,
+                    onValueChange = { viewModel.onTempEmailChange(it) },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                    cursorBrush = SolidColor(primaryTeal),
+                    textStyle = TextStyle(color = textPrimary, fontSize = 15.sp),
+                    modifier = Modifier.fillMaxWidth()
                 )
-            )
+            }
 
             if (uiState.emailId != "Not configured") {
                 TextButton(
@@ -1008,36 +1013,35 @@ fun ProfileScreen(
                 ) {
                     Icon(Icons.Default.DeleteOutline, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text("Remove current recovery email", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Text("Remove recovery email", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
         } else {
-            OutlinedTextField(
-                value = uiState.tempOtpInput,
-                onValueChange = { viewModel.onTempOtpChange(it) },
-                placeholder = {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(surfaceMuted)
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                contentAlignment = Alignment.CenterStart
+            ) {
+                if (uiState.tempOtpInput.isEmpty()) {
                     Text(
-                        text = if (uiState.isDemoMode) "Enter 123456" else "Enter 6-digit OTP",
+                        text = if (uiState.isDemoMode) "Enter 123456" else "Enter 6-digit code",
                         color = textMuted,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        fontSize = 14.5.sp
                     )
-                },
-                singleLine = true,
-                maxLines = 1,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedContainerColor = fieldBg,
-                    unfocusedContainerColor = fieldBg,
-                    focusedBorderColor = primaryTeal,
-                    unfocusedBorderColor = borderLight,
-                    focusedTextColor = textPrimary,
-                    unfocusedTextColor = textPrimary,
-                    cursorColor = primaryTeal
+                }
+                BasicTextField(
+                    value = uiState.tempOtpInput,
+                    onValueChange = { viewModel.onTempOtpChange(it) },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    cursorBrush = SolidColor(primaryTeal),
+                    textStyle = TextStyle(color = textPrimary, fontSize = 15.sp),
+                    modifier = Modifier.fillMaxWidth()
                 )
-            )
+            }
         }
 
         Row(
@@ -1066,7 +1070,7 @@ fun ProfileScreen(
                 colors = ButtonDefaults.buttonColors(containerColor = primaryTeal)
             ) {
                 Text(
-                    text = if (!uiState.recoveryEmailOtpSent) "Send Code" else "Verify & Link",
+                    text = if (!uiState.recoveryEmailOtpSent) "Send code" else "Verify",
                     fontWeight = FontWeight.Bold,
                     color = Color.White
                 )
@@ -1075,14 +1079,14 @@ fun ProfileScreen(
     }
 
     // =========================================================================
-    // 4. MY IDENTITY QR SHEET (Bottom-to-Up)
+    // 4. MY QR CODE SHEET
     // =========================================================================
     val qrPayload = "lithoq://identity?id=${uiState.accountId}&u=${uiState.username.removePrefix("@")}"
     SettingsBottomSheet(
         isOpen = uiState.showQrSheet,
         onDismiss = { viewModel.setQrSheetVisible(false) },
-        title = "My Sovereign ID",
-        subtitle = "${uiState.username} • ${uiState.accountId}",
+        title = "My QR code",
+        subtitle = uiState.username,
         icon = Icons.Default.QrCode2
     ) {
         Column(
@@ -1090,24 +1094,18 @@ fun ProfileScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = Color.White,
-                border = BorderStroke(1.dp, borderLight)
-            ) {
-                QrCodeCanvas(
-                    payload = qrPayload,
-                    modifier = Modifier
-                        .padding(14.dp)
-                        .size(180.dp),
-                    darkColor = textPrimary,
-                    lightColor = Color.White
-                )
-            }
+            QrCodeCanvas(
+                payload = qrPayload,
+                modifier = Modifier
+                    .padding(6.dp)
+                    .size(180.dp),
+                darkColor = textPrimary,
+                lightColor = Color.White
+            )
             Text(
                 text = uiState.displayName.ifBlank { uiState.username },
                 color = textPrimary,
-                fontSize = 15.sp,
+                fontSize = 16.sp,
                 fontWeight = FontWeight.Bold
             )
             Text(
@@ -1145,24 +1143,25 @@ fun ProfileScreen(
     }
 
     // =========================================================================
-    // 5. CIRCULAR AVATAR SOURCE SHEET & EXIF-STRIPPED PREVIEW + ERROR UX
+    // 5. PROFILE PHOTO SOURCE SHEET & PREVIEW
     // =========================================================================
     SettingsBottomSheet(
         isOpen = uiState.showAvatarSourceSheet,
         onDismiss = { viewModel.dismissAvatarSourceSheet() },
-        title = "Circular Profile Photo",
-        subtitle = "EXIF, GPS & camera metadata are stripped immediately on pick",
+        title = "Profile photo",
+        subtitle = "Location and camera details are removed automatically",
         icon = Icons.Default.AccountCircle,
         iconTint = primaryTeal,
         iconBgColor = tealSoft
     ) {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             ProfileActionRow(
                 icon = Icons.Default.PhotoLibrary,
-                title = "Choose from Gallery",
-                subtitle = "Crop 1:1 circle, scrub metadata & upload via Sphinx onion tunnel",
+                title = "Choose from gallery",
+                subtitle = "Pick an existing photo",
                 iconTint = primaryTeal,
-                iconBg = tealSoft,
+                horizontalPadding = 6.dp,
+                showChevron = false,
                 onClick = {
                     viewModel.dismissAvatarSourceSheet()
                     avatarPickerLauncher.launch("image/*")
@@ -1170,10 +1169,11 @@ fun ProfileScreen(
             )
             ProfileActionRow(
                 icon = Icons.Default.CameraAlt,
-                title = "Take Photo",
-                subtitle = "Captured in memory cleanly — no raw EXIF file saved to gallery",
+                title = "Take photo",
+                subtitle = "Capture a new profile photo",
                 iconTint = primaryTeal,
-                iconBg = tealSoft,
+                horizontalPadding = 6.dp,
+                showChevron = false,
                 onClick = {
                     viewModel.dismissAvatarSourceSheet()
                     avatarCameraLauncher.launch(null)
@@ -1182,11 +1182,11 @@ fun ProfileScreen(
             if (!uiState.avatarLocalPath.isNullOrBlank()) {
                 ProfileActionRow(
                     icon = Icons.Default.DeleteForever,
-                    title = "Remove & Shred Photo",
-                    subtitle = "Permanently crypto-shred vault blob and clear contacts' caches",
+                    title = "Remove photo",
+                    subtitle = "Revert to your initials",
                     iconTint = crimsonRed,
-                    iconBg = Color(0xFFFEF2F2),
                     titleColor = crimsonRed,
+                    horizontalPadding = 6.dp,
                     showChevron = false,
                     onClick = { viewModel.removeAndShredUserAvatar(context) }
                 )
@@ -1196,7 +1196,7 @@ fun ProfileScreen(
 
     AvatarScrubPreviewSheet(
         isOpen = uiState.showAvatarPreviewSheet,
-        title = "Profile Photo Ready",
+        title = "Profile photo",
         cleanBytes = uiState.pendingAvatarCleanBytes,
         outputMimeType = uiState.pendingAvatarMimeType,
         privacyShieldMode = uiState.privacyShieldMode,
@@ -1228,113 +1228,88 @@ fun ProfileScreen(
 }
 
 @Composable
-private fun ProfileSectionHeader(title: String) {
-    Text(
-        text = title,
-        color = Color(0xFF64748B),
-        fontSize = 11.sp,
-        fontWeight = FontWeight.Bold,
-        letterSpacing = 0.8.sp,
-        modifier = Modifier.padding(start = 4.dp)
-    )
-}
-
-@Composable
-private fun ProfileDetailRow(
+private fun SelfProfileQuickAction(
+    icon: ImageVector,
     label: String,
-    value: String,
-    valueColor: Color = Color(0xFF0F172A),
-    actionLabel: String? = null,
-    actionColor: Color = Color(0xFF1E758C),
-    onActionClick: (() -> Unit)? = null
+    iconBg: Color,
+    iconTint: Color,
+    textColor: Color,
+    onClick: () -> Unit
 ) {
-    Row(
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 12.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 6.dp)
     ) {
+        Box(
+            modifier = Modifier
+                .size(46.dp)
+                .clip(CircleShape)
+                .background(iconBg),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = iconTint,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+        Spacer(modifier = Modifier.height(6.dp))
         Text(
             text = label,
-            color = Color(0xFF64748B),
-            fontSize = 13.sp,
-            modifier = Modifier.weight(0.38f),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
+            color = textColor,
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.Medium
         )
-
-        Row(
-            modifier = Modifier.weight(0.62f),
-            horizontalArrangement = Arrangement.End,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = value,
-                color = valueColor,
-                fontSize = 13.5.sp,
-                fontWeight = FontWeight.SemiBold,
-                textAlign = TextAlign.End,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f, fill = false)
-            )
-
-            if (!actionLabel.isNullOrBlank() && onActionClick != null) {
-                Spacer(modifier = Modifier.width(8.dp))
-                Surface(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable(onClick = onActionClick),
-                    color = actionColor.copy(alpha = 0.12f),
-                    shape = RoundedCornerShape(8.dp)
-                ) {
-                    Text(
-                        text = actionLabel,
-                        color = actionColor,
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
-                    )
-                }
-            }
-        }
     }
 }
 
 @Composable
+private fun ProfileSectionHeader(
+    title: String,
+    modifier: Modifier = Modifier
+) {
+    Text(
+        text = title,
+        color = Color(0xFF64748B),
+        fontSize = 11.5.sp,
+        fontWeight = FontWeight.Bold,
+        letterSpacing = 0.8.sp,
+        modifier = modifier
+    )
+}
+
+@Composable
 private fun ProfileActionRow(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    icon: ImageVector,
     title: String,
     subtitle: String,
     iconTint: Color,
-    iconBg: Color,
+    horizontalPadding: Dp,
     titleColor: Color = Color(0xFF0F172A),
     showChevron: Boolean = true,
+    isMonospaceTitle: Boolean = false,
+    trailingIcon: ImageVector? = null,
     onClick: () -> Unit
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
-            .padding(vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp)
+            .padding(horizontal = horizontalPadding, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        Box(
-            modifier = Modifier
-                .size(38.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(iconBg),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = iconTint,
-                modifier = Modifier.size(19.dp)
-            )
-        }
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = iconTint,
+            modifier = Modifier.size(21.dp)
+        )
+
+        Spacer(modifier = Modifier.width(16.dp))
 
         Column(
             modifier = Modifier.weight(1f),
@@ -1343,34 +1318,39 @@ private fun ProfileActionRow(
             Text(
                 text = title,
                 color = titleColor,
-                fontSize = 14.5.sp,
-                fontWeight = FontWeight.SemiBold,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Medium,
+                fontFamily = if (isMonospaceTitle) FontFamily.Monospace else FontFamily.Default,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
-            Text(
-                text = subtitle,
-                color = Color(0xFF64748B),
-                fontSize = 12.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            if (subtitle.isNotBlank()) {
+                Text(
+                    text = subtitle,
+                    color = Color(0xFF64748B),
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
 
-        if (showChevron) {
+        if (trailingIcon != null) {
+            Icon(
+                imageVector = trailingIcon,
+                contentDescription = null,
+                tint = Color(0xFF1E758C),
+                modifier = Modifier.size(18.dp)
+            )
+        } else if (showChevron) {
             Icon(
                 imageVector = Icons.Default.ChevronRight,
                 contentDescription = null,
                 tint = Color(0xFF94A3B8),
-                modifier = Modifier.size(20.dp)
+                modifier = Modifier.size(18.dp)
             )
         }
     }
-}
-
-@Composable
-private fun RowDivider(color: Color) {
-    HorizontalDivider(color = color.copy(alpha = 0.7f), thickness = 0.8.dp)
 }
 
 @Preview(name = "Profile Screen", showSystemUi = true)

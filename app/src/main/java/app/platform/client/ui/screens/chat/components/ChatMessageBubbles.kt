@@ -123,9 +123,9 @@ fun ReceivedMessageBubble(
             border = when {
                 isSearchFocused -> BorderStroke(1.5.dp, Color(0xFFEAB308))
                 isBlockedSender -> BorderStroke(1.dp, dangerBorder)
-                else -> BorderStroke(0.6.dp, borderLight)
+                else -> BorderStroke(0.5.dp, Color(0xFFE1EBF0))
             },
-            shadowElevation = if (isSearchFocused) 4.dp else 0.8.dp
+            shadowElevation = if (isSearchFocused) 4.dp else 1.dp
         ) {
             Column(
                 modifier = Modifier
@@ -205,7 +205,7 @@ fun ReceivedMessageBubble(
                         replySender = message.replyToSender ?: "Replied message",
                         replyText = message.replyToText,
                         accentColor = if (isBlockedSender) dangerRed else accentColor,
-                        bubbleBackground = if (isBlockedSender) Color(0xFFFEE2E2).copy(alpha = 0.65f) else Color(0xFFF1F5F9),
+                        bubbleBackground = if (isBlockedSender) Color(0xFFFEE2E2).copy(alpha = 0.65f) else Color(0xFFF2F7FA),
                         isBlockedTarget = isBlockedReplyTarget,
                         isPeeked = isBlockedReplyPeeked,
                         onPeekToggle = onToggleBlockedReplyPeek
@@ -369,8 +369,8 @@ fun SentMessageBubble(
                 bottomEnd = 2.dp,
                 bottomStart = 16.dp
             ),
-            color = Color(0xFFE7FFDB),
-            border = if (isSearchFocused) BorderStroke(1.5.dp, Color(0xFFEAB308)) else BorderStroke(0.5.dp, Color(0xFFD4EFC7)),
+            color = Color(0xFFD8F0F4),
+            border = if (isSearchFocused) BorderStroke(1.5.dp, Color(0xFFEAB308)) else BorderStroke(0.5.dp, Color(0xFFBEE0E8)),
             shadowElevation = if (isSearchFocused) 4.dp else 0.8.dp
         ) {
             Column(
@@ -382,7 +382,7 @@ fun SentMessageBubble(
                         replySender = message.replyToSender ?: "You",
                         replyText = message.replyToText,
                         accentColor = Color(0xFF1E758C),
-                        bubbleBackground = Color(0xFFD7F2C9),
+                        bubbleBackground = Color(0xFFC7E7EF),
                         isBlockedTarget = isBlockedReplyTarget,
                         isPeeked = isBlockedReplyPeeked,
                         onPeekToggle = onToggleBlockedReplyPeek
@@ -462,7 +462,7 @@ private fun SentMessageMetaRow(
             Icon(
                 imageVector = Icons.Default.PushPin,
                 contentDescription = "Pinned",
-                tint = Color(0xFF667781),
+                tint = Color(0xFF4F6B75),
                 modifier = Modifier
                     .size(11.dp)
                     .padding(end = 2.dp)
@@ -482,7 +482,7 @@ private fun SentMessageMetaRow(
             Icon(
                 imageVector = Icons.Default.Schedule,
                 contentDescription = "Disappearing message",
-                tint = textSecondary,
+                tint = Color(0xFF4F6B75),
                 modifier = Modifier
                     .size(11.dp)
                     .padding(end = 3.dp)
@@ -491,25 +491,25 @@ private fun SentMessageMetaRow(
         Text(
             text = message.timestamp,
             fontSize = 10.sp,
-            color = Color(0xFF667781)
+            color = Color(0xFF4F6B75)
         )
         Spacer(modifier = Modifier.width(3.dp))
 
         val (statusIcon, statusTint, statusDesc) = when {
             message.status == "SENDING" || message.id.startsWith("temp_") -> {
-                Triple(Icons.Default.AccessTime, Color(0xFF8696A0), "Sending")
+                Triple(Icons.Default.AccessTime, Color(0xFF5D7A84), "Sending")
             }
             message.status == "FAILED" -> {
                 Triple(Icons.Default.ErrorOutline, Color(0xFFEF4444), "Failed to send")
             }
             message.status == "READ" || message.isRead -> {
-                Triple(Icons.Default.DoneAll, Color(0xFF53BDEB), "Read")
+                Triple(Icons.Default.DoneAll, Color(0xFF0284C7), "Read")
             }
             message.status == "DELIVERED" || message.isDelivered -> {
-                Triple(Icons.Default.DoneAll, Color(0xFF8696A0), "Delivered")
+                Triple(Icons.Default.DoneAll, Color(0xFF5D7A84), "Delivered")
             }
             else -> {
-                Triple(Icons.Default.Done, Color(0xFF8696A0), "Sent")
+                Triple(Icons.Default.Done, Color(0xFF5D7A84), "Sent")
             }
         }
 
@@ -563,9 +563,9 @@ private fun InlineTimestampMessageText(
         content = {
             Text(
                 text = text,
-                fontSize = 13.sp,
+                fontSize = 14.sp,
                 color = textColor,
-                lineHeight = 17.5.sp,
+                lineHeight = 19.sp,
                 onTextLayout = { layoutHolder[0] = it },
                 modifier = textModifier
             )

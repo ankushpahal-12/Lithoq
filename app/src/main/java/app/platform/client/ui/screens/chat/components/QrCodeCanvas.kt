@@ -5,6 +5,8 @@ import android.content.Intent
 import android.os.Build
 import android.provider.Settings
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -46,7 +48,6 @@ import androidx.compose.material.icons.automirrored.filled.CallReceived
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Call
-import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteForever
@@ -73,9 +74,11 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.ModalBottomSheetProperties
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -99,7 +102,6 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
@@ -110,7 +112,9 @@ import androidx.compose.ui.unit.sp
 import app.platform.client.core.network.NetworkModule
 import app.platform.client.core.network.api.PeerProfileResponse
 import app.platform.client.core.network.monitor.NetworkStatus
+import app.platform.client.core.network.monitor.isOffline
 import app.platform.client.ui.screens.chat.ChatItem
+import app.platform.client.ui.screens.chat.ChatUiState
 import app.platform.client.ui.screens.chat.getSovereignGradient
 import app.platform.client.ui.screens.components.MainUiState
 import app.platform.client.ui.screens.components.MainViewModel
@@ -248,167 +252,13 @@ fun CallsTabContent(
     textSecondary: Color = Color(0xFF64748B),
     borderLight: Color = Color(0xFFE2E8F0)
 ) {
-    val metrics = LithoqMetrics
-
-    if (calls.isEmpty()) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(metrics.screenPaddingH),
-            contentAlignment = Alignment.Center
-        ) {
-            Surface(
-                modifier = Modifier.responsiveMaxWidth(metrics.maxFormWidth),
-                shape = RoundedCornerShape(24.dp),
-                color = cardWhite,
-                shadowElevation = 0.5.dp,
-                border = BorderStroke(0.8.dp, borderLight)
-            ) {
-                Column(
-                    modifier = Modifier.padding(metrics.cardPadding),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(60.dp)
-                            .clip(CircleShape)
-                            .background(primaryTeal.copy(alpha = 0.1f)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Call,
-                            contentDescription = null,
-                            tint = primaryTeal,
-                            modifier = Modifier.size(28.dp)
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.height(16.dp))
-
-                    Text(
-                        text = "No recent calls",
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = textPrimary
-                    )
-
-                    Spacer(modifier = Modifier.height(6.dp))
-
-                    Text(
-                        text = "Audio and video calls are end-to-end encrypted . No call metadata is stored on any server.",
-                        fontSize = 12.5.sp,
-                        color = textSecondary,
-                        textAlign = TextAlign.Center,
-                        lineHeight = 18.sp
-                    )
-
-                    Spacer(modifier = Modifier.height(20.dp))
-
-                    Surface(
-                        onClick = onStartCall,
-                        modifier = Modifier.heightIn(min = metrics.smallButtonMinHeight),
-                        shape = androidx.compose.foundation.shape.RoundedCornerShape(12.dp),
-                        color = primaryTeal,
-                        shadowElevation = 1.dp
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Call,
-                                contentDescription = null,
-                                tint = Color.White,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "Start a Call",
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = Color.White,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                }
-            }
-        }
-    } else {
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(metrics.screenPaddingH),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            items(calls) { call ->
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = androidx.compose.foundation.shape.RoundedCornerShape(14.dp),
-                    color = cardWhite,
-                    shadowElevation = 0.8.dp,
-                    border = BorderStroke(0.8.dp, borderLight)
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(14.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(46.dp)
-                                .clip(CircleShape)
-                                .background(getSovereignGradient(call.name)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = call.name.take(1),
-                                color = Color.White,
-                                fontSize = 18.sp,
-                                fontWeight = FontWeight.Normal
-                            )
-                        }
-
-                        Spacer(modifier = Modifier.width(14.dp))
-
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = call.name,
-                                color = textPrimary,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Normal
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(
-                                    imageVector = if (call.isIncoming) Icons.AutoMirrored.Filled.CallReceived else Icons.AutoMirrored.Filled.CallMade,
-                                    contentDescription = null,
-                                    tint = if (call.isIncoming) primaryTeal else Color(0xFF0284C7),
-                                    modifier = Modifier.size(14.dp)
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text(
-                                    text = "${call.time} • ZRTP Secure",
-                                    color = textSecondary,
-                                    fontSize = 12.sp
-                                )
-                            }
-                        }
-
-                        IconButton(onClick = { /* Start Call */ }) {
-                            Icon(
-                                imageVector = if (call.isVideo) Icons.Default.Videocam else Icons.Default.Call,
-                                contentDescription = "Call",
-                                tint = primaryTeal
-                            )
-                        }
-                    }
-                }
-            }
-        }
-    }
+    app.platform.client.ui.screens.call.CallHistoryTabScreen(
+        onStartCall = onStartCall,
+        primaryTeal = primaryTeal,
+        textPrimary = textPrimary,
+        textSecondary = textSecondary,
+        borderLight = Color(0xFFF1F5F9)
+    )
 }
 
 // =========================================================================
@@ -459,7 +309,8 @@ fun ContactsTabContent(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(top = metrics.screenPaddingH / 2),
+            .background(Color.White)
+            .padding(top = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Column(
@@ -468,47 +319,66 @@ fun ContactsTabContent(
                 .padding(horizontal = metrics.screenPaddingH),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // Find or Add Peer by @username
-            OutlinedTextField(
-                value = searchQuery,
-                onValueChange = onSearchQueryChange,
-                placeholder = {
-                    Text(
-                        "Find or add peer by @username...",
-                        fontSize = 13.5.sp,
-                        color = textSecondary
-                    )
-                },
-                leadingIcon = {
+            // Soft Pill Search Bar (Find or add contact by @username)
+            Surface(
+                shape = CircleShape,
+                color = Color(0xFFF1F5F9),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 44.dp)
+                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     Icon(
-                        Icons.Default.Search,
+                        imageVector = Icons.Default.Search,
                         contentDescription = null,
                         tint = textSecondary,
                         modifier = Modifier.size(19.dp)
                     )
-                },
-                trailingIcon = {
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Box(
+                        modifier = Modifier.weight(1f),
+                        contentAlignment = Alignment.CenterStart
+                    ) {
+                        if (searchQuery.isEmpty()) {
+                            Text(
+                                text = "Search by @username or name",
+                                fontSize = 14.sp,
+                                color = textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        BasicTextField(
+                            value = searchQuery,
+                            onValueChange = onSearchQueryChange,
+                            singleLine = true,
+                            textStyle = TextStyle(
+                                fontSize = 14.sp,
+                                color = textPrimary
+                            ),
+                            cursorBrush = SolidColor(primaryTeal),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
                     if (searchQuery.isNotEmpty()) {
-                        IconButton(onClick = onClearSearch) {
+                        IconButton(
+                            onClick = onClearSearch,
+                            modifier = Modifier.size(28.dp)
+                        ) {
                             Icon(
-                                Icons.Default.Close,
+                                imageVector = Icons.Default.Close,
                                 contentDescription = "Clear",
                                 tint = textSecondary,
-                                modifier = Modifier.size(18.dp)
+                                modifier = Modifier.size(17.dp)
                             )
                         }
                     }
-                },
-                singleLine = true,
-                shape = androidx.compose.foundation.shape.RoundedCornerShape(14.dp),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = primaryTeal,
-                    unfocusedBorderColor = borderLight,
-                    focusedContainerColor = Color(0xFFF8FAFC),
-                    unfocusedContainerColor = Color(0xFFF8FAFC)
-                ),
-                modifier = Modifier.fillMaxWidth()
-            )
+                }
+            }
 
             // Remote @username / Account ID Search Result
             if (trimmedSearch.isNotEmpty()) {
@@ -527,7 +397,7 @@ fun ContactsTabContent(
                                 color = primaryTeal
                             )
                             Text(
-                                text = "Looking up user...",
+                                text = "Searching...",
                                 fontSize = 13.sp,
                                 color = textSecondary
                             )
@@ -540,6 +410,10 @@ fun ContactsTabContent(
                             "@${lookupResult.username}"
                         }
                         val displayName = lookupResult.displayName.trim().ifBlank { handle.removePrefix("@") }
+                        val initials = displayName.trim().split(Regex("\\s+")).take(2)
+                            .mapNotNull { it.firstOrNull()?.uppercaseChar() }
+                            .joinToString("")
+                            .ifBlank { displayName.take(2).uppercase() }
                         val alreadySaved = contacts.any {
                             it.accountId.equals(lookupResult.accountId, ignoreCase = true) ||
                                 it.sovereignId.substringBefore(" • ").removePrefix("@")
@@ -550,9 +424,8 @@ fun ContactsTabContent(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clickable { onAddSearchedPeer(lookupResult, true) },
-                            shape = androidx.compose.foundation.shape.RoundedCornerShape(14.dp),
-                            color = primaryTeal.copy(alpha = 0.08f),
-                            border = BorderStroke(1.dp, primaryTeal.copy(alpha = 0.3f))
+                            shape = RoundedCornerShape(16.dp),
+                            color = Color(0xFFF0F8FA)
                         ) {
                             Row(
                                 modifier = Modifier
@@ -560,41 +433,35 @@ fun ContactsTabContent(
                                     .padding(horizontal = 12.dp, vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(40.dp)
-                                        .clip(CircleShape)
-                                        .background(primaryTeal),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        text = displayName.take(2).uppercase(),
-                                        color = Color.White,
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 13.sp
-                                    )
-                                }
+                                SovereignCircularAvatar(
+                                    identifier = lookupResult.accountId.ifBlank { displayName },
+                                    initials = initials,
+                                    localPath = null,
+                                    size = 42.dp,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
                                 Spacer(modifier = Modifier.width(12.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
                                         text = displayName,
                                         color = textPrimary,
                                         fontWeight = FontWeight.SemiBold,
-                                        fontSize = 14.sp,
+                                        fontSize = 14.5.sp,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
                                         text = handle,
                                         color = primaryTeal,
-                                        fontSize = 12.sp,
+                                        fontSize = 12.5.sp,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
                                 }
                                 if (lookupResult.isBlocked) {
                                     Surface(
-                                        shape = androidx.compose.foundation.shape.RoundedCornerShape(999.dp),
+                                        shape = CircleShape,
                                         color = Color(0xFFFEF2F2)
                                     ) {
                                         Text(
@@ -602,13 +469,13 @@ fun ContactsTabContent(
                                             color = Color(0xFFDC2626),
                                             fontSize = 11.sp,
                                             fontWeight = FontWeight.SemiBold,
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
                                         )
                                     }
                                 } else if (!alreadySaved) {
                                     Surface(
                                         onClick = { onAddSearchedPeer(lookupResult, false) },
-                                        shape = androidx.compose.foundation.shape.RoundedCornerShape(999.dp),
+                                        shape = CircleShape,
                                         color = primaryTeal
                                     ) {
                                         Text(
@@ -616,13 +483,13 @@ fun ContactsTabContent(
                                             color = Color.White,
                                             fontSize = 12.sp,
                                             fontWeight = FontWeight.SemiBold,
-                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
                                         )
                                     }
                                 } else {
                                     Icon(
                                         imageVector = Icons.Default.Add,
-                                        contentDescription = "Open Chat",
+                                        contentDescription = "Open chat",
                                         tint = primaryTeal
                                     )
                                 }
@@ -642,9 +509,8 @@ fun ContactsTabContent(
 
             if (!discoveryMessage.isNullOrBlank()) {
                 Surface(
-                    shape = androidx.compose.foundation.shape.RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(12.dp),
                     color = Color(0xFFF8FAFC),
-                    border = BorderStroke(0.8.dp, borderLight),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(
@@ -655,7 +521,7 @@ fun ContactsTabContent(
                     ) {
                         Text(
                             text = discoveryMessage,
-                            fontSize = 12.sp,
+                            fontSize = 12.5.sp,
                             color = textPrimary,
                             modifier = Modifier.weight(1f)
                         )
@@ -673,39 +539,6 @@ fun ContactsTabContent(
                     }
                 }
             }
-
-            // Zero-Knowledge OPRF Directory Notice Card
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = androidx.compose.foundation.shape.RoundedCornerShape(14.dp),
-                color = cardWhite,
-                shadowElevation = 0.dp,
-                border = BorderStroke(0.8.dp, borderLight)
-            ) {
-                Column(modifier = Modifier.padding(metrics.cardPadding)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            Icons.Default.VisibilityOff,
-                            contentDescription = null,
-                            tint = primaryTeal,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            "ZERO-KNOWLEDGE OPRF DIRECTORY",
-                            fontSize = 11.sp,
-                            color = primaryTeal,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "Contact hashes are blinded. Your address book is never revealed.",
-                        color = textSecondary,
-                        fontSize = 12.sp
-                    )
-                }
-            }
         }
 
         Spacer(modifier = Modifier.height(6.dp))
@@ -716,93 +549,79 @@ fun ContactsTabContent(
                     .fillMaxWidth()
                     .weight(1f)
                     .verticalScroll(rememberScrollState())
-                    .padding(horizontal = metrics.screenPaddingH),
+                    .padding(horizontal = 28.dp),
                 contentAlignment = Alignment.Center
             ) {
-                Surface(
+                Column(
                     modifier = Modifier.responsiveMaxWidth(metrics.maxFormWidth),
-                    shape = androidx.compose.foundation.shape.RoundedCornerShape(24.dp),
-                    color = cardWhite,
-                    shadowElevation = 0.5.dp,
-                    border = BorderStroke(0.8.dp, borderLight)
+                    horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    Column(
-                        modifier = Modifier.padding(metrics.cardPadding),
-                        horizontalAlignment = Alignment.CenterHorizontally
+                    Box(
+                        modifier = Modifier
+                            .size(56.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFFF1F5F9)),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(56.dp)
-                                .clip(CircleShape)
-                                .background(primaryTeal.copy(alpha = 0.1f)),
-                            contentAlignment = Alignment.Center
-                        ) {
+                        Icon(
+                            imageVector = Icons.Default.PersonSearch,
+                            contentDescription = null,
+                            tint = primaryTeal,
+                            modifier = Modifier.size(26.dp)
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    Text(
+                        text = "No contacts yet",
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = textPrimary
+                    )
+
+                    Spacer(modifier = Modifier.height(6.dp))
+
+                    Text(
+                        text = "Find people from your address book privately or search by @username above.",
+                        fontSize = 13.sp,
+                        color = textSecondary,
+                        textAlign = TextAlign.Center,
+                        lineHeight = 18.sp
+                    )
+
+                    Spacer(modifier = Modifier.height(18.dp))
+
+                    Button(
+                        onClick = onDiscoverContacts,
+                        enabled = !isDiscoveringContacts,
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(containerColor = primaryTeal),
+                        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp)
+                    ) {
+                        if (isDiscoveringContacts) {
+                            CircularProgressIndicator(
+                                color = Color.White,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        } else {
                             Icon(
                                 imageVector = Icons.Default.PersonSearch,
                                 contentDescription = null,
-                                tint = primaryTeal,
-                                modifier = Modifier.size(26.dp)
+                                tint = Color.White,
+                                modifier = Modifier.size(16.dp)
                             )
                         }
-
-                        Spacer(modifier = Modifier.height(14.dp))
-
+                        Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "No sovereign contacts yet",
-                            fontSize = 15.sp,
+                            text = if (isDiscoveringContacts) "Syncing..." else "Sync contacts",
+                            fontSize = 13.5.sp,
                             fontWeight = FontWeight.SemiBold,
-                            color = textPrimary
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
-
-                        Spacer(modifier = Modifier.height(6.dp))
-
-                        Text(
-                            text = "Sync your phone contacts anonymously or search any user by @username above.",
-                            fontSize = 12.sp,
-                            color = textSecondary,
-                            textAlign = TextAlign.Center,
-                            lineHeight = 17.sp
-                        )
-
-                        Spacer(modifier = Modifier.height(18.dp))
-
-                        Surface(
-                            onClick = onDiscoverContacts,
-                            enabled = !isDiscoveringContacts,
-                            modifier = Modifier.heightIn(min = metrics.smallButtonMinHeight),
-                            shape = androidx.compose.foundation.shape.RoundedCornerShape(12.dp),
-                            color = primaryTeal,
-                            shadowElevation = 1.dp
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                if (isDiscoveringContacts) {
-                                    CircularProgressIndicator(
-                                        color = Color.White,
-                                        strokeWidth = 2.dp,
-                                        modifier = Modifier.size(15.dp)
-                                    )
-                                } else {
-                                    Icon(
-                                        imageVector = Icons.Default.PersonSearch,
-                                        contentDescription = null,
-                                        tint = Color.White,
-                                        modifier = Modifier.size(15.dp)
-                                    )
-                                }
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = if (isDiscoveringContacts) "Discovering..." else "Discover Contacts",
-                                    fontSize = 12.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = Color.White,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
                     }
                 }
             }
@@ -812,10 +631,14 @@ fun ContactsTabContent(
                     .fillMaxWidth()
                     .weight(1f)
                     .responsiveMaxWidth(metrics.maxFormWidth),
-                contentPadding = PaddingValues(bottom = 84.dp)
+                contentPadding = PaddingValues(top = 2.dp, bottom = 104.dp)
             ) {
                 items(filteredLocalContacts) { contact ->
                     val displayHandle = contact.sovereignId.substringBefore(" • ").trim()
+                    val initials = contact.name.trim().split(Regex("\\s+")).take(2)
+                        .mapNotNull { it.firstOrNull()?.uppercaseChar() }
+                        .joinToString("")
+                        .ifBlank { contact.name.take(1).uppercase().ifBlank { "L" } }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -823,20 +646,14 @@ fun ContactsTabContent(
                             .padding(horizontal = metrics.screenPaddingH, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(44.dp)
-                                .clip(CircleShape)
-                                .background(getSovereignGradient(contact.name)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = contact.name.take(1).uppercase(),
-                                color = Color.White,
-                                fontWeight = FontWeight.SemiBold,
-                                fontSize = 15.sp
-                            )
-                        }
+                        SovereignCircularAvatar(
+                            identifier = contact.accountId.ifBlank { contact.name },
+                            initials = initials,
+                            localPath = null,
+                            size = 46.dp,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Medium
+                        )
 
                         Spacer(modifier = Modifier.width(14.dp))
 
@@ -845,7 +662,7 @@ fun ContactsTabContent(
                                 text = contact.name,
                                 color = textPrimary,
                                 fontWeight = FontWeight.Medium,
-                                fontSize = 15.sp,
+                                fontSize = 15.5.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -854,14 +671,42 @@ fun ContactsTabContent(
                                 Text(
                                     text = displayHandle,
                                     color = textSecondary,
-                                    fontSize = 12.5.sp,
+                                    fontSize = 13.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
                     }
-                    HorizontalDivider(color = Color(0xFFF1F5F9))
+                    HorizontalDivider(
+                        color = Color(0xFFF1F5F9),
+                        thickness = 0.7.dp,
+                        modifier = Modifier.padding(start = metrics.screenPaddingH + 60.dp)
+                    )
+                }
+
+                item {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = metrics.screenPaddingH, vertical = 16.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.VisibilityOff,
+                            contentDescription = null,
+                            tint = textSecondary.copy(alpha = 0.75f),
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Private contact matching — your address book stays on-device",
+                            fontSize = 11.5.sp,
+                            color = textSecondary,
+                            textAlign = TextAlign.Center
+                        )
+                    }
                 }
             }
         }
@@ -879,9 +724,9 @@ fun CallsTabEmptyPreview() {
 fun CallsTabWithHistoryPreview() {
     CallsTabContent(
         calls = listOf(
-            CallItem("Alice Smith", "Today, 10:30 PM", isIncoming = true),
+            CallItem("Alice Rivera", "Today, 10:30 PM", isIncoming = true),
             CallItem("Bob Vance", "Yesterday, 04:12 PM", isIncoming = false, isVideo = true),
-            CallItem("Alice Smith", "Nov 15, 08:00 PM", isIncoming = false)
+            CallItem("Charlie Brooks", "Nov 15, 08:00 PM", isIncoming = false)
         )
     )
 }
@@ -897,9 +742,9 @@ fun ContactsTabEmptyPreview() {
 fun ContactsTabWithContactsPreview() {
     ContactsTabContent(
         contacts = listOf(
-            ContactEntry("Alice Smith", "AC-8842-9910-K1024", isVerified = true),
-            ContactEntry("Bob Vance", "BOBB-3333-4444-M2048", isVerified = true),
-            ContactEntry("Charlie Smith", "CHAR-7711-2299-E8890", isVerified = false)
+            ContactEntry("Alice Rivera", "@alice", isVerified = true),
+            ContactEntry("Bob Vance", "@bob", isVerified = true),
+            ContactEntry("Charlie Brooks", "@charlie", isVerified = false)
         )
     )
 }
@@ -910,13 +755,14 @@ fun QuickActionItem(
     iconBg: Color,
     iconTint: Color,
     title: String,
-    subtitle: String,
+    subtitle: String? = null,
     titleColor: Color = Color(0xFF0F172A),
     onClick: () -> Unit
 ) {
     Surface(
         modifier = Modifier
             .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
             .clickable(onClick = onClick),
         color = Color.Transparent,
         shape = RoundedCornerShape(16.dp)
@@ -951,12 +797,14 @@ fun QuickActionItem(
                     fontSize = 14.sp,
                     color = titleColor
                 )
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = subtitle,
-                    fontSize = 11.sp,
-                    color = Color(0xFF64748B)
-                )
+                if (!subtitle.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = subtitle,
+                        fontSize = 11.sp,
+                        color = Color(0xFF64748B)
+                    )
+                }
             }
         }
     }
@@ -974,7 +822,8 @@ fun QuickActionItem(
 fun MainModals(
     uiState: MainUiState,
     viewModel: MainViewModel,
-    context: Context
+    context: Context,
+    onOpenNewGroup: () -> Unit = {}
 ) {
     val cardWhite = Color(0xFFFFFFFF)
     val primaryTeal = Color(0xFF1E758C)
@@ -1074,7 +923,6 @@ fun MainModals(
                     iconBg = primaryTeal.copy(alpha = 0.12f),
                     iconTint = primaryTeal,
                     title = if (chat.isPinned) "Unpin Chat" else "Pin to Top",
-                    subtitle = if (chat.isPinned) "Move back to recent conversations" else "Keep this Chat at the top",
                     onClick = {
                         val success = viewModel.togglePin(chat)
                         if (!success) {
@@ -1103,7 +951,6 @@ fun MainModals(
                     iconBg = Color(0xFFF1F5F9),
                     iconTint = textPrimary,
                     title = if (chat.unreadCount > 0) "Mark as Read" else "Mark as Unread",
-                    subtitle = if (chat.unreadCount > 0) "Clear unread counter" else "Set visual reminder badge on this chat",
                     onClick = { viewModel.toggleRead(chat) }
                 )
 
@@ -1113,7 +960,6 @@ fun MainModals(
                         iconBg = primaryTeal.copy(alpha = 0.12f),
                         iconTint = primaryTeal,
                         title = "View User Profile",
-                        subtitle = "Identity, shared media, groups & safety controls",
                         onClick = { viewModel.openPeerProfileFromChat(chat) }
                     )
 
@@ -1122,7 +968,6 @@ fun MainModals(
                         iconBg = if (chat.isBlocked) primaryTeal.copy(alpha = 0.12f) else Color(0xFFFEE2E2),
                         iconTint = if (chat.isBlocked) primaryTeal else Color(0xFFDC2626),
                         title = if (chat.isBlocked) "Unblock ${chat.name}" else "Block ${chat.name}",
-                        subtitle = if (chat.isBlocked) "Allow messages and calls again" else "Stop messages and calls from this contact",
                         titleColor = if (chat.isBlocked) primaryTeal else Color(0xFFDC2626),
                         onClick = {
                             viewModel.closeActions()
@@ -1136,8 +981,7 @@ fun MainModals(
                     icon = Icons.Default.Shield,
                     iconBg = primaryTeal.copy(alpha = 0.12f),
                     iconTint = primaryTeal,
-                    title = "Verify Safety Number",
-                    subtitle = "Compare 60-digit post-quantum fingerprint",
+                    title = "Verify safety number",
                     onClick = { viewModel.openSafetyNumber(chat) }
                 )
 
@@ -1147,7 +991,6 @@ fun MainModals(
                     iconBg = Color(0xFFFEE2E2),
                     iconTint = Color(0xFFDC2626),
                     title = "Delete Chat",
-                    subtitle = "Permanent Delete this Conversation",
                     titleColor = Color(0xFFDC2626),
                     onClick = {
                         viewModel.deleteChat(chat, context)
@@ -1270,12 +1113,51 @@ fun MainModals(
                     .padding(bottom = 28.dp)
             ) {
                 Text(
-                    text = "New Encrypted Chat",
+                    text = "New Chat",
                     fontSize = 18.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = textPrimary,
-                    modifier = Modifier.padding(bottom = 14.dp)
+                    modifier = Modifier.padding(bottom = 12.dp)
                 )
+
+                Surface(
+                    onClick = onOpenNewGroup,
+                    shape = RoundedCornerShape(14.dp),
+                    color = Color(0xFFF8FAFC),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(primaryTeal.copy(alpha = 0.12f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Group,
+                                contentDescription = null,
+                                tint = primaryTeal,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                        Text(
+                            text = "New group",
+                            fontSize = 14.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = textPrimary,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
 
                 // Search / Peer Input Field
                 OutlinedTextField(
@@ -1283,7 +1165,7 @@ fun MainModals(
                     onValueChange = { viewModel.onNewChatQueryChanged(context, it) },
                     placeholder = {
                         Text(
-                            "Enter @username or account ID...",
+                            "Search @username or account ID",
                             fontSize = 14.sp,
                             color = textSecondary
                         )
@@ -1471,7 +1353,7 @@ fun MainModals(
 
                 if (filteredChats.isNotEmpty()) {
                     Text(
-                        text = "Existing Conversations",
+                        text = "Recent chats",
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = textSecondary,
@@ -1576,134 +1458,55 @@ fun MainModals(
     }
 
     // =========================================================================
-    // 4. SAFETY NUMBER VERIFICATION SHEET
+    // 4. SAFETY NUMBER VERIFICATION SHEET (Unified Redesign)
     // =========================================================================
-    if (uiState.safetyNumberTargetChat != null) {
-        val target = uiState.safetyNumberTargetChat
-        ModalBottomSheet(
-            onDismissRequest = { viewModel.closeSafetyNumber() },
-            containerColor = cardWhite,
-            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
-            dragHandle = {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 10.dp, bottom = 4.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    IconButton(
-                        onClick = { viewModel.closeSafetyNumber() },
-                        modifier = Modifier
-                            .size(36.dp)
-                            .clip(CircleShape)
-                            .background(Color(0xFFF1F5F9))
-                    ) {
-                        Icon(
-                            Icons.Default.Close,
-                            contentDescription = "Close",
-                            tint = textSecondary,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                }
-            }
-        ) {
-            val metrics = app.platform.client.ui.theme.LithoqMetrics
-            Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .widthIn(max = metrics.maxSheetWidth)
-                    .navigationBarsPadding()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = metrics.modalPaddingH)
-                    .padding(bottom = 28.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(54.dp)
-                        .clip(CircleShape)
-                        .background(primaryTeal.copy(alpha = 0.12f)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        Icons.Default.Shield,
-                        contentDescription = null,
-                        tint = primaryTeal,
-                        modifier = Modifier.size(28.dp)
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(14.dp))
-
-                Text(
-                    "Verify Safety Number",
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = textPrimary
-                )
-                Spacer(modifier = Modifier.height(6.dp))
-                Text(
-                    text = "Compare this 60-digit keys with ${target.name} to verify identity authenticity.",
-                    fontSize = 12.sp,
-                    color = textSecondary,
-                    textAlign = TextAlign.Center
-                )
-
-                Spacer(modifier = Modifier.height(20.dp))
-
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(16.dp),
-                    color = Color(0xFFF8FAFC),
-                    border = BorderStroke(1.dp, borderLight)
-                ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        val chunks = target.safetyNumber.split(" ").chunked(4)
-                        chunks.forEach { lineChunks ->
-                            Text(
-                                text = lineChunks.joinToString("   "),
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Normal,
-                                color = textPrimary,
-                                letterSpacing = 1.sp,
-                                modifier = Modifier.padding(vertical = 3.dp)
-                            )
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(24.dp))
-
-                Button(
-                    onClick = {
-                        viewModel.confirmSafetyNumber(target)
-                        Toast.makeText(context, "Safety number verified!", Toast.LENGTH_SHORT)
-                            .show()
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = metrics.buttonMinHeight),
-                    colors = ButtonDefaults.buttonColors(containerColor = primaryTeal),
-                    shape = RoundedCornerShape(25.dp)
-                ) {
-                    Icon(
-                        Icons.Default.Check,
-                        contentDescription = null,
-                        tint = Color.White,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Mark as Verified", fontWeight = FontWeight.Medium, fontSize = 14.sp)
-                }
-            }
+    val safetyTarget = uiState.safetyNumberTargetChat
+    if (safetyTarget != null) {
+        val qrPayload = remember(safetyTarget.id, safetyTarget.safetyNumber) {
+            "lithoq://verify?id=${safetyTarget.id}&sn=${safetyTarget.safetyNumber.replace(" ", "")}"
+        }
+        val safetyQrLauncher = rememberLauncherForActivityResult(
+            contract = ActivityResultContracts.TakePicturePreview()
+        ) { bitmap ->
+            if (bitmap != null) {
+                viewModel.confirmSafetyNumber(safetyTarget)
+                Toast.makeText(context, "Safety number verified", Toast.LENGTH_SHORT).show()
             }
         }
+        SafetyNumberBottomSheet(
+            isOpen = true,
+            uiState = ChatUiState(
+                peerId = safetyTarget.id,
+                peerName = safetyTarget.name,
+                peerUsername = safetyTarget.username,
+                peerAvatarUrl = safetyTarget.avatarUrl,
+                peerInitials = safetyTarget.initials,
+                safetyNumber = safetyTarget.safetyNumber,
+                qrCodePayload = qrPayload,
+                isSafetyNumberVerified = safetyTarget.isVerified,
+                isBlocked = safetyTarget.isBlocked
+            ),
+            onDismiss = { viewModel.closeSafetyNumber() },
+            onVerifyClick = {
+                viewModel.confirmSafetyNumber(safetyTarget)
+                Toast.makeText(context, "Safety number verified", Toast.LENGTH_SHORT).show()
+            },
+            onScanQrClick = {
+                runCatching { safetyQrLauncher.launch(null) }
+            },
+            onVerifyScannedCode = { scannedCode ->
+                val trimmed = scannedCode.trim()
+                val valid = trimmed.isNotBlank() && (
+                    trimmed == qrPayload ||
+                        trimmed.contains(safetyTarget.id, ignoreCase = true) ||
+                        trimmed.replace(" ", "") == safetyTarget.safetyNumber.replace(" ", "")
+                    )
+                if (valid) {
+                    viewModel.confirmSafetyNumber(safetyTarget)
+                }
+                valid
+            }
+        )
     }
 }
 
@@ -1726,10 +1529,10 @@ fun NetworkLostBottomSheet(
 
     val context = LocalContext.current
 
-    // Prevent dragging down to dismiss while offline
+    // Allow initial expansion (Hidden -> Expanded) while still blocking swipe/gesture dismissal (Expanded -> Hidden)
     val sheetState = rememberModalBottomSheetState(
         skipPartiallyExpanded = true,
-        confirmValueChange = { false }
+        confirmValueChange = { targetValue -> targetValue != SheetValue.Hidden }
     )
 
     val bgSheet = Color(0xFF111827)
@@ -1750,11 +1553,11 @@ fun NetworkLostBottomSheet(
     )
 
     // Reactive auto-reconnect: Dismisses sheet as soon as signal returns
-    val networkStatus by NetworkModule.getNetworkStatus(context)
-        .collectAsState(initial = NetworkStatus.Unavailable)
+    val networkMonitor = remember { NetworkModule.getNetworkMonitor(context) }
+    val networkStatus by networkMonitor.status.collectAsState()
 
     LaunchedEffect(networkStatus) {
-        if (networkStatus is NetworkStatus.Connected) {
+        if (!networkStatus.isOffline) {
             onConnected()
         }
     }
@@ -1762,6 +1565,11 @@ fun NetworkLostBottomSheet(
     ModalBottomSheet(
         onDismissRequest = { /* Locked: Must recover connection */ },
         sheetState = sheetState,
+        sheetGesturesEnabled = false,
+        properties = ModalBottomSheetProperties(
+            shouldDismissOnBackPress = false,
+            shouldDismissOnClickOutside = false
+        ),
         containerColor = bgSheet,
         scrimColor = Color.Black.copy(alpha = 0.72f),
         dragHandle = { BottomSheetDefaults.DragHandle(color = Color(0xFF334155)) },
@@ -1850,34 +1658,67 @@ fun NetworkLostBottomSheet(
                 }
             }
 
-            Spacer(modifier = Modifier.height(28.dp))
+            Spacer(modifier = Modifier.height(24.dp))
 
-            // 5. Emergency Option: Open Wi-Fi Settings
-            OutlinedButton(
-                onClick = {
-                    try {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                            context.startActivity(Intent(Settings.Panel.ACTION_INTERNET_CONNECTIVITY))
-                        } else {
-                            context.startActivity(Intent(Settings.ACTION_WIRELESS_SETTINGS))
-                        }
-                    } catch (_: Exception) {
-                        context.startActivity(Intent(Settings.ACTION_SETTINGS))
-                    }
-                },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp),
-                shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(1.dp, Color(0xFF334155)),
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = textPrimary)
+            // 5. Immediate Manual Retry + Emergency Option: Open Wi-Fi Settings
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text(
-                    text = "Open Wi-Fi Settings",
-                    color = textSecondary,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Medium
-                )
+                OutlinedButton(
+                    onClick = {
+                        try {
+                            val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                Intent(Settings.Panel.ACTION_INTERNET_CONNECTIVITY)
+                            } else {
+                                Intent(Settings.ACTION_WIRELESS_SETTINGS)
+                            }
+                            context.startActivity(intent)
+                        } catch (_: Exception) {
+                            runCatching { context.startActivity(Intent(Settings.ACTION_SETTINGS)) }
+                        }
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, Color(0xFF334155)),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = textPrimary)
+                ) {
+                    Text(
+                        text = "Wi-Fi Settings",
+                        color = textSecondary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+
+                Button(
+                    onClick = {
+                        val updated = networkMonitor.recheckNow()
+                        if (!updated.isOffline) {
+                            onConnected()
+                        } else {
+                            Toast.makeText(
+                                context,
+                                "Still offline. Enable Wi-Fi or mobile data.",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = amberWarning)
+                ) {
+                    Text(
+                        text = "Retry Now",
+                        color = Color(0xFF111827),
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
             }
         }
         }

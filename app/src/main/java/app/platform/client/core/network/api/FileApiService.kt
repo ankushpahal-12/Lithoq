@@ -1920,11 +1920,39 @@ object SphinxFileTunnelClient {
         )
     }
 
+    private const val DEDICATED_VOUCHER_KEY_ID = "upload-voucher-rsa-v1"
+    private const val LEGACY_IDENTITY_KEY_ID = "identity-key-v1"
+
     /**
      * Obtains an unlinkable Chaumian RSA Blind Signature voucher from :8081 without revealing blobId.
+     * Prefers the dedicated RSA-4096 blind-voucher JWK ([DEDICATED_VOUCHER_KEY_ID]) when published
+     * in JWKS, falling back seamlessly to [LEGACY_IDENTITY_KEY_ID] during phased rollout.
      */
     suspend fun fetchUnlinkedBlindVoucher(context: Context): String {
         val identityApi = NetworkModule.getIdentityApiService(context)
+        val rsaKeys = fetchVoucherRsaCandidates(identityApi)
+        val initialKey = selectVoucherRsaKey(rsaKeys, DEDICATED_VOUCHER_KEY_ID)
+            ?: throw FileTransferException(
+                FileTransferFailureReason.SERVER_BUSY_OR_RATE_LIMITED,
+                "Signing key temporarily unavailable for upload authorization."
+            )
+
+        val (unblindedVoucher, serverKeyId) = signAndUnblindVoucher(identityApi, initialKey)
+        if (!serverKeyId.isNullOrBlank() && !serverKeyId.equals(initialKey.kid, ignoreCase = true)) {
+            val matchedKey = rsaKeys.firstOrNull { it.kid.equals(serverKeyId, ignoreCase = true) }
+                ?: fetchVoucherRsaCandidates(identityApi).firstOrNull {
+                    it.kid.equals(serverKeyId, ignoreCase = true)
+                }
+                ?: throw FileTransferException(
+                    FileTransferFailureReason.SERVER_BUSY_OR_RATE_LIMITED,
+                    "Signing key rotated mid-request ($serverKeyId); please retry."
+                )
+            return signAndUnblindVoucher(identityApi, matchedKey).first
+        }
+        return unblindedVoucher
+    }
+
+    private suspend fun fetchVoucherRsaCandidates(identityApi: IdentityApiService): List<JwkKeyEntry> {
         val jwksResp = identityApi.getJwks()
         if (!jwksResp.isSuccessful) {
             val code = jwksResp.code()
@@ -1945,13 +1973,21 @@ object SphinxFileTunnelClient {
             }
             throw FileTransferException(reason, "Voucher key fetch failed: HTTP $code", code, retryAfter)
         }
-        val rsaKey = jwksResp.body()?.keys?.firstOrNull {
+        return jwksResp.body()?.keys.orEmpty().filter {
             it.kty.equals("RSA", ignoreCase = true) && !it.n.isNullOrBlank() && !it.e.isNullOrBlank()
-        } ?: throw FileTransferException(
-            FileTransferFailureReason.SERVER_BUSY_OR_RATE_LIMITED,
-            "Signing key temporarily unavailable for upload authorization."
-        )
+        }
+    }
 
+    private fun selectVoucherRsaKey(rsaKeys: List<JwkKeyEntry>, preferredKeyId: String): JwkKeyEntry? {
+        return rsaKeys.firstOrNull { it.kid.equals(preferredKeyId, ignoreCase = true) }
+            ?: rsaKeys.firstOrNull { it.kid.equals(LEGACY_IDENTITY_KEY_ID, ignoreCase = true) }
+            ?: rsaKeys.firstOrNull()
+    }
+
+    private suspend fun signAndUnblindVoucher(
+        identityApi: IdentityApiService,
+        rsaKey: JwkKeyEntry
+    ): Pair<String, String?> {
         val blindState = SovereignChunkCrypto.createBlindedVoucherChallenge(rsaKey.n!!, rsaKey.e!!)
         val signResp = identityApi.requestBlindedUploadVoucher(
             BlindedVoucherRequest(blindedMessage = blindState.blindedMessageB64Url)
@@ -1975,12 +2011,13 @@ object SphinxFileTunnelClient {
             }
             throw FileTransferException(reason, "Upload voucher signing failed: HTTP $code", code, retryAfter)
         }
-        val sig = signResp.body()?.blindedSignature?.takeIf { it.isNotBlank() }
+        val body = signResp.body()
+        val sig = body?.blindedSignature?.takeIf { it.isNotBlank() }
             ?: throw FileTransferException(
                 FileTransferFailureReason.SESSION_EXPIRED_OR_DELIVERY_FAILED,
                 "Upload voucher response empty."
             )
-        return SovereignChunkCrypto.unblindVoucherSignature(blindState, sig)
+        return SovereignChunkCrypto.unblindVoucherSignature(blindState, sig) to body.keyId.takeIf { it.isNotBlank() }
     }
 
     /**
