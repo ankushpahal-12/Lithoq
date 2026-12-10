@@ -4,7 +4,6 @@ import android.content.Context
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -14,9 +13,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.platform.client.ui.screens.settings.SettingsUiState
@@ -178,36 +174,38 @@ fun SimBindingBottomSheet(
             }
         }
 
-        // Strict SIM-Swap Lock Switch (Flat Row)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = 4.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+        // Always-On Strict SIM Auto-Logout Rule (Non-disableable)
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp),
+            color = emeraldBg
         ) {
-            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                Text(
-                    text = "Strict SIM-Ejection & Swap Lock",
-                    fontSize = 13.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = textPrimary
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.VerifiedUser,
+                    contentDescription = null,
+                    tint = emeraldActive,
+                    modifier = Modifier.size(18.dp)
                 )
-                Text(
-                    text = "Stop the app immediately if your bound SIM is ejected or swapped (GPay / Paytm mode)",
-                    fontSize = 11.5.sp,
-                    color = textSecondary,
-                    lineHeight = 15.sp
-                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Always-On SIM Auto-Logout Active",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = textPrimary
+                    )
+                    Text(
+                        text = "Removing or swapping your registered SIM signs out automatically while preserving encrypted local chats.",
+                        fontSize = 11.5.sp,
+                        color = textSecondary,
+                        lineHeight = 15.sp
+                    )
+                }
             }
-            Switch(
-                checked = status?.strictSwapLock ?: true,
-                enabled = !isBusy,
-                onCheckedChange = { checked ->
-                    viewModel.toggleSimSwapStrictLock(context, checked)
-                },
-                colors = SwitchDefaults.colors(checkedTrackColor = primaryTeal)
-            )
         }
 
         uiState.simBindingError?.let { err ->
@@ -227,7 +225,7 @@ fun SimBindingBottomSheet(
             shape = RoundedCornerShape(12.dp),
             colors = ButtonDefaults.buttonColors(containerColor = primaryTeal)
         ) {
-            if (uiState.isUpdatingSimBinding && uiState.simRebindPinInput.isBlank()) {
+            if (uiState.isUpdatingSimBinding) {
                 CircularProgressIndicator(
                     modifier = Modifier.size(18.dp),
                     color = Color.White,
@@ -242,47 +240,12 @@ fun SimBindingBottomSheet(
             }
         }
 
-        // Authorize Replacement / New SIM using Sovereign PIN
         Text(
-            text = "Authorize SIM Change (Re-Bind with 8-Digit Sovereign PIN)",
-            fontSize = 12.5.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = textPrimary
+            text = "Switching mobile number? Open Profile → Phone number, verify your 8-digit Sovereign PIN, and your new SIM will auto-bind.",
+            fontSize = 12.sp,
+            color = textSecondary,
+            lineHeight = 16.sp
         )
-        OutlinedTextField(
-            value = uiState.simRebindPinInput,
-            onValueChange = { viewModel.onSimRebindPinChanged(it) },
-            label = { Text("8-Digit Sovereign PIN") },
-            singleLine = true,
-            visualTransformation = if (uiState.isSimRebindPinVisible) {
-                VisualTransformation.None
-            } else {
-                PasswordVisualTransformation()
-            },
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-            trailingIcon = {
-                IconButton(onClick = { viewModel.toggleSimRebindPinVisibility() }) {
-                    Icon(
-                        imageVector = if (uiState.isSimRebindPinVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                        contentDescription = "Toggle PIN visibility"
-                    )
-                }
-            },
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(12.dp)
-        )
-        OutlinedButton(
-            onClick = { viewModel.rebindSimWithPin(context) },
-            enabled = !isBusy && uiState.simRebindPinInput.length >= 6,
-            modifier = Modifier.fillMaxWidth().heightIn(min = LithoqMetrics.buttonMinHeight),
-            shape = RoundedCornerShape(12.dp),
-            border = BorderStroke(1.dp, if (isSwapDetected) crimsonRed else primaryTeal),
-            colors = ButtonDefaults.outlinedButtonColors(
-                contentColor = if (isSwapDetected) crimsonRed else primaryTeal
-            )
-        ) {
-            Text("Authorize & Re-Bind New SIM", fontWeight = FontWeight.Bold)
-        }
 
         // Recent Carrier / SIM Security Events (Flat)
         val events = status?.recentEvents.orEmpty().take(5)

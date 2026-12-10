@@ -1,19 +1,18 @@
 package app.platform.client.ui.screens.restore
 
 /**
- * Step progression for sovereign account restoration.
+ * Simplified step progression for account restoration with zero dead ends.
  */
 enum class RestoreStep {
-    ACCOUNT_ID,
-    VERIFY_CONTACT,
+    ACCOUNT_LOOKUP,
     WORDS_24,
-    PIN_CODE,
     FALLBACK_OTP,
+    PIN_CODE,
     RESTORING
 }
 
 /**
- * Identifies whether user is restoring via 24 words or fallback cloud vault.
+ * Recovery verification path selected by the user.
  */
 enum class RecoveryPath {
     SOVEREIGN_WORDS,
@@ -21,29 +20,35 @@ enum class RecoveryPath {
 }
 
 /**
- * UI State for the Account Restore flow with bottom-up modal states and validation.
+ * Reactive UI state for Account Recovery (Phone / Account ID -> 24 Words or Verification Code -> PIN).
  */
 data class RestoreUiState(
-    val currentStep: RestoreStep = RestoreStep.ACCOUNT_ID,
+    val currentStep: RestoreStep = RestoreStep.ACCOUNT_LOOKUP,
     val recoveryPath: RecoveryPath = RecoveryPath.SOVEREIGN_WORDS,
-    val accountId: String = "",
-    val contactNumber: String = "",
+    val isAccountIdMode: Boolean = false,
+    val identifier: String = "",
     val words: List<String> = List(24) { "" },
     val pinCode: String = "",
+    val isPinVisible: Boolean = false,
     val otpCode: String = "",
     val recoveryChallengeId: String = "",
     val recoveryMaskedTarget: String = "",
     val recoveryDeliveryChannel: String = "",
     val expectedPinLength: Int = 8,
     val hasBackupVault: Boolean = false,
+
+    // OTP Resend & Rate-Limit Countdown State
+    val resendCooldownSeconds: Int = 0,
+    val resendsRemaining: Int = 5,
+    val attemptsRemaining: Int = 7,
+    val rateLimitLockSeconds: Int = 0,
+
     val isLoading: Boolean = false,
     val loadingTitle: String? = null,
     val loadingSubtitle: String? = null,
-    val isAccountIdVerified: Boolean = false,
-    val isAccountIdNotFound: Boolean = false,
+
     // Field-level error messages
-    val accountIdError: String? = null,
-    val contactError: String? = null,
+    val identifierError: String? = null,
     val wordsError: String? = null,
     val otpError: String? = null,
     val pinError: String? = null,
@@ -60,18 +65,6 @@ data class RestoreUiState(
     val areAll24WordsFilled: Boolean
         get() = words.size == 24 && words.all { it.trim().isNotBlank() }
 
-    val isPinComplete: Boolean
-        get() = pinCode.length == expectedPinLength
-
-    val isOtpComplete: Boolean
-        get() = otpCode.length == 6
-
-    val isAccountIdFilled: Boolean
-        get() = accountId.trim().isNotBlank()
-
-    val isContactFilled: Boolean
-        get() = contactNumber.trim().isNotBlank()
-
     val activeError: String?
-        get() = accountIdError ?: contactError ?: wordsError ?: otpError ?: pinError ?: errorMessage
+        get() = identifierError ?: wordsError ?: otpError ?: pinError ?: errorMessage
 }

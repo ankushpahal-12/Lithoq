@@ -27,20 +27,32 @@ class SimSwapGuardInterceptor(
         private val ALLOWLISTED_PATHS = setOf(
             "/api/v1/auth/sim-binding",
             "/api/v1/auth/sim-binding/verify",
-            "/api/v1/auth/sim-binding/rebind",
-            "/api/v1/auth/sim-binding/policy",
             "/api/v1/auth/logout",
             "/api/v1/auth/panic-lock",
             "/api/v1/auth/lockout-account",
             "/api/v1/auth/remote-wipe",
             "/api/v1/auth/sovereign-challenge",
-            "/api/v1/auth/sovereign-login"
+            "/api/v1/auth/sovereign-login",
+            "/api/v1/accounts/me/contact",
+            "/api/v1/accounts/me/contact/verify-pin"
         )
+
+        private fun isAllowlistedDuringNumberChange(path: String): Boolean {
+            return path in ALLOWLISTED_PATHS
+                || path.startsWith("/api/v1/accounts/otp/")
+                || path.startsWith("/api/v1/accounts/sna/")
+        }
 
         private fun isAllowlistedDuringSimLock(path: String): Boolean {
             if (path in ALLOWLISTED_PATHS) return true
             if (path.startsWith("/api/v1/auth/recovery/")) return true
-            if (path.startsWith("/api/v1/accounts") && !path.startsWith("/api/v1/accounts/me/contacts") && path != "/api/v1/accounts/me") {
+            if (path == "/api/v1/accounts"
+                || path.startsWith("/api/v1/accounts/otp/")
+                || path.startsWith("/api/v1/accounts/sna/")
+                || path.startsWith("/api/v1/accounts/username/")
+                || path == "/api/v1/accounts/attestation-challenge"
+                || path == "/api/v1/accounts/magic-verify"
+            ) {
                 return true
             }
             return false
@@ -51,8 +63,12 @@ class SimSwapGuardInterceptor(
         val request = chain.request()
         val path = request.url.encodedPath
 
+        if (SimBindingManager.isNumberChangeWindowActive() && !isAllowlistedDuringNumberChange(path)) {
+            throw IOException("NUMBER_CHANGE_GATE_LOCKED: All chats and APIs remain locked until mobile number verification finishes.")
+        }
+
         if (!isAllowlistedDuringSimLock(path) && SimBindingManager.isSessionHardLocked(context)) {
-            throw IOException("SIM_EJECTED_LOCK: App network halted until bound SIM is reinserted or re-authorized.")
+            throw IOException("SIM_EJECTED_LOCK: Registered SIM is absent or mismatched.")
         }
 
         val response = chain.proceed(request)

@@ -85,8 +85,6 @@ data class SettingsUiState(
     val hasPhoneStatePermission: Boolean = false,
     val isLoadingSimBinding: Boolean = false,
     val isUpdatingSimBinding: Boolean = false,
-    val simRebindPinInput: String = "",
-    val isSimRebindPinVisible: Boolean = false,
     val simBindingError: String? = null,
     // Call Privacy & Option A Blind Call Tokens (wk_...)
     val callPrivacy: CallPrivacyPreferences = CallPrivacyPreferences(),

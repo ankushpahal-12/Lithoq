@@ -79,7 +79,8 @@ class SovereignTokenAuthenticator(
                     (try { refreshResponse.errorBody()?.string() } catch (_: Exception) { null })
                         ?.let { it.contains("SIM_SWAP_DETECTED") || it.contains("SIM_EJECTED") } == true
                 ) {
-                    // Hold session intact so SimLockScreen can guide SIM reinsertion or Sovereign PIN re-binding
+                    // Clear auth tokens (while preserving local SQLCipher DB) when SIM is ejected or swapped
+                    sessionManager.clearSession()
                     null
                 } else {
                     // Refresh token is revoked or expired

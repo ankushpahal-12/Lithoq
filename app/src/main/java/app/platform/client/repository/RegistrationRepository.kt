@@ -42,6 +42,38 @@ import retrofit2.Response
 import java.security.MessageDigest
 import java.util.Base64
 
+class OtpRateLimitException(
+    message: String,
+    val retryAfterSeconds: Long,
+    val attemptsRemaining: Int? = null,
+    val resendsRemaining: Int? = null
+) : Exception(message)
+
+internal fun extractRepositoryErrorException(response: Response<*>, fallback: String): Exception {
+    val rawBody = try {
+        response.errorBody()?.string()?.trim()
+    } catch (_: Exception) {
+        null
+    }
+    val parsed = if (!rawBody.isNullOrBlank()) {
+        try { Json.parseToJsonElement(rawBody).jsonObject } catch (_: Exception) { null }
+    } else null
+
+    val message = parsed?.get("message")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        ?: rawBody?.takeIf { it.isNotBlank() }
+        ?: "$fallback (${response.code()})"
+
+    if (response.code() == 429) {
+        val headerRetry = response.headers()["Retry-After"]?.toLongOrNull()
+        val jsonRetry = parsed?.get("retryAfterSeconds")?.jsonPrimitive?.contentOrNull?.toLongOrNull()
+        val retryAfter = (jsonRetry ?: headerRetry ?: 60L).coerceAtLeast(1L)
+        val attemptsLeft = parsed?.get("attemptsRemaining")?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+        val resendsLeft = parsed?.get("resendsRemaining")?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+        return OtpRateLimitException(message, retryAfter, attemptsLeft, resendsLeft)
+    }
+    return Exception(message)
+}
+
 /**
  * Sovereign Account Registration Repository.
  *
@@ -61,24 +93,11 @@ class RegistrationRepository(
         return apiService ?: NetworkModule.getIdentityApiService(context)
     }
 
+    private fun extractErrorException(response: Response<*>, fallback: String): Exception =
+        extractRepositoryErrorException(response, fallback)
+
     private fun extractErrorMessage(response: Response<*>, fallback: String): String {
-        val rawBody = try {
-            response.errorBody()?.string()?.trim()
-        } catch (_: Exception) {
-            null
-        }
-        if (!rawBody.isNullOrBlank()) {
-            val parsedMessage = try {
-                Json.parseToJsonElement(rawBody).jsonObject["message"]?.jsonPrimitive?.contentOrNull
-            } catch (_: Exception) {
-                null
-            }
-            if (!parsedMessage.isNullOrBlank()) {
-                return parsedMessage
-            }
-            return rawBody
-        }
-        return "$fallback (${response.code()})"
+        return extractErrorException(response, fallback).message ?: fallback
     }
 
     private suspend fun solvePreemptivePow(service: IdentityApiService): Pair<String?, String?> =
@@ -132,7 +151,8 @@ class RegistrationRepository(
      */
     suspend fun sendVerificationCode(
         context: Context,
-        contact: String
+        contact: String,
+        numberChangePermit: String? = null
     ): Result<SendOtpResponse> = withContext(Dispatchers.IO) {
         try {
             val service = getService(context)
@@ -143,12 +163,13 @@ class RegistrationRepository(
             val response = service.sendOtp(
                 powChallengeId = powChallengeId,
                 powNonce = powNonce,
-                request = SendOtpRequest(contact = contact.trim())
+                request = SendOtpRequest(contact = contact.trim()),
+                numberChangePermit = numberChangePermit
             )
             if (response.isSuccessful && response.body() != null) {
                 Result.success(response.body()!!)
             } else {
-                Result.failure(Exception(extractErrorMessage(response, "Failed to send verification code")))
+                Result.failure(extractErrorException(response, "Failed to send verification code"))
             }
         } catch (e: Exception) {
             Result.failure(e)
@@ -176,7 +197,7 @@ class RegistrationRepository(
             if (response.isSuccessful && response.body() != null) {
                 Result.success(response.body()!!)
             } else {
-                Result.failure(Exception(extractErrorMessage(response, "Invalid verification code")))
+                Result.failure(extractErrorException(response, "Invalid verification code"))
             }
         } catch (e: Exception) {
             Result.failure(e)
@@ -191,7 +212,9 @@ class RegistrationRepository(
      */
     suspend fun verifyPhoneViaSna(
         context: Context,
-        phone: String
+        phone: String,
+        numberChangePermit: String? = null,
+        allowDebugNonCellularFallback: Boolean = true
     ): Result<VerifyOtpResponse> = withContext(Dispatchers.IO) {
         try {
             val service = getService(context)
@@ -200,11 +223,12 @@ class RegistrationRepository(
             val initRes = service.initiateSna(
                 request = InitiateSnaRequest(contact = phone.trim()),
                 powChallengeId = powChallengeId,
-                powNonce = powNonce
+                powNonce = powNonce,
+                numberChangePermit = numberChangePermit
             )
             if (!initRes.isSuccessful || initRes.body() == null) {
                 return@withContext Result.failure(
-                    Exception(extractErrorMessage(initRes, "Unable to initiate Silent Network Authentication"))
+                    extractErrorException(initRes, "Unable to initiate Silent Network Authentication")
                 )
             }
 
@@ -213,20 +237,33 @@ class RegistrationRepository(
             val cellularMatched = triggerCallbackOverCellular(context, resolvedCallbackUrl)
 
             if (!cellularMatched) {
-                val callbackRes = service.snaCallback(snaSession.snaSessionId)
+                if (!allowDebugNonCellularFallback || !app.platform.client.core.network.NetworkEnvironmentConfig.isDebugBuild) {
+                    return@withContext Result.failure(
+                        Exception("Cellular carrier verification unavailable.")
+                    )
+                }
+                val callbackSig = try {
+                    android.net.Uri.parse(resolvedCallbackUrl).getQueryParameter("sig")
+                } catch (_: Exception) {
+                    null
+                }
+                val callbackRes = service.snaCallback(snaSession.snaSessionId, callbackSig)
                 if (!callbackRes.isSuccessful) {
                     return@withContext Result.failure(
-                        Exception(extractErrorMessage(callbackRes, "Cellular callback verification failed"))
+                        extractErrorException(callbackRes, "Cellular callback verification failed")
                     )
                 }
             }
 
-            val verifyRes = service.verifySna(VerifySnaRequest(snaSessionId = snaSession.snaSessionId))
+            val verifyRes = service.verifySna(
+                request = VerifySnaRequest(snaSessionId = snaSession.snaSessionId),
+                numberChangePermit = numberChangePermit
+            )
             if (verifyRes.isSuccessful && verifyRes.body() != null) {
                 Result.success(verifyRes.body()!!)
             } else {
                 Result.failure(
-                    Exception(extractErrorMessage(verifyRes, "Cellular identity verification incomplete"))
+                    extractErrorException(verifyRes, "Cellular identity verification incomplete")
                 )
             }
         } catch (e: Exception) {
@@ -234,63 +271,67 @@ class RegistrationRepository(
         }
     }
 
-    private fun resolveSnaCheckUrl(checkUrl: String, sessionId: String): String {
-        val base = NetworkModule.baseUrl.removeSuffix("/")
-        val trimmed = checkUrl.trim()
-        return when {
-            trimmed.startsWith("/") -> "$base$trimmed"
-            trimmed.contains("://localhost", ignoreCase = true) ||
-                trimmed.contains("://127.0.0.1") -> "$base/api/v1/accounts/sna/callback?session=$sessionId"
-            trimmed.isBlank() -> "$base/api/v1/accounts/sna/callback?session=$sessionId"
-            else -> trimmed
+    companion object {
+        internal fun resolveSnaCheckUrl(checkUrl: String, sessionId: String): String {
+            val base = NetworkModule.baseUrl.removeSuffix("/")
+            val trimmed = checkUrl.trim()
+            if (trimmed.startsWith("/")) return "$base$trimmed"
+            if (trimmed.isBlank()) return "$base/api/v1/accounts/sna/callback?session=$sessionId"
+            val parsed = try { java.net.URI(trimmed) } catch (_: Exception) { null }
+            if (parsed != null && (parsed.host.equals("localhost", ignoreCase = true) || parsed.host == "127.0.0.1")) {
+                val path = parsed.rawPath?.takeIf { it.isNotBlank() } ?: "/api/v1/accounts/sna/callback"
+                val query = parsed.rawQuery?.takeIf { it.isNotBlank() }?.let { "?$it" } ?: "?session=$sessionId"
+                return "$base$path$query"
+            }
+            return trimmed
         }
-    }
 
-    private suspend fun triggerCallbackOverCellular(context: Context, callbackUrl: String): Boolean {
-        return try {
-            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-                ?: return false
-            val request = NetworkRequest.Builder()
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
-                .build()
+        internal suspend fun triggerCallbackOverCellular(context: Context, callbackUrl: String): Boolean {
+            return try {
+                val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                    ?: return false
+                val request = NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
+                    .build()
 
-            val network: Network = withTimeoutOrNull(3500L) {
-                suspendCancellableCoroutine<Network?> { cont ->
-                    val callback = object : ConnectivityManager.NetworkCallback() {
-                        override fun onAvailable(net: Network) {
-                            try { cm.unregisterNetworkCallback(this) } catch (_: Exception) {}
-                            if (cont.isActive) cont.resume(net)
+                val network: Network = withTimeoutOrNull(3500L) {
+                    suspendCancellableCoroutine<Network?> { cont ->
+                        val callback = object : ConnectivityManager.NetworkCallback() {
+                            override fun onAvailable(net: Network) {
+                                try { cm.unregisterNetworkCallback(this) } catch (_: Exception) {}
+                                if (cont.isActive) cont.resume(net)
+                            }
+                            override fun onUnavailable() {
+                                try { cm.unregisterNetworkCallback(this) } catch (_: Exception) {}
+                                if (cont.isActive) cont.resume(null)
+                            }
                         }
-                        override fun onUnavailable() {
-                            try { cm.unregisterNetworkCallback(this) } catch (_: Exception) {}
+                        try {
+                            cm.requestNetwork(request, callback)
+                            cont.invokeOnCancellation {
+                                try { cm.unregisterNetworkCallback(callback) } catch (_: Exception) {}
+                            }
+                        } catch (_: Exception) {
                             if (cont.isActive) cont.resume(null)
                         }
                     }
-                    try {
-                        cm.requestNetwork(request, callback)
-                        cont.invokeOnCancellation {
-                            try { cm.unregisterNetworkCallback(callback) } catch (_: Exception) {}
-                        }
-                    } catch (_: Exception) {
-                        if (cont.isActive) cont.resume(null)
-                    }
-                }
-            } ?: return false
+                } ?: return false
 
-            val conn = (network.openConnection(java.net.URL(callbackUrl)) as? java.net.HttpURLConnection)
-                ?: return false
-            try {
-                conn.connectTimeout = 3000
-                conn.readTimeout = 3000
-                conn.requestMethod = "GET"
-                val code = conn.responseCode
-                code in 200..299
-            } finally {
-                conn.disconnect()
+                val conn = (network.openConnection(java.net.URL(callbackUrl)) as? java.net.HttpURLConnection)
+                    ?: return false
+                try {
+                    conn.connectTimeout = 3000
+                    conn.readTimeout = 3000
+                    conn.requestMethod = "GET"
+                    val code = conn.responseCode
+                    code in 200..299
+                } finally {
+                    conn.disconnect()
+                }
+            } catch (_: Exception) {
+                false
             }
-        } catch (_: Exception) {
-            false
         }
     }
 
@@ -498,7 +539,13 @@ class RegistrationRepository(
 
             // 7. Micro Proof-of-Work (mPoW) Anti-Spam Challenge
             val (powChallengeId, powNonce) = solvePreemptivePow(service)
+            SimBindingManager.invalidateCache()
             val simSnapshot = SimBindingManager.getSnapshot(context, forceRefresh = true)
+            if (!simSnapshot.permissionGranted || !simSnapshot.simPresent || simSnapshot.simState == "ABSENT") {
+                return@withContext Result.failure(
+                    IllegalStateException("An active SIM card matching your mobile number is required to register.")
+                )
+            }
 
             // 8. Dispatch CreateAccountRequest to backend
             val createRequest = CreateAccountRequest(
@@ -552,7 +599,8 @@ class RegistrationRepository(
 
             val session = response.body()!!
 
-            // 8. Persist Account & Key Hierarchy in Encrypted SQLCipher Database
+            // 8. Purge prior user's preserved SQLCipher DB if switching accounts, then save new account & keys
+            AccountRepository.purgeLocalDataIfAccountChanged(context, session.accountId)
             val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
 
             // Save Account Record

@@ -3,7 +3,6 @@ package app.platform.client.ui.screens.emergency
 import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import app.platform.client.core.network.model.NetworkResult
 import app.platform.client.repository.AccountRepository
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -12,8 +11,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 /**
- * ViewModel for Unauthenticated Emergency Panic Lockout & Optional All-Device Wipe.
- * Manages form state, credential validations, and bottom-to-up dialog activations.
+ * ViewModel for Unauthenticated Emergency Lockout & Optional Remote Data Wipe.
  */
 class EmergencyPanicLockViewModel(
     private val accountRepository: AccountRepository = AccountRepository()
@@ -23,24 +21,32 @@ class EmergencyPanicLockViewModel(
     val uiState: StateFlow<EmergencyPanicLockUiState> = _uiState.asStateFlow()
 
     // 14-char Crockford Base32 pattern: AC-XXXX-XXXX-XXXX or XXXX-XXXX-XXXX
-    private val crockfordRegex = Regex("^(AC-)?[0-9A-HJ-NP-Za-hj-np-z]{4}-[0-9A-HJ-NP-Za-hj-np-z]{4}-[0-9A-HJ-NP-Za-hj-np-z]{4,5}$")
+    private val crockfordRegex =
+        Regex("^(AC-)?[0-9A-HJ-NP-Za-hj-np-z]{4}-[0-9A-HJ-NP-Za-hj-np-z]{4}-[0-9A-HJ-NP-Za-hj-np-z]{4,5}$")
 
-    fun onAccountIdChange(value: String) {
-        _uiState.update { it.copy(accountId = value.trim().uppercase()) }
+    fun toggleIdentifierMode() {
+        if (!_uiState.value.isLoading) {
+            _uiState.update {
+                it.copy(
+                    isAccountIdMode = !it.isAccountIdMode,
+                    identifier = "",
+                    activeBottomDialog = null
+                )
+            }
+        }
     }
 
-    fun onUsernameChange(value: String) {
-        _uiState.update { it.copy(username = value.trim()) }
+    fun onIdentifierChange(value: String) {
+        _uiState.update { state ->
+            val updated = if (state.isAccountIdMode) value.trim().uppercase() else value
+            state.copy(identifier = updated)
+        }
     }
 
     fun onPinChange(value: String) {
         if (value.length <= 8 && value.all { it.isDigit() }) {
             _uiState.update { it.copy(pin = value) }
         }
-    }
-
-    fun onSecurityLinkChange(value: String) {
-        _uiState.update { it.copy(securityLinkInput = value) }
     }
 
     fun togglePinVisibility() {
@@ -59,87 +65,71 @@ class EmergencyPanicLockViewModel(
         }
     }
 
-    /**
-     * Validates all required credentials and raises the Bottom to Up Dialog Box
-     * for any validation error or the final confirmation warning.
-     */
     fun validateAndShowConfirmation() {
         val state = _uiState.value
-        val accountId = state.accountId.trim()
-        val username = state.username.trim()
+        val trimmedId = state.identifier.trim()
         val pin = state.pin.trim()
 
-        // 1. Empty Account ID
-        if (accountId.isEmpty()) {
+        if (trimmedId.isEmpty()) {
             _uiState.update {
                 it.copy(
                     activeBottomDialog = BottomDialogType.Error(
-                        title = "Missing Account ID",
-                        message = "Please enter your Sovereign Account ID before activating emergency lockout."
+                        title = if (state.isAccountIdMode) "Account ID required" else "Phone number required",
+                        message = if (state.isAccountIdMode) {
+                            "Enter your 14-character Account ID (AC-XXXX-XXXX-XXXX) to lock your account."
+                        } else {
+                            "Enter your registered phone number with country code to lock your account."
+                        }
                     )
                 )
             }
             return
         }
 
-        // 2. Empty Username
-        if (username.isEmpty()) {
-            _uiState.update {
-                it.copy(
-                    activeBottomDialog = BottomDialogType.Error(
-                        title = "Missing Username",
-                        message = "Please enter your registered username (e.g. @username)."
+        if (state.isAccountIdMode) {
+            if (!crockfordRegex.matches(trimmedId)) {
+                _uiState.update {
+                    it.copy(
+                        activeBottomDialog = BottomDialogType.Error(
+                            title = "Invalid Account ID",
+                            message = "Expected a 14-character Account ID such as AC-XXXX-XXXX-XXXX."
+                        )
                     )
-                )
+                }
+                return
             }
-            return
+        } else {
+            val digits = trimmedId.filter { it.isDigit() }
+            if (digits.length !in 10..15) {
+                _uiState.update {
+                    it.copy(
+                        activeBottomDialog = BottomDialogType.Error(
+                            title = "Invalid phone number",
+                            message = "Enter your full 10–15 digit phone number including country code (e.g. +91 98765 43210)."
+                        )
+                    )
+                }
+                return
+            }
         }
 
-        // 3. Empty Sovereign PIN
-        if (pin.isEmpty()) {
-            _uiState.update {
-                it.copy(
-                    activeBottomDialog = BottomDialogType.Error(
-                        title = "Missing Sovereign PIN",
-                        message = "Please enter your 8-digit Sovereign PIN to authorize this lockdown."
-                    )
-                )
-            }
-            return
-        }
-
-        // 4. Validate Account ID Crockford Pattern
-        if (!crockfordRegex.matches(accountId)) {
-            _uiState.update {
-                it.copy(
-                    activeBottomDialog = BottomDialogType.Error(
-                        title = "Invalid Account ID Pattern",
-                        message = "The Account ID '$accountId' is invalid.\n\nExpected format: AC-XXXX-XXXX-XXXX (14-character Crockford Base32 identifier)."
-                    )
-                )
-            }
-            return
-        }
-
-        // 5. Validate PIN Length (Exactly 8 digits)
         if (pin.length != 8) {
             _uiState.update {
                 it.copy(
                     activeBottomDialog = BottomDialogType.Error(
-                        title = "Invalid PIN Length",
-                        message = "Your Sovereign PIN must be exactly 8 numeric digits (current: ${pin.length} digits)."
+                        title = "Invalid 8-digit Vault PIN",
+                        message = "Enter your full 8-digit Vault PIN (${pin.length}/8 digits entered)."
                     )
                 )
             }
             return
         }
 
-        // 6. Raise Warning Confirmation Bottom Dialog
-        val title = if (state.wipeAllDevices) "Lock & Wipe All Devices?" else "Lock Account?"
+        val title = if (state.wipeAllDevices) "Lock & erase all devices?" else "Lock this account?"
         val message = if (state.wipeAllDevices) {
-            "You are about to freeze account $username ($accountId) and queue hardware zeroization for all registered devices. This cannot be undone."
+            "Sign-ins for $trimmedId will be frozen immediately, all active sessions ended, and local data erased on signed-in devices when online. This cannot be undone."
         } else {
-            "You are about to freeze account $username ($accountId). All active sessions across companion devices will be terminated immediately."
+            "Sign-ins for $trimmedId will be frozen immediately and all active sessions signed out. Your local chats remain safe."
         }
 
         _uiState.update {
@@ -147,9 +137,6 @@ class EmergencyPanicLockViewModel(
         }
     }
 
-    /**
-     * Executes unauthenticated SOS Account Lockout via Spring Boot identity-service.
-     */
     fun confirmLockout(context: Context) {
         val state = _uiState.value
         if (state.isLoading) return
@@ -159,25 +146,28 @@ class EmergencyPanicLockViewModel(
         viewModelScope.launch {
             val result = accountRepository.emergencyLockoutAccount(
                 context = context,
-                accountId = state.accountId,
-                username = state.username,
+                identifier = state.identifier.trim(),
                 pin = state.pin,
                 wipeAllDevices = state.wipeAllDevices
             )
 
-            result.onSuccess {
+            result.onSuccess { response ->
+                val displayTarget = response.username?.takeIf { it.isNotBlank() }?.let { "@$it" }
+                    ?: response.accountId
+                    ?: state.identifier.trim()
                 val successMsg = if (state.wipeAllDevices) {
-                    "Account ${state.username} (${state.accountId}) is now locked.\n\nHardware suicide tombstones have been armed across all registered companion devices. They will zeroize upon connection."
+                    "$displayTarget is now locked. All signed-in devices have been signed out and queued to erase local messages."
                 } else {
-                    "Account ${state.username} (${state.accountId}) is now frozen.\n\nAll active tokens have been revoked in Redis. To regain access, restore using your 24-word Master Seed on a trusted device."
+                    "$displayTarget is now locked and all active sessions have been signed out. You can restore access anytime using your 24-word recovery phrase and 8-digit Vault PIN."
                 }
 
                 _uiState.update {
                     it.copy(
                         isLoading = false,
+                        pin = "",
                         isLockdownSuccess = true,
                         activeBottomDialog = BottomDialogType.Success(
-                            title = if (state.wipeAllDevices) "Account Locked & Wipe Armed" else "Account Locked Successfully",
+                            title = if (state.wipeAllDevices) "Account locked & wipe scheduled" else "Account locked",
                             message = successMsg
                         )
                     )
@@ -187,69 +177,11 @@ class EmergencyPanicLockViewModel(
                     it.copy(
                         isLoading = false,
                         activeBottomDialog = BottomDialogType.Error(
-                            title = "Account Lockout Failed",
-                            message = err.message ?: "Authentication mismatch or network failure. Please verify your credentials and try again."
+                            title = "Could not lock account",
+                            message = err.message?.takeIf { m -> m.isNotBlank() }
+                                ?: "Verify your mobile number or Account ID and 8-digit Vault PIN, then try again."
                         )
                     )
-                }
-            }
-        }
-    }
-
-    fun executeEmergencyTokenLink(context: Context, isPanicLock: Boolean? = null) {
-        val raw = _uiState.value.securityLinkInput.trim()
-        if (raw.isBlank() || _uiState.value.isLoading) {
-            _uiState.update {
-                it.copy(
-                    activeBottomDialog = BottomDialogType.Error(
-                        title = "Missing Security Token",
-                        message = "Paste the email link or token from an emergency-revoke or panic-lock alert."
-                    )
-                )
-            }
-            return
-        }
-
-        val usePanicLock = isPanicLock ?: when {
-            raw.contains("emergency-revoke", ignoreCase = true) -> false
-            raw.contains("panic-lock", ignoreCase = true) -> true
-            else -> true
-        }
-
-        _uiState.update { it.copy(isLoading = true) }
-        viewModelScope.launch {
-            val result = if (usePanicLock) {
-                accountRepository.executeEmergencyPanicLockToken(context, raw)
-            } else {
-                accountRepository.executeEmergencyRevokeToken(context, raw)
-            }
-
-            when (result) {
-                is NetworkResult.Success -> {
-                    val title = if (usePanicLock) "Emergency Panic Lock Activated" else "Device Session Revoked"
-                    val msg = listOfNotNull(
-                        result.data.message.takeIf { it.isNotBlank() },
-                        result.data.unlockInstructions?.takeIf { it.isNotBlank() }
-                    ).joinToString("\n\n").ifBlank { "Security action completed." }
-                    _uiState.update {
-                        it.copy(
-                            isLoading = false,
-                            securityLinkInput = "",
-                            isLockdownSuccess = usePanicLock,
-                            activeBottomDialog = BottomDialogType.Success(title, msg)
-                        )
-                    }
-                }
-                is NetworkResult.Failure -> {
-                    _uiState.update {
-                        it.copy(
-                            isLoading = false,
-                            activeBottomDialog = BottomDialogType.Error(
-                                title = if (usePanicLock) "Panic Lock Failed" else "Session Revoke Failed",
-                                message = result.message
-                            )
-                        )
-                    }
                 }
             }
         }

@@ -1,12 +1,11 @@
 package app.platform.client.ui.screens.profile
 
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -36,6 +35,8 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
@@ -379,17 +380,9 @@ fun ProfileScreen(
                 )
 
                 ProfileActionRow(
-                    icon = if (uiState.contactType.equals("EMAIL", ignoreCase = true)) {
-                        Icons.Default.Email
-                    } else {
-                        Icons.Default.Phone
-                    },
+                    icon = Icons.Default.Phone,
                     title = uiState.contactNumber,
-                    subtitle = if (uiState.contactType.equals("EMAIL", ignoreCase = true)) {
-                        "Primary email • Tap to change"
-                    } else {
-                        "Primary phone • Tap to change"
-                    },
+                    subtitle = "Mobile number • Tap to change",
                     iconTint = textSecondary,
                     horizontalPadding = metrics.screenPaddingH,
                     onClick = { viewModel.openContactMigrationSheet() }
@@ -696,12 +689,38 @@ fun ProfileScreen(
     }
 
     // =========================================================================
-    // 2. UPDATE PHONE OR EMAIL SHEET
+    // 2. PIN-GATED MOBILE NUMBER CHANGE & AUTO SIM-BIND ISOLATED GATE
     // =========================================================================
     if (uiState.showContactMigrationSheet) {
+        val isIsolatedGate = !uiState.contactMigrationPermitToken.isNullOrBlank() &&
+            uiState.contactMigrationStep != ContactMigrationStep.PIN_VERIFY
+        val gateExpiresAtMs by app.platform.client.core.security.sim.SimBindingManager.numberChangeExpiresAtMs.collectAsState()
+        var gateRemainingSec by remember(gateExpiresAtMs, isIsolatedGate) {
+            mutableLongStateOf(((gateExpiresAtMs - System.currentTimeMillis()) / 1000L).coerceAtLeast(0L))
+        }
+        LaunchedEffect(gateExpiresAtMs, isIsolatedGate) {
+            if (isIsolatedGate && gateExpiresAtMs > 0L) {
+                while (true) {
+                    val left = ((gateExpiresAtMs - System.currentTimeMillis()) / 1000L).coerceAtLeast(0L)
+                    gateRemainingSec = left
+                    if (left <= 0L) break
+                    kotlinx.coroutines.delay(1000L)
+                }
+            }
+        }
+        val sheetState = rememberModalBottomSheetState(
+            skipPartiallyExpanded = true,
+            confirmValueChange = { target -> target != SheetValue.Hidden || !isIsolatedGate }
+        )
+
         ModalBottomSheet(
-            onDismissRequest = { viewModel.closeContactMigrationSheet() },
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            onDismissRequest = { if (!isIsolatedGate) viewModel.closeContactMigrationSheet(context) },
+            sheetState = sheetState,
+            sheetGesturesEnabled = !isIsolatedGate,
+            properties = ModalBottomSheetProperties(
+                shouldDismissOnBackPress = !isIsolatedGate,
+                shouldDismissOnClickOutside = !isIsolatedGate
+            ),
             containerColor = Color.White,
             shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
             dragHandle = {
@@ -715,6 +734,7 @@ fun ProfileScreen(
                 )
             }
         ) {
+            BackHandler(enabled = isIsolatedGate) {}
             val sheetMetrics = LithoqMetrics
             Column(
                 modifier = Modifier
@@ -734,16 +754,23 @@ fun ProfileScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (uiState.contactMigrationOtpSent) "Verify new contact" else "Change primary contact",
+                            text = when (uiState.contactMigrationStep) {
+                                ContactMigrationStep.PIN_VERIFY -> "Confirm identity"
+                                ContactMigrationStep.NEW_NUMBER_INPUT -> "Change mobile number"
+                                ContactMigrationStep.OTP_VERIFY -> "Verify new number"
+                            },
                             color = textPrimary,
                             fontSize = 18.sp,
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = if (uiState.contactMigrationOtpSent) {
-                                "Enter the 6-digit code sent to ${uiState.contactMigrationMaskedTarget.ifBlank { uiState.tempNewContactInput }}"
-                            } else {
-                                "Update the phone number or email linked to your account."
+                            text = when (uiState.contactMigrationStep) {
+                                ContactMigrationStep.PIN_VERIFY ->
+                                    "Enter your 8-digit Sovereign PIN while your current SIM is in this phone."
+                                ContactMigrationStep.NEW_NUMBER_INPUT ->
+                                    "Isolated Verification Gate: Chats & APIs are locked. Swap in your new SIM now if needed."
+                                ContactMigrationStep.OTP_VERIFY ->
+                                    "Enter the 6-digit SMS code sent to ${uiState.contactMigrationMaskedTarget.ifBlank { uiState.tempNewContactInput }}"
                             },
                             color = textSecondary,
                             fontSize = 13.sp,
@@ -751,213 +778,410 @@ fun ProfileScreen(
                         )
                     }
 
-                    IconButton(
-                        onClick = { viewModel.closeContactMigrationSheet() },
-                        enabled = !uiState.isContactMigrating,
-                        modifier = Modifier
-                            .size(32.dp)
-                            .clip(CircleShape)
-                            .background(surfaceMuted)
+                    if (!isIsolatedGate) {
+                        IconButton(
+                            onClick = { viewModel.closeContactMigrationSheet(context) },
+                            enabled = !uiState.isContactMigrating,
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(CircleShape)
+                                .background(surfaceMuted)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "Close",
+                                tint = textSecondary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
+
+                if (isIsolatedGate) {
+                    val mins = gateRemainingSec / 60L
+                    val secs = gateRemainingSec % 60L
+                    val timeLabel = "%02d:%02d".format(mins, secs)
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        color = Color(0xFFFFFBEB),
+                        border = BorderStroke(1.dp, Color(0xFFFDE68A))
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Close,
-                            contentDescription = "Close",
-                            tint = textSecondary,
-                            modifier = Modifier.size(16.dp)
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Lock,
+                                contentDescription = null,
+                                tint = Color(0xFFD97706),
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "All chats & APIs are locked ($timeLabel remaining). Cancelling or timing out signs out immediately.",
+                                color = Color(0xFF92400E),
+                                fontSize = 12.sp,
+                                lineHeight = 16.sp,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
                     }
                 }
 
                 AnimatedContent(
-                    targetState = uiState.contactMigrationOtpSent,
-                    transitionSpec = { LithoqMotion.sharedAxisX(isForward = targetState) },
+                    targetState = uiState.contactMigrationStep,
+                    transitionSpec = {
+                        LithoqMotion.sharedAxisX(isForward = targetState.ordinal >= initialState.ordinal)
+                    },
                     label = "ContactMigrationStep"
-                ) { otpSent ->
+                ) { step ->
                     Column(
                         modifier = Modifier.fillMaxWidth(),
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        if (!otpSent) {
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text(
-                                    text = "PHONE OR EMAIL",
-                                    color = textSecondary,
-                                    fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    letterSpacing = 0.8.sp
-                                )
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(14.dp))
-                                        .background(surfaceMuted)
-                                        .padding(horizontal = 14.dp, vertical = 14.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Icon(
-                                        imageVector = if (uiState.tempNewContactInput.contains("@")) {
-                                            Icons.Default.Email
-                                        } else {
-                                            Icons.Default.Phone
-                                        },
-                                        contentDescription = null,
-                                        tint = primaryTeal,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(10.dp))
-                                    Box(modifier = Modifier.weight(1f)) {
-                                        if (uiState.tempNewContactInput.isEmpty()) {
-                                            Text(
-                                                text = "Phone number or email address",
-                                                color = textMuted,
-                                                fontSize = 14.sp,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        }
-                                        BasicTextField(
-                                            value = uiState.tempNewContactInput,
-                                            onValueChange = { viewModel.onTempNewContactChange(it) },
-                                            singleLine = true,
-                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
-                                            cursorBrush = SolidColor(primaryTeal),
-                                            textStyle = TextStyle(color = textPrimary, fontSize = 14.5.sp),
-                                            modifier = Modifier.fillMaxWidth()
-                                        )
-                                    }
-                                }
-                            }
-
-                            if (!uiState.contactMigrationError.isNullOrBlank()) {
-                                Text(
-                                    text = uiState.contactMigrationError!!,
-                                    color = crimsonRed,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Medium
-                                )
-                            }
-
-                            Button(
-                                onClick = { viewModel.sendContactMigrationOtp(context) },
-                                enabled = !uiState.isContactMigrating,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = LithoqMetrics.buttonMinHeight),
-                                shape = RoundedCornerShape(14.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = primaryTeal)
-                            ) {
-                                if (uiState.isContactMigrating) {
-                                    CircularProgressIndicator(
-                                        color = Color.White,
-                                        modifier = Modifier.size(18.dp),
-                                        strokeWidth = 2.dp
-                                    )
-                                } else {
+                        when (step) {
+                            ContactMigrationStep.PIN_VERIFY -> {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                     Text(
-                                        text = "Send code",
-                                        color = Color.White,
-                                        fontSize = 14.5.sp,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
-                            }
-                        } else {
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = "VERIFICATION CODE",
+                                        text = "8-DIGIT SOVEREIGN PIN",
                                         color = textSecondary,
                                         fontSize = 11.5.sp,
                                         fontWeight = FontWeight.Bold,
                                         letterSpacing = 0.8.sp
                                     )
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(surfaceMuted)
+                                            .padding(start = 14.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Lock,
+                                            contentDescription = null,
+                                            tint = primaryTeal,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(10.dp))
+                                        Box(modifier = Modifier.weight(1f)) {
+                                            if (uiState.tempMigrationPinInput.isEmpty()) {
+                                                Text(
+                                                    text = "Enter Sovereign PIN",
+                                                    color = textMuted,
+                                                    fontSize = 14.sp,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            BasicTextField(
+                                                value = uiState.tempMigrationPinInput,
+                                                onValueChange = { viewModel.onMigrationPinChange(it) },
+                                                singleLine = true,
+                                                visualTransformation = if (uiState.isMigrationPinVisible) {
+                                                    VisualTransformation.None
+                                                } else {
+                                                    PasswordVisualTransformation()
+                                                },
+                                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                                                cursorBrush = SolidColor(primaryTeal),
+                                                textStyle = TextStyle(
+                                                    color = textPrimary,
+                                                    fontSize = 15.sp,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    letterSpacing = if (uiState.tempMigrationPinInput.isNotEmpty()) 3.sp else 0.sp
+                                                ),
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                        }
+                                        IconButton(onClick = { viewModel.toggleMigrationPinVisibility() }) {
+                                            Icon(
+                                                imageVector = if (uiState.isMigrationPinVisible) {
+                                                    Icons.Default.VisibilityOff
+                                                } else {
+                                                    Icons.Default.Visibility
+                                                },
+                                                contentDescription = "Toggle PIN",
+                                                tint = textSecondary,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+                                }
+
+                                if (!uiState.contactMigrationError.isNullOrBlank()) {
                                     Text(
-                                        text = "${uiState.tempContactOtpInput.length}/6",
-                                        color = if (uiState.tempContactOtpInput.length == 6) emeraldActive else textMuted,
+                                        text = uiState.contactMigrationError!!,
+                                        color = crimsonRed,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                }
+
+                                Button(
+                                    onClick = { viewModel.verifyMigrationPin(context) },
+                                    enabled = !uiState.isContactMigrating && uiState.tempMigrationPinInput.length >= 6,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = LithoqMetrics.buttonMinHeight),
+                                    shape = RoundedCornerShape(14.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = primaryTeal)
+                                ) {
+                                    if (uiState.isContactMigrating) {
+                                        CircularProgressIndicator(
+                                            color = Color.White,
+                                            modifier = Modifier.size(18.dp),
+                                            strokeWidth = 2.dp
+                                        )
+                                    } else {
+                                        Text(
+                                            text = "Verify PIN & continue",
+                                            color = Color.White,
+                                            fontSize = 14.5.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
+                            }
+
+                            ContactMigrationStep.NEW_NUMBER_INPUT -> {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(
+                                        text = "NEW MOBILE NUMBER",
+                                        color = textSecondary,
                                         fontSize = 11.5.sp,
-                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Bold,
+                                        letterSpacing = 0.8.sp
+                                    )
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(surfaceMuted)
+                                            .padding(horizontal = 14.dp, vertical = 14.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Phone,
+                                            contentDescription = null,
+                                            tint = primaryTeal,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(10.dp))
+                                        Box(modifier = Modifier.weight(1f)) {
+                                            if (uiState.tempNewContactInput.isEmpty()) {
+                                                Text(
+                                                    text = "+91 98765 43210",
+                                                    color = textMuted,
+                                                    fontSize = 14.sp,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            BasicTextField(
+                                                value = uiState.tempNewContactInput,
+                                                onValueChange = { viewModel.onTempNewContactChange(it) },
+                                                singleLine = true,
+                                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+                                                cursorBrush = SolidColor(primaryTeal),
+                                                textStyle = TextStyle(color = textPrimary, fontSize = 14.5.sp),
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                        }
+                                    }
+                                }
+
+                                if (!uiState.contactMigrationError.isNullOrBlank()) {
+                                    Text(
+                                        text = uiState.contactMigrationError!!,
+                                        color = crimsonRed,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                }
+
+                                Button(
+                                    onClick = { viewModel.verifyContactMigrationViaSna(context) },
+                                    enabled = !uiState.isContactMigrating && uiState.tempNewContactInput.isNotBlank(),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = LithoqMetrics.buttonMinHeight),
+                                    shape = RoundedCornerShape(14.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = primaryTeal)
+                                ) {
+                                    if (uiState.isContactMigrating) {
+                                        CircularProgressIndicator(
+                                            color = Color.White,
+                                            modifier = Modifier.size(18.dp),
+                                            strokeWidth = 2.dp
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Default.SimCard,
+                                            contentDescription = null,
+                                            tint = Color.White,
+                                            modifier = Modifier.size(17.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(7.dp))
+                                        Text(
+                                            text = "Verify via Cellular & Auto-Bind SIM",
+                                            color = Color.White,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
+
+                                Button(
+                                    onClick = { viewModel.sendContactMigrationOtp(context) },
+                                    enabled = !uiState.isContactMigrating,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 46.dp),
+                                    shape = RoundedCornerShape(14.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = surfaceMuted,
+                                        contentColor = primaryTeal
+                                    ),
+                                    elevation = ButtonDefaults.buttonElevation(defaultElevation = 0.dp)
+                                ) {
+                                    Text(
+                                        text = "Send 6-digit SMS code (Fallback)",
+                                        fontSize = 13.5.sp,
                                         fontWeight = FontWeight.SemiBold
                                     )
                                 }
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(14.dp))
-                                        .background(surfaceMuted)
-                                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                                    contentAlignment = Alignment.CenterStart
-                                ) {
-                                    if (uiState.tempContactOtpInput.isEmpty()) {
+                            }
+
+                            ContactMigrationStep.OTP_VERIFY -> {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
                                         Text(
-                                            text = if (uiState.isDemoMode) "Enter 123456" else "Enter 6-digit code",
-                                            color = textMuted,
-                                            fontSize = 14.sp
+                                            text = "VERIFICATION CODE",
+                                            color = textSecondary,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            letterSpacing = 0.8.sp
+                                        )
+                                        Text(
+                                            text = "${uiState.tempContactOtpInput.length}/6",
+                                            color = if (uiState.tempContactOtpInput.length == 6) emeraldActive else textMuted,
+                                            fontSize = 11.5.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.SemiBold
                                         )
                                     }
-                                    BasicTextField(
-                                        value = uiState.tempContactOtpInput,
-                                        onValueChange = { viewModel.onTempContactOtpChange(it) },
-                                        singleLine = true,
-                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                                        cursorBrush = SolidColor(primaryTeal),
-                                        textStyle = TextStyle(
-                                            fontFamily = FontFamily.Monospace,
-                                            fontSize = 16.sp,
-                                            letterSpacing = if (uiState.tempContactOtpInput.isNotEmpty()) 4.sp else 0.5.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            color = textPrimary
-                                        ),
-                                        modifier = Modifier.fillMaxWidth()
-                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(surfaceMuted)
+                                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                                        contentAlignment = Alignment.CenterStart
+                                    ) {
+                                        if (uiState.tempContactOtpInput.isEmpty()) {
+                                            Text(
+                                                text = if (uiState.isDemoMode) "Enter 123456" else "Enter 6-digit code",
+                                                color = textMuted,
+                                                fontSize = 14.sp
+                                            )
+                                        }
+                                        BasicTextField(
+                                            value = uiState.tempContactOtpInput,
+                                            onValueChange = { viewModel.onTempContactOtpChange(it) },
+                                            singleLine = true,
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                                            cursorBrush = SolidColor(primaryTeal),
+                                            textStyle = TextStyle(
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 16.sp,
+                                                letterSpacing = if (uiState.tempContactOtpInput.isNotEmpty()) 4.sp else 0.5.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = textPrimary
+                                            ),
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
                                 }
-                            }
 
-                            if (!uiState.contactMigrationError.isNullOrBlank()) {
-                                Text(
-                                    text = uiState.contactMigrationError!!,
-                                    color = crimsonRed,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Medium
-                                )
-                            }
-
-                            Button(
-                                onClick = { viewModel.confirmContactMigration(context) },
-                                enabled = !uiState.isContactMigrating && uiState.tempContactOtpInput.length == 6,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = LithoqMetrics.buttonMinHeight),
-                                shape = RoundedCornerShape(14.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = primaryTeal)
-                            ) {
-                                if (uiState.isContactMigrating) {
-                                    CircularProgressIndicator(
-                                        color = Color.White,
-                                        modifier = Modifier.size(18.dp),
-                                        strokeWidth = 2.dp
-                                    )
-                                } else {
+                                if (!uiState.contactMigrationError.isNullOrBlank()) {
                                     Text(
-                                        text = "Verify & update",
-                                        color = Color.White,
-                                        fontSize = 14.5.sp,
-                                        fontWeight = FontWeight.Bold
+                                        text = uiState.contactMigrationError!!,
+                                        color = crimsonRed,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium
                                     )
                                 }
-                            }
 
-                            TextButton(
-                                onClick = { viewModel.resetContactMigrationToInput() },
-                                enabled = !uiState.isContactMigrating,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text("Use a different number or email", color = textSecondary, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+                                Button(
+                                    onClick = { viewModel.confirmContactMigration(context) },
+                                    enabled = !uiState.isContactMigrating && uiState.tempContactOtpInput.length == 6,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = LithoqMetrics.buttonMinHeight),
+                                    shape = RoundedCornerShape(14.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = primaryTeal)
+                                ) {
+                                    if (uiState.isContactMigrating) {
+                                        CircularProgressIndicator(
+                                            color = Color.White,
+                                            modifier = Modifier.size(18.dp),
+                                            strokeWidth = 2.dp
+                                        )
+                                    } else {
+                                        Text(
+                                            text = "Verify & bind SIM",
+                                            color = Color.White,
+                                            fontSize = 14.5.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
+
+                                TextButton(
+                                    onClick = { viewModel.resetContactMigrationToInput() },
+                                    enabled = !uiState.isContactMigrating,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = "Use a different mobile number",
+                                        color = textSecondary,
+                                        fontSize = 13.5.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                }
                             }
                         }
+                    }
+                }
+
+                if (isIsolatedGate) {
+                    OutlinedButton(
+                        onClick = { viewModel.closeContactMigrationSheet(context) },
+                        enabled = !uiState.isContactMigrating,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 44.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, crimsonRed.copy(alpha = 0.45f)),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = crimsonRed)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.Logout,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Cancel & Sign Out",
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
                     }
                 }
             }

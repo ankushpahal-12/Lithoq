@@ -1176,8 +1176,7 @@ class SettingsViewModel(
         _uiState.update {
             it.copy(
                 showSimBindingDialog = show,
-                simBindingError = if (show) null else null,
-                simRebindPinInput = if (show) it.simRebindPinInput else ""
+                simBindingError = null
             )
         }
         if (show) {
@@ -1272,91 +1271,6 @@ class SettingsViewModel(
                         )
                     }
                     refreshSimBindingStatus(appCtx)
-                }
-            }
-        }
-    }
-
-    fun onSimRebindPinChanged(input: String) {
-        val digits = input.filter { it.isDigit() }.take(12)
-        _uiState.update { it.copy(simRebindPinInput = digits, simBindingError = null) }
-    }
-
-    fun toggleSimRebindPinVisibility() {
-        _uiState.update { it.copy(isSimRebindPinVisible = !it.isSimRebindPinVisible) }
-    }
-
-    fun rebindSimWithPin(context: Context) {
-        val appCtx = context.applicationContext
-        val pin = _uiState.value.simRebindPinInput.trim()
-        if (pin.length < 6) {
-            _uiState.update { it.copy(simBindingError = "Enter your 8-digit Sovereign PIN.") }
-            return
-        }
-        if (_uiState.value.isDemoMode) {
-            _uiState.update {
-                it.copy(
-                    simRebindPinInput = "",
-                    feedbackMessage = "New SIM authorized (demo mode)"
-                )
-            }
-            return
-        }
-        viewModelScope.launch {
-            _uiState.update { it.copy(isUpdatingSimBinding = true, simBindingError = null) }
-            when (val res = accountRepository.rebindSimWithPin(appCtx, pin)) {
-                is NetworkResult.Success -> {
-                    _uiState.update {
-                        it.copy(
-                            simBindingStatus = res.data,
-                            liveSimSnapshot = SimBindingManager.getSnapshot(appCtx, forceRefresh = false),
-                            isUpdatingSimBinding = false,
-                            simRebindPinInput = "",
-                            feedbackMessage = "New SIM authorized & bound"
-                        )
-                    }
-                }
-                is NetworkResult.Failure -> {
-                    _uiState.update {
-                        it.copy(
-                            isUpdatingSimBinding = false,
-                            simBindingError = res.message
-                        )
-                    }
-                }
-            }
-        }
-    }
-
-    fun toggleSimSwapStrictLock(context: Context, strictLock: Boolean) {
-        val appCtx = context.applicationContext
-        if (_uiState.value.isDemoMode) {
-            _uiState.update { state ->
-                state.copy(
-                    simBindingStatus = state.simBindingStatus?.copy(strictSwapLock = strictLock)
-                )
-            }
-            return
-        }
-        viewModelScope.launch {
-            _uiState.update { it.copy(isUpdatingSimBinding = true, simBindingError = null) }
-            when (val res = accountRepository.updateSimSwapStrictLock(appCtx, strictLock)) {
-                is NetworkResult.Success -> {
-                    _uiState.update {
-                        it.copy(
-                            simBindingStatus = res.data,
-                            isUpdatingSimBinding = false,
-                            feedbackMessage = if (strictLock) "Strict SIM-swap lock enabled" else "Strict SIM-swap lock disabled"
-                        )
-                    }
-                }
-                is NetworkResult.Failure -> {
-                    _uiState.update {
-                        it.copy(
-                            isUpdatingSimBinding = false,
-                            simBindingError = res.message
-                        )
-                    }
                 }
             }
         }

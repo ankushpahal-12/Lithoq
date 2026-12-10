@@ -36,6 +36,10 @@ class SessionManager private constructor(
         private const val KEY_WATCHDOG_HOURS = "watchdog_hours"
         private const val KEY_REACTIVATED_NOTICE = "reactivated_notice"
         private const val KEY_PENDING_CONTINUITY_UPLOAD = "pending_continuity_upload"
+        private const val KEY_PENDING_SERVER_REVOKE_REFRESH = "pending_server_revoke_refresh"
+        private const val KEY_SIM_LOGOUT_NOTICE_TITLE = "sim_logout_notice_title"
+        private const val KEY_SIM_LOGOUT_NOTICE_MSG = "sim_logout_notice_msg"
+        private const val KEY_LOGGED_OUT_BY_SIM_VIOLATION = "logged_out_by_sim_violation"
 
         @Volatile
         private var instance: SessionManager? = null
@@ -106,6 +110,7 @@ class SessionManager private constructor(
             editor.putString(KEY_SESSION_ID, session.sessionId)
             editor.putString(KEY_EXPIRES_AT, session.expiresAt)
             editor.remove(LEGACY_KEY_RECOVERY_PIN)
+            editor.remove(KEY_LOGGED_OUT_BY_SIM_VIOLATION)
             editor.apply()
         } catch (se: SecurityException) {
             throw se
@@ -204,20 +209,93 @@ class SessionManager private constructor(
         return withSecurePrefs(false) { it.getBoolean(KEY_PENDING_CONTINUITY_UPLOAD, false) }
     }
 
+    fun savePendingServerRevokeToken(refreshToken: String?) {
+        val trimmed = refreshToken?.trim()?.takeIf { it.isNotBlank() } ?: return
+        withSecurePrefs(Unit) {
+            it.edit()?.putString(KEY_PENDING_SERVER_REVOKE_REFRESH, trimmed)?.apply()
+        }
+    }
+
+    fun consumePendingServerRevokeToken(): String? {
+        return withSecurePrefs(null) {
+            val token = it.getString(KEY_PENDING_SERVER_REVOKE_REFRESH, null)?.takeIf { t -> t.isNotBlank() }
+            if (token != null) {
+                it.edit()?.remove(KEY_PENDING_SERVER_REVOKE_REFRESH)?.apply()
+            }
+            token
+        }
+    }
+
+    fun saveSimLogoutNotice(title: String, message: String) {
+        withSecurePrefs(Unit) {
+            it.edit()
+                ?.putString(KEY_SIM_LOGOUT_NOTICE_TITLE, title)
+                ?.putString(KEY_SIM_LOGOUT_NOTICE_MSG, message)
+                ?.apply()
+        }
+    }
+
+    fun consumeSimLogoutNotice(): Pair<String, String>? {
+        return withSecurePrefs(null) {
+            val title = it.getString(KEY_SIM_LOGOUT_NOTICE_TITLE, null)?.takeIf { s -> s.isNotBlank() }
+            val msg = it.getString(KEY_SIM_LOGOUT_NOTICE_MSG, null)?.takeIf { s -> s.isNotBlank() }
+            if (title != null || msg != null) {
+                it.edit()
+                    ?.remove(KEY_SIM_LOGOUT_NOTICE_TITLE)
+                    ?.remove(KEY_SIM_LOGOUT_NOTICE_MSG)
+                    ?.apply()
+            }
+            if (title != null && msg != null) title to msg else null
+        }
+    }
+
+    fun setLoggedOutBySimViolation(active: Boolean) {
+        withSecurePrefs(Unit) {
+            it.edit()?.apply {
+                if (active) {
+                    putBoolean(KEY_LOGGED_OUT_BY_SIM_VIOLATION, true)
+                } else {
+                    remove(KEY_LOGGED_OUT_BY_SIM_VIOLATION)
+                }
+            }?.apply()
+        }
+    }
+
+    fun isLoggedOutBySimViolation(): Boolean {
+        return withSecurePrefs(false) { it.getBoolean(KEY_LOGGED_OUT_BY_SIM_VIOLATION, false) }
+    }
+
     /**
-     * Wipes session tokens on logout or security purge.
+     * Wipes session tokens on logout or security purge while preserving deviceId
+     * and any offline pending server revocation or SIM-logout notice across the boundary.
      */
     fun clearSession() {
         val securePrefs = prefs
         try {
             val savedDeviceId = try { securePrefs.getString(KEY_DEVICE_ID, null) } catch (_: Exception) { null }
+            val pendingRevoke = try { securePrefs.getString(KEY_PENDING_SERVER_REVOKE_REFRESH, null) } catch (_: Exception) { null }
+            val noticeTitle = try { securePrefs.getString(KEY_SIM_LOGOUT_NOTICE_TITLE, null) } catch (_: Exception) { null }
+            val noticeMsg = try { securePrefs.getString(KEY_SIM_LOGOUT_NOTICE_MSG, null) } catch (_: Exception) { null }
+            val loggedOutBySim = try { securePrefs.getBoolean(KEY_LOGGED_OUT_BY_SIM_VIOLATION, false) } catch (_: Exception) { false }
             val editor = securePrefs.edit()
             editor?.clear()
             editor?.apply()
-            if (!savedDeviceId.isNullOrBlank()) {
-                val restoreEditor = securePrefs.edit()
-                restoreEditor?.putString(KEY_DEVICE_ID, savedDeviceId)
-                restoreEditor?.apply()
+            val restoreEditor = securePrefs.edit()
+            if (restoreEditor != null) {
+                if (!savedDeviceId.isNullOrBlank()) {
+                    restoreEditor.putString(KEY_DEVICE_ID, savedDeviceId)
+                }
+                if (!pendingRevoke.isNullOrBlank()) {
+                    restoreEditor.putString(KEY_PENDING_SERVER_REVOKE_REFRESH, pendingRevoke)
+                }
+                if (!noticeTitle.isNullOrBlank() && !noticeMsg.isNullOrBlank()) {
+                    restoreEditor.putString(KEY_SIM_LOGOUT_NOTICE_TITLE, noticeTitle)
+                    restoreEditor.putString(KEY_SIM_LOGOUT_NOTICE_MSG, noticeMsg)
+                }
+                if (loggedOutBySim) {
+                    restoreEditor.putBoolean(KEY_LOGGED_OUT_BY_SIM_VIOLATION, true)
+                }
+                restoreEditor.apply()
             }
             DPoPProofSigner.onSessionCleared(context)
             runCatching {

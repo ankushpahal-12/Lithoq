@@ -2,6 +2,12 @@ package app.platform.client.ui.screens.profile
 
 import app.platform.client.ui.screens.chat.components.FileTransferUiError
 
+enum class ContactMigrationStep {
+    PIN_VERIFY,
+    NEW_NUMBER_INPUT,
+    OTP_VERIFY
+}
+
 /**
  * Immutable UI State for the real Sovereign Profile Tab.
  * Zero hardcoded mock user strings; populated directly from SQLCipher + SessionManager + /api/v1/accounts/me.
@@ -46,9 +52,12 @@ data class ProfileUiState(
     val tempEmailInput: String = "",
     val tempOtpInput: String = "",
 
-    // Contact Migration 2-step flow (POST /api/v1/accounts/me/contact)
+    // PIN-Gated Mobile Number Change & Auto SIM-Bind flow (POST /api/v1/accounts/me/contact)
     val showContactMigrationSheet: Boolean = false,
-    val contactMigrationOtpSent: Boolean = false,
+    val contactMigrationStep: ContactMigrationStep = ContactMigrationStep.PIN_VERIFY,
+    val tempMigrationPinInput: String = "",
+    val isMigrationPinVisible: Boolean = false,
+    val contactMigrationPermitToken: String? = null,
     val contactMigrationChallengeId: String? = null,
     val contactMigrationMaskedTarget: String = "",
     val tempNewContactInput: String = "",
@@ -94,7 +103,10 @@ data class ProfileUiState(
             tempEmailInput == other.tempEmailInput &&
             tempOtpInput == other.tempOtpInput &&
             showContactMigrationSheet == other.showContactMigrationSheet &&
-            contactMigrationOtpSent == other.contactMigrationOtpSent &&
+            contactMigrationStep == other.contactMigrationStep &&
+            tempMigrationPinInput == other.tempMigrationPinInput &&
+            isMigrationPinVisible == other.isMigrationPinVisible &&
+            contactMigrationPermitToken == other.contactMigrationPermitToken &&
             contactMigrationChallengeId == other.contactMigrationChallengeId &&
             contactMigrationMaskedTarget == other.contactMigrationMaskedTarget &&
             tempNewContactInput == other.tempNewContactInput &&

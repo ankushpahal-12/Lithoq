@@ -192,14 +192,44 @@ class MainActivity : FragmentActivity() {
                         }
                     }
 
+                    LaunchedEffect(isOffline) {
+                        if (!isOffline) {
+                            accountRepository.flushPendingServerRevokeIfAny(this@MainActivity)
+                        }
+                    }
+
                     LaunchedEffect(currentDestination) {
+                        if (currentDestination != AppDestination.MAIN) {
+                            val pendingNotice = SessionManager.getInstance(this@MainActivity).consumeSimLogoutNotice()
+                            if (pendingNotice != null) {
+                                emergencyDialogTitle = pendingNotice.first
+                                emergencyDialogMessage = pendingNotice.second
+                            }
+                        }
                         if (currentDestination == AppDestination.MAIN) {
-                            CensorshipResilientTransportManager.triggerSilentBridgeSync(this@MainActivity)
-                            PushNotificationCoordinator.initializeAndSync(this@MainActivity)
-                            SimBindingManager.recheckNow(this@MainActivity)
                             val sm = SessionManager.getInstance(this@MainActivity)
                             val isDemo = NetworkEnvironmentConfig.isDebugBuild &&
                                 (sm.getAccountId() == "TEST-8842-DEM9" || sm.getAccessToken()?.startsWith("test_") == true)
+                            if (!isDemo &&
+                                sm.isLoggedIn() &&
+                                !SimBindingManager.isNumberChangeWindowActive() &&
+                                SimBindingManager.isSimMissingOrMismatched(this@MainActivity)
+                            ) {
+                                val snap = SimBindingManager.getSnapshot(this@MainActivity, forceRefresh = true)
+                                val title = if (!snap.permissionGranted) "Phone Permission Required" else "SIM Missing — Signed Out"
+                                val msg = if (!snap.permissionGranted) {
+                                    "Grant Phone permission and keep your registered SIM inserted to use Lithoq."
+                                } else {
+                                    "Signed out automatically because your registered SIM card is missing or changed."
+                                }
+                                accountRepository.logoutOnSimViolation(this@MainActivity, title, msg)
+                                isAppUnlocked = true
+                                currentDestination = AppDestination.WELCOME
+                                return@LaunchedEffect
+                            }
+                            CensorshipResilientTransportManager.triggerSilentBridgeSync(this@MainActivity)
+                            PushNotificationCoordinator.initializeAndSync(this@MainActivity)
+                            SimBindingManager.recheckNow(this@MainActivity)
                             if (!notificationPermissionPrompted &&
                                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                                 !SovereignNotificationChannels.hasPostNotificationsPermission(this@MainActivity)
@@ -219,6 +249,28 @@ class MainActivity : FragmentActivity() {
                             ) {
                                 NotificationPreferencesManager.markFullScreenIntentPrompted(this@MainActivity)
                                 showFullScreenCallPrompt = true
+                            }
+                        }
+                    }
+
+                    LaunchedEffect(Unit) {
+                        SimBindingManager.logoutSignals.collect { signal ->
+                            val sm = SessionManager.getInstance(this@MainActivity)
+                            if (!SimBindingManager.isNumberChangeWindowActive() &&
+                                (sm.isLoggedIn() || currentDestination == AppDestination.MAIN)
+                            ) {
+                                if (sm.isLoggedIn()) {
+                                    accountRepository.logoutOnSimViolation(
+                                        context = this@MainActivity,
+                                        noticeTitle = signal.title,
+                                        noticeMessage = signal.message
+                                    )
+                                }
+                                sm.consumeSimLogoutNotice()
+                                isAppUnlocked = true
+                                currentDestination = AppDestination.WELCOME
+                                emergencyDialogTitle = signal.title
+                                emergencyDialogMessage = signal.message
                             }
                         }
                     }
@@ -515,32 +567,23 @@ class MainActivity : FragmentActivity() {
                         onDismiss = { GlobalFaultHandler.dismissActiveAlert() }
                     )
 
-                    // Full-Screen Hard SIM-Ejection & SIM-Swap Gate (Google Pay / Paytm pattern)
+                    // Full-Screen SIM Safety Gate (when active outside logout transition; zero PIN-rebind)
                     val simHardLock by SimBindingManager.hardLockState.collectAsState()
-                    var simAuthorizePin by remember { mutableStateOf("") }
-                    var simPinVisible by remember { mutableStateOf(false) }
-                    var isRebindingSim by remember { mutableStateOf(false) }
+                    var isCheckingSim by remember { mutableStateOf(false) }
                     var simLockError by remember { mutableStateOf<String?>(null) }
                     val activeSimLock = simHardLock
-                    if (activeSimLock != null && currentDestination == AppDestination.MAIN) {
+                    if (activeSimLock != null && currentDestination == AppDestination.MAIN && !SimBindingManager.isNumberChangeWindowActive()) {
                         SimLockScreen(
                             lockState = activeSimLock,
-                            isBusy = isRebindingSim,
-                            pinInput = simAuthorizePin,
-                            isPinVisible = simPinVisible,
+                            isBusy = isCheckingSim,
                             errorMessage = simLockError,
-                            onPinChange = { updated ->
-                                simAuthorizePin = updated
-                                simLockError = null
-                            },
-                            onTogglePinVisibility = { simPinVisible = !simPinVisible },
                             onRecheckSimClick = {
-                                isRebindingSim = true
+                                isCheckingSim = true
                                 simLockError = null
                                 coroutineScope.launch {
                                     val stillLocked = SimBindingManager.recheckNow(this@MainActivity)
                                     val serverRes = accountRepository.verifySimBindingWithServer(this@MainActivity)
-                                    isRebindingSim = false
+                                    isCheckingSim = false
                                     if (stillLocked != null && serverRes is NetworkResult.Failure) {
                                         simLockError = serverRes.message
                                     } else if (SimBindingManager.hardLockState.value != null) {
@@ -551,38 +594,16 @@ class MainActivity : FragmentActivity() {
                             onGrantPermissionClick = {
                                 simPermissionLauncher.launch(SimBindingManager.getRequiredRuntimePermissions())
                             },
-                            onAuthorizeNewSimClick = {
-                                if (simAuthorizePin.length < 6) {
-                                    simLockError = "Enter your 8-digit Sovereign PIN."
-                                } else {
-                                    isRebindingSim = true
-                                    simLockError = null
-                                    coroutineScope.launch {
-                                        when (val res = accountRepository.rebindSimWithPin(this@MainActivity, simAuthorizePin)) {
-                                            is NetworkResult.Success -> {
-                                                simAuthorizePin = ""
-                                                isRebindingSim = false
-                                            }
-                                            is NetworkResult.Failure -> {
-                                                simLockError = res.message
-                                                isRebindingSim = false
-                                            }
-                                        }
-                                    }
-                                }
-                            },
                             onLockAndLogoutClick = {
-                                if (!isRebindingSim) {
-                                    isRebindingSim = true
+                                if (!isCheckingSim) {
+                                    isCheckingSim = true
                                     coroutineScope.launch {
-                                        accountRepository.triggerPanicLock(
+                                        accountRepository.logoutOnSimViolation(
                                             context = this@MainActivity,
-                                            sovereignPin = simAuthorizePin.takeIf { it.isNotBlank() },
-                                            wipeLocalData = false
+                                            noticeTitle = activeSimLock.title,
+                                            noticeMessage = activeSimLock.message
                                         )
-                                        accountRepository.logout(this@MainActivity)
-                                        simAuthorizePin = ""
-                                        isRebindingSim = false
+                                        isCheckingSim = false
                                         isAppUnlocked = true
                                         currentDestination = AppDestination.WELCOME
                                     }

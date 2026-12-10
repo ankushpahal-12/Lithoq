@@ -356,33 +356,30 @@ fun BottomDialogModal(
  */
 @Composable
 fun IdentifierFormatGuideContent() {
-    val borderLight = Color(0xFFE2E8F0)
-    val textSecondary = Color(0xFF64748B)
     val primaryTeal = Color(0xFF1E758C)
 
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .background(Color(0xFFF8FAFC))
-            .border(1.dp, borderLight, RoundedCornerShape(16.dp))
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color(0xFFF4F6F8))
             .padding(14.dp)
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             FormatGuideRow(
                 bulletColor = primaryTeal,
-                label = "Mobile:",
-                example = "10 to 12 digits (e.g. +91 98765 43210)"
-            )
-            FormatGuideRow(
-                bulletColor = primaryTeal,
-                label = "Email:",
-                example = "Standard address (e.g. alice@lithoq.enclave)"
+                label = "Mobile number:",
+                example = "+91 98765 43210 or 10–15 digits"
             )
             FormatGuideRow(
                 bulletColor = primaryTeal,
                 label = "Account ID:",
                 example = "14 characters (e.g. B7KQ-9XP2-M84D)"
+            )
+            FormatGuideRow(
+                bulletColor = primaryTeal,
+                label = "Recovery email:",
+                example = "Registered backup address (if configured)"
             )
         }
     }

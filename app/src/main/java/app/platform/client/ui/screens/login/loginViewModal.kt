@@ -156,6 +156,48 @@ class LoginViewModel(
     // User Input Event Handlers
     // =========================================================================
 
+    fun showSimPermissionRequiredModal() {
+        _uiState.update {
+            it.copy(
+                activeBottomSheet = LoginBottomSheetType.INVALID_FORMAT,
+                bottomSheetTitle = "Phone Permission Required",
+                bottomSheetDescription = "Grant Phone permission so Lithoq can verify that your registered SIM card is active in this device."
+            )
+        }
+    }
+
+    private fun checkActiveSimForLogin(context: Context, contactOrIdentifier: String?): Pair<String, String>? {
+        val id = contactOrIdentifier?.trim()
+        if (isTestIdentifier(id) || _uiState.value.challengeId == "ui-test-challenge-id") {
+            return null
+        }
+        if (!SimBindingManager.hasPhoneStatePermission(context)) {
+            return "Phone Permission Required" to "Grant Phone permission to verify your active SIM card before signing in."
+        }
+        SimBindingManager.invalidateCache()
+        val snap = SimBindingManager.getSnapshot(context, forceRefresh = true)
+        if (!snap.permissionGranted || !snap.simPresent || snap.simState == "ABSENT") {
+            return "Active SIM Card Required" to "No active SIM card detected. Insert your registered SIM card into this phone to sign in."
+        }
+        if (!id.isNullOrBlank()) {
+            val (type, normalized) = detectAndNormalizeIdentifier(id)
+            if (type == IdentifierType.INDIAN_MOBILE || type == IdentifierType.INTERNATIONAL_MOBILE) {
+                val expectedMsisdnHash = SimBindingManager.normalizePhoneMsisdnHash(normalized)
+                val anyBlankSlot = snap.slotMsisdnHashes.any { it.isBlank() }
+                val hasSlotMsisdn = snap.slotMsisdnHashes.any { it.isNotBlank() } || !snap.msisdnHash.isNullOrBlank()
+                val matches = expectedMsisdnHash != null && (
+                    snap.msisdnHash.equals(expectedMsisdnHash, ignoreCase = true) ||
+                        snap.slotMsisdnHashes.any { it.equals(expectedMsisdnHash, ignoreCase = true) }
+                    )
+                val ambiguousDualSim = snap.slotFingerprintHashes.size > 1 && anyBlankSlot
+                if (!ambiguousDualSim && hasSlotMsisdn && expectedMsisdnHash != null && !matches) {
+                    return "Wrong SIM Card" to "The SIM card inserted in this phone belongs to a different mobile number. Only the registered SIM can access this account."
+                }
+            }
+        }
+        return null
+    }
+
     fun onIdentifierChanged(value: String) {
         val (detected, _) = detectAndNormalizeIdentifier(value)
         _uiState.update {
@@ -197,6 +239,18 @@ class LoginViewModel(
                     activeBottomSheet = LoginBottomSheetType.REQUIRED_FIELD_EMPTY,
                     bottomSheetTitle = "Magic Link Required",
                     bottomSheetDescription = "Please paste your email magic login link or token."
+                )
+            }
+            return
+        }
+
+        val simBlock = checkActiveSimForLogin(context, _uiState.value.identifier)
+        if (simBlock != null) {
+            _uiState.update {
+                it.copy(
+                    activeBottomSheet = LoginBottomSheetType.INVALID_FORMAT,
+                    bottomSheetTitle = simBlock.first,
+                    bottomSheetDescription = simBlock.second
                 )
             }
             return
@@ -304,6 +358,18 @@ class LoginViewModel(
             return
         }
 
+        val simBlock = checkActiveSimForLogin(context, normalized)
+        if (simBlock != null) {
+            _uiState.update {
+                it.copy(
+                    activeBottomSheet = LoginBottomSheetType.INVALID_FORMAT,
+                    bottomSheetTitle = simBlock.first,
+                    bottomSheetDescription = simBlock.second
+                )
+            }
+            return
+        }
+
         // 3. Backend Verification & Dispatch OTP
         viewModelScope.launch {
             _uiState.update {
@@ -373,7 +439,7 @@ class LoginViewModel(
                 it.copy(
                     activeBottomSheet = LoginBottomSheetType.REQUIRED_FIELD_EMPTY,
                     bottomSheetTitle = "PIN Required",
-                    bottomSheetDescription = "Please enter your 8-digit Sovereign PIN (or 6–8 digit Duress PIN) to proceed."
+                    bottomSheetDescription = "Please enter your account PIN to continue."
                 )
             }
             return
@@ -409,18 +475,45 @@ class LoginViewModel(
             return
         }
 
-        // Visual progressive step advance to OTP
+        // Prefer Silent Network Auth (carrier check over active SIM cellular data) before falling back to SMS OTP
         _uiState.update {
             it.copy(
                 activeBottomSheet = LoginBottomSheetType.PROCESSING,
-                bottomSheetTitle = "Verifying PIN",
-                bottomSheetDescription = "Validating sovereign hardware credentials...",
+                bottomSheetTitle = "Verifying PIN & SIM",
+                bottomSheetDescription = "Checking cellular carrier identity on your active SIM...",
                 processingStep = 2
             )
         }
 
         viewModelScope.launch {
-            delay(400) // Smooth visual transition
+            if (context != null) {
+                val (_, normalizedTarget) = detectAndNormalizeIdentifier(_uiState.value.identifier)
+                val snaLoginToken = tryVerifySameNumberViaSna(context, normalizedTarget)
+                if (!snaLoginToken.isNullOrBlank()) {
+                    _uiState.update {
+                        it.copy(
+                            loginToken = snaLoginToken,
+                            bottomSheetTitle = "Cellular Verified",
+                            bottomSheetDescription = "Completing SIM-bound authentication...",
+                            processingStep = 3
+                        )
+                    }
+                    try {
+                        executeAuthenticatedLogin(getService(context), context, snaLoginToken, pin)
+                    } catch (e: Exception) {
+                        _uiState.update {
+                            it.copy(
+                                activeBottomSheet = LoginBottomSheetType.WRONG_PIN,
+                                bottomSheetTitle = "Authentication Failed",
+                                bottomSheetDescription = e.localizedMessage ?: "Unable to complete login."
+                            )
+                        }
+                    }
+                    return@launch
+                }
+            } else {
+                delay(350)
+            }
             _uiState.update {
                 it.copy(
                     currentStep = LoginStep.OTP_INPUT,
@@ -428,6 +521,39 @@ class LoginViewModel(
                 )
             }
             startOtpCountdown()
+        }
+    }
+
+    private suspend fun tryVerifySameNumberViaSna(context: Context, normalizedTarget: String?): String? {
+        if (normalizedTarget.isNullOrBlank() || normalizedTarget.contains("@")) {
+            return null
+        }
+        return try {
+            val service = getService(context)
+            val initRes = service.initiateAuthSna(mapOf("contact" to normalizedTarget))
+            if (!initRes.isSuccessful || initRes.body() == null) {
+                return null
+            }
+            val sna = initRes.body()!!
+            val checkUrl = app.platform.client.repository.RegistrationRepository.resolveSnaCheckUrl(
+                sna.checkUrl,
+                sna.snaSessionId
+            )
+            val cellularMatched = app.platform.client.repository.RegistrationRepository.triggerCallbackOverCellular(
+                context,
+                checkUrl
+            )
+            if (!cellularMatched) {
+                return null
+            }
+            val verifyRes = service.verifyAuthSna(mapOf("snaSessionId" to sna.snaSessionId))
+            if (verifyRes.isSuccessful) {
+                verifyRes.body()?.loginToken?.takeIf { it.isNotBlank() }
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -487,6 +613,20 @@ class LoginViewModel(
                 }
             }
             return
+        }
+
+        if (!isTestMode) {
+            val simBlock = checkActiveSimForLogin(context, _uiState.value.identifier)
+            if (simBlock != null) {
+                _uiState.update {
+                    it.copy(
+                        activeBottomSheet = LoginBottomSheetType.INVALID_FORMAT,
+                        bottomSheetTitle = simBlock.first,
+                        bottomSheetDescription = simBlock.second
+                    )
+                }
+                return
+            }
         }
 
         viewModelScope.launch {
@@ -573,7 +713,18 @@ class LoginViewModel(
         loginToken: String,
         pin: String
     ) {
+        SimBindingManager.invalidateCache()
         val simSnapshot = SimBindingManager.getSnapshot(context, forceRefresh = true)
+        if (!simSnapshot.permissionGranted || !simSnapshot.simPresent || simSnapshot.simState == "ABSENT") {
+            _uiState.update {
+                it.copy(
+                    activeBottomSheet = LoginBottomSheetType.ACCOUNT_NOT_FOUND,
+                    bottomSheetTitle = "Active SIM Required",
+                    bottomSheetDescription = "Insert your registered SIM card into this phone to sign in."
+                )
+            }
+            return
+        }
         val loginRes = service.login(
             authHeader = "Bearer $loginToken",
             pinHeader = pin,
@@ -587,7 +738,13 @@ class LoginViewModel(
         if (loginRes.isSuccessful && loginRes.body() != null) {
             val session = loginRes.body()!!
             SessionManager.getInstance(context).saveSession(session)
-            SimBindingManager.pinCurrentSimLocally(context, session.accountId, simSnapshot)
+            val (_, normalizedId) = detectAndNormalizeIdentifier(_uiState.value.identifier)
+            SimBindingManager.pinCurrentSimLocally(
+                context = context,
+                accountId = session.accountId,
+                snapshot = simSnapshot,
+                registeredPhone = normalizedId
+            )
 
             val isDeactivated = session.accountStatus.equals("DEACTIVATED", ignoreCase = true) ||
                 _uiState.value.pendingAccountStatus.equals("DEACTIVATED", ignoreCase = true)
@@ -664,11 +821,10 @@ class LoginViewModel(
             if (isSimSwap) {
                 _uiState.update {
                     it.copy(
-                        currentStep = LoginStep.PIN_INPUT,
-                        activeBottomSheet = LoginBottomSheetType.WRONG_PIN,
-                        bottomSheetTitle = "Hardware SIM Mismatch Detected",
+                        activeBottomSheet = LoginBottomSheetType.ACCOUNT_NOT_FOUND,
+                        bottomSheetTitle = "SIM Card Required",
                         bottomSheetDescription = serverErr.ifBlank {
-                            "This SIM card does not match the registered SIM for this account. Enter your 8-digit Sovereign PIN (or use 24-word Sovereign Recovery) to authorize this SIM."
+                            "Only the registered SIM card for this mobile number can sign in. Insert your registered SIM or use 24-word Sovereign Recovery."
                         }
                     )
                 }

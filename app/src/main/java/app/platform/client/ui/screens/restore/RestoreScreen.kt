@@ -1,93 +1,152 @@
 package app.platform.client.ui.screens.restore
 
+import android.content.ClipboardManager
+import android.content.Context
 import android.widget.Toast
-import androidx.compose.animation.*
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Phone
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import app.platform.client.core.security.sim.SimBindingManager
+import app.platform.client.ui.screens.login.BottomDialogModal
 import app.platform.client.ui.theme.LithoqMetrics
 import app.platform.client.ui.theme.LithoqMotion
 import app.platform.client.ui.theme.responsiveMaxWidth
 
-@OptIn(ExperimentalMaterial3Api::class)
+private object RestorePalette {
+    val BgScreen = Color.White
+    val SurfaceMuted = Color(0xFFF4F6F8)
+    val BorderLight = Color(0xFFE2E8F0)
+    val PrimaryTeal = Color(0xFF1E758C)
+    val TextPrimary = Color(0xFF0F172A)
+    val TextSecondary = Color(0xFF64748B)
+    val TextMuted = Color(0xFF94A3B8)
+    val EmeraldAccent = Color(0xFF059669)
+    val DangerRed = Color(0xFFDC2626)
+}
+
+private fun readClipboardText(context: Context): String? {
+    val cm = context.applicationContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        ?: return null
+    val clip = cm.primaryClip ?: return null
+    if (clip.itemCount <= 0) return null
+    return clip.getItemAt(0)?.coerceToText(context)?.toString()?.takeIf { it.isNotBlank() }
+}
+
 @Composable
 fun RestoreScreen(
     viewModel: RestoreViewModel = viewModel(),
     onRestoreSuccess: () -> Unit = {},
     onBackClick: () -> Unit = {},
-    onNavigateToRegister: () -> Unit = {}
+    @Suppress("UNUSED_PARAMETER") onNavigateToRegister: () -> Unit = {}
 ) {
     val context = LocalContext.current
-    val clipboardManager = LocalClipboardManager.current
+    val focusManager = LocalFocusManager.current
     val uiState by viewModel.uiState.collectAsState()
-    val bottomSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var pendingSimAction by remember { mutableStateOf<(() -> Unit)?>(null) }
 
-    // Palette: Sovereign Light Theme
-    val bgCream = Color(0xFFF8F6F1)
-    val cardWhite = Color(0xFFFFFFFF)
-    val primaryTeal = Color(0xFF1E758C)
-    val textPrimary = Color(0xFF0F172A)
-    val textSecondary = Color(0xFF64748B)
-    val borderLight = Color(0xFFE8E5DF)
-    val amberWarning = Color(0xFFD97706)
-    val successGreen = Color(0xFF16A34A)
+    val simPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { _ ->
+        SimBindingManager.invalidateCache()
+        val action = pendingSimAction
+        pendingSimAction = null
+        if (SimBindingManager.hasAllRequiredSimPermissions(context)) {
+            action?.invoke()
+        } else {
+            viewModel.reportSimPermissionRequired()
+        }
+    }
+
+    val runWithRequiredSimPermission: (() -> Unit) -> Unit = { action ->
+        if (!SimBindingManager.hasAllRequiredSimPermissions(context)) {
+            pendingSimAction = action
+            simPermissionLauncher.launch(SimBindingManager.getRequiredRuntimePermissions())
+        } else {
+            action()
+        }
+    }
+
     val metrics = LithoqMetrics
 
-    // Full-Screen Restoring Progress Animation (Final stage)
+    BackHandler(enabled = uiState.currentStep != RestoreStep.RESTORING) {
+        if (uiState.activeError != null && !uiState.isLoading) {
+            viewModel.dismissError()
+        } else {
+            viewModel.handleBackNavigation(onBackClick)
+        }
+    }
+
     if (uiState.currentStep == RestoreStep.RESTORING) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(bgCream),
+                .background(RestorePalette.BgScreen),
             contentAlignment = Alignment.Center
         ) {
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(20.dp),
+                verticalArrangement = Arrangement.spacedBy(18.dp),
                 modifier = Modifier.padding(32.dp)
             ) {
                 CircularProgressIndicator(
-                    color = primaryTeal,
+                    color = RestorePalette.PrimaryTeal,
                     strokeWidth = 3.5.dp,
-                    modifier = Modifier.size(54.dp)
+                    modifier = Modifier.size(48.dp)
                 )
-
                 Text(
-                    text = "Restoring Sovereign Identity",
+                    text = "Restoring your account",
                     fontSize = 20.sp,
                     fontWeight = FontWeight.Bold,
-                    color = textPrimary
+                    color = RestorePalette.TextPrimary
                 )
-
                 Text(
-                    text = "Deriving post-quantum keys & decrypting local SQLCipher vault...",
+                    text = "Preparing your chats and device security...",
                     fontSize = 14.sp,
-                    color = textSecondary,
+                    color = RestorePalette.TextSecondary,
                     textAlign = TextAlign.Center
                 )
             }
@@ -95,1056 +154,993 @@ fun RestoreScreen(
         return
     }
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = {
-                    Text(
-                        text = "Restore Account",
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = textPrimary
-                    )
-                },
-                navigationIcon = {
-                    IconButton(onClick = { viewModel.handleBackNavigation(onBackClick) }) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "Back",
-                            tint = textPrimary
-                        )
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = bgCream)
-            )
-        },
-        containerColor = bgCream
-    ) { innerPadding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .imePadding()
-                .navigationBarsPadding()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = metrics.formPaddingH, vertical = metrics.sectionSpacing),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            Box(modifier = Modifier.responsiveMaxWidth(metrics.maxFormWidth)) {
-            // Step Content Transitions (Buttons hide while verifying, positioned directly below cards)
-            AnimatedContent(
-                targetState = uiState.currentStep,
-                transitionSpec = {
-                    LithoqMotion.sharedAxisX(isForward = targetState.ordinal >= initialState.ordinal)
-                },
-                label = "RestoreStepTransition"
-            ) { step ->
-                when (step) {
-                    RestoreStep.ACCOUNT_ID -> {
-                        AccountIdStepContent(
-                            accountId = uiState.accountId,
-                            accountIdError = uiState.accountIdError,
-                            isLoading = uiState.isLoading,
-                            onAccountIdChange = { viewModel.onAccountIdChange(it) },
-                            onVerifyClick = { viewModel.verifyAccountId() },
-                            onRecoverViaPhoneEmail = { viewModel.skipToContactRecovery() },
-                            cardWhite = cardWhite,
-                            primaryTeal = primaryTeal,
-                            textPrimary = textPrimary,
-                            textSecondary = textSecondary,
-                            borderLight = borderLight,
-                            onPaste = {
-                                clipboardManager.getText()?.text?.let {
-                                    viewModel.onAccountIdChange(it)
-                                }
-                            }
-                        )
-                    }
-
-                    RestoreStep.VERIFY_CONTACT -> {
-                        VerifyContactStepContent(
-                            contactNumber = uiState.contactNumber,
-                            contactError = uiState.contactError,
-                            isLoading = uiState.isLoading,
-                            onContactChange = { viewModel.onContactChange(it) },
-                            onConfirmClick = { viewModel.verifyContact() },
-                            onRecoverViaOtpClick = { viewModel.initiateDirectOtpRecovery(context) },
-                            cardWhite = cardWhite,
-                            primaryTeal = primaryTeal,
-                            textPrimary = textPrimary,
-                            textSecondary = textSecondary,
-                            borderLight = borderLight
-                        )
-                    }
-
-                    RestoreStep.WORDS_24 -> {
-                        Words24StepContent(
-                            words = uiState.words,
-                            wordsError = uiState.wordsError,
-                            filledCount = uiState.filledWordCount,
-                            isLoading = uiState.isLoading,
-                            onWordChange = { index, word -> viewModel.onWordChange(index, word) },
-                            onPasteAll = {
-                                clipboardManager.getText()?.text?.let { raw ->
-                                    viewModel.parsePastedWords(raw)
-                                    Toast.makeText(context, "24 words parsed from clipboard!", Toast.LENGTH_SHORT).show()
-                                }
-                            },
-                            onVerifyClick = { viewModel.proceedToPinFromWords() },
-                            onSwitchToFallback = { viewModel.switchToFallbackOtp(context) },
-                            cardWhite = cardWhite,
-                            primaryTeal = primaryTeal,
-                            textPrimary = textPrimary,
-                            textSecondary = textSecondary,
-                            borderLight = borderLight,
-                            amberWarning = amberWarning,
-                            successGreen = successGreen
-                        )
-                    }
-
-                    RestoreStep.FALLBACK_OTP -> {
-                        FallbackOtpStepContent(
-                            contactTarget = uiState.recoveryMaskedTarget.ifBlank { uiState.contactNumber },
-                            deliveryChannel = uiState.recoveryDeliveryChannel,
-                            otpCode = uiState.otpCode,
-                            otpError = uiState.otpError,
-                            isLoading = uiState.isLoading,
-                            onOtpChange = { viewModel.onOtpChange(it) },
-                            onVerifyClick = { viewModel.verifyFallbackOtp(context, onSuccess = onRestoreSuccess) },
-                            onResendClick = { viewModel.resendFallbackOtp(context) },
-                            cardWhite = cardWhite,
-                            primaryTeal = primaryTeal,
-                            textPrimary = textPrimary,
-                            textSecondary = textSecondary,
-                            borderLight = borderLight
-                        )
-                    }
-
-                    RestoreStep.PIN_CODE -> {
-                        PinCodeStepContent(
-                            pinCode = uiState.pinCode,
-                            expectedPinLength = uiState.expectedPinLength,
-                            pinError = uiState.pinError,
-                            isLoading = uiState.isLoading,
-                            onPinChange = { viewModel.onPinChange(it) },
-                            onRestoreClick = { viewModel.executeRestore(context, onSuccess = onRestoreSuccess) },
-                            cardWhite = cardWhite,
-                            primaryTeal = primaryTeal,
-                            textPrimary = textPrimary,
-                            textSecondary = textSecondary,
-                            borderLight = borderLight
-                        )
-                    }
-
-                    RestoreStep.RESTORING -> {}
-                }
-            }
-            }
-        }
+    val stepLabel = when (uiState.currentStep) {
+        RestoreStep.ACCOUNT_LOOKUP -> "Step 1 of 3"
+        RestoreStep.WORDS_24, RestoreStep.FALLBACK_OTP -> "Step 2 of 3"
+        RestoreStep.PIN_CODE -> "Step 3 of 3"
+        RestoreStep.RESTORING -> ""
     }
 
-    // =========================================================================
-    // DYNAMIC BOTTOM-TO-UP MODAL SHEET (Handles both "Verifying..." & Errors)
-    // =========================================================================
-    val isModalOpen = uiState.isLoading || uiState.activeError != null
-    if (isModalOpen) {
-        ModalBottomSheet(
-            onDismissRequest = {
-                if (!uiState.isLoading) {
-                    viewModel.dismissError()
+    val headerTitle = when (uiState.currentStep) {
+        RestoreStep.ACCOUNT_LOOKUP -> "Recover your account"
+        RestoreStep.WORDS_24 -> "Enter recovery words"
+        RestoreStep.FALLBACK_OTP -> "Verify your code"
+        RestoreStep.PIN_CODE -> if (uiState.expectedPinLength == 6) "Enter backup PIN" else "Enter Vault PIN"
+        RestoreStep.RESTORING -> ""
+    }
+
+    val headerSubtitle = when (uiState.currentStep) {
+        RestoreStep.ACCOUNT_LOOKUP ->
+            "Enter your phone number or Account ID with your active SIM inserted."
+        RestoreStep.WORDS_24 ->
+            "Type all 24 recovery words in exact order, or tap Paste all."
+        RestoreStep.FALLBACK_OTP -> {
+            val target = uiState.recoveryMaskedTarget.ifBlank { uiState.identifier }
+            "Enter the 6-digit verification code sent to $target."
+        }
+        RestoreStep.PIN_CODE -> if (uiState.expectedPinLength == 6) {
+            "Enter your 6-digit Backup Vault PIN to unlock your recovery keys."
+        } else {
+            "Enter your 8-digit Vault PIN to finish restoring access."
+        }
+        RestoreStep.RESTORING -> ""
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(RestorePalette.BgScreen)
+    ) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            // Minimal Flat Top Navigation Bar
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .heightIn(min = 54.dp)
+                    .padding(horizontal = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(onClick = {
+                    focusManager.clearFocus()
+                    viewModel.handleBackNavigation(onBackClick)
+                }) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = "Back",
+                        tint = RestorePalette.TextPrimary
+                    )
                 }
-            },
-            sheetState = bottomSheetState,
-            containerColor = cardWhite,
-            shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
-            dragHandle = { BottomSheetDefaults.DragHandle() }
-        ) {
-            Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
+
+                if (stepLabel.isNotEmpty()) {
+                    Text(
+                        text = stepLabel,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = RestorePalette.TextSecondary,
+                        modifier = Modifier.padding(end = 10.dp)
+                    )
+                }
+            }
+
+            // Cardless Scroll Body
             Column(
                 modifier = Modifier
-                    .responsiveMaxWidth(metrics.maxSheetWidth)
-                    .navigationBarsPadding()
+                    .fillMaxSize()
                     .imePadding()
+                    .navigationBarsPadding()
                     .verticalScroll(rememberScrollState())
-                    .padding(horizontal = metrics.modalPaddingH, vertical = 12.dp),
-                horizontalAlignment = if (uiState.isLoading) Alignment.CenterHorizontally else Alignment.Start
+                    .padding(horizontal = metrics.formPaddingH, vertical = 18.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                if (uiState.isLoading) {
-                    // -------------------------------------------------------------
-                    // STATE 1: VERIFYING / LOADING (Simple & clean)
-                    // -------------------------------------------------------------
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    CircularProgressIndicator(
-                        color = primaryTeal,
-                        strokeWidth = 3.5.dp,
-                        modifier = Modifier.size(48.dp)
-                    )
-
-                    Spacer(modifier = Modifier.height(18.dp))
-
+                Column(modifier = Modifier.responsiveMaxWidth(metrics.maxFormWidth)) {
                     Text(
-                        text = uiState.loadingTitle ?: "Verifying...",
-                        fontSize = 18.sp,
+                        text = headerTitle,
+                        fontSize = metrics.displaySp(25f),
                         fontWeight = FontWeight.Bold,
-                        color = textPrimary,
-                        textAlign = TextAlign.Center
+                        color = RestorePalette.TextPrimary
                     )
 
                     Spacer(modifier = Modifier.height(6.dp))
 
                     Text(
-                        text = uiState.loadingSubtitle ?: "Please wait a moment",
-                        fontSize = 13.sp,
-                        color = textSecondary,
-                        textAlign = TextAlign.Center
+                        text = headerSubtitle,
+                        fontSize = 14.sp,
+                        color = RestorePalette.TextSecondary,
+                        lineHeight = 20.sp
                     )
 
-                    Spacer(modifier = Modifier.height(28.dp))
+                    Spacer(modifier = Modifier.height(26.dp))
+
+                    AnimatedContent(
+                        targetState = uiState.currentStep,
+                        transitionSpec = {
+                            LithoqMotion.sharedAxisX(isForward = targetState.ordinal >= initialState.ordinal)
+                        },
+                        label = "RestoreStepTransition"
+                    ) { step ->
+                        when (step) {
+                            RestoreStep.ACCOUNT_LOOKUP -> {
+                                AccountLookupStepContent(
+                                    identifier = uiState.identifier,
+                                    isAccountIdMode = uiState.isAccountIdMode,
+                                    identifierError = uiState.identifierError,
+                                    rateLimitLockSeconds = uiState.rateLimitLockSeconds,
+                                    isLoading = uiState.isLoading,
+                                    onToggleMode = { viewModel.toggleIdentifierMode() },
+                                    onIdentifierChange = { viewModel.onIdentifierChange(it) },
+                                    onPasteId = {
+                                        readClipboardText(context)?.let { text ->
+                                            viewModel.onIdentifierChange(text)
+                                        }
+                                    },
+                                    onWordsContinueClick = {
+                                        focusManager.clearFocus()
+                                        runWithRequiredSimPermission {
+                                            viewModel.proceedToWordsFromLookup(context)
+                                        }
+                                    },
+                                    onOtpRecoverClick = {
+                                        focusManager.clearFocus()
+                                        runWithRequiredSimPermission {
+                                            viewModel.initiateOtpRecovery(context, isResend = false)
+                                        }
+                                    }
+                                )
+                            }
+
+                            RestoreStep.WORDS_24 -> {
+                                Words24StepContent(
+                                    words = uiState.words,
+                                    filledCount = uiState.filledWordCount,
+                                    areAllWordsFilled = uiState.areAll24WordsFilled,
+                                    wordsError = uiState.wordsError,
+                                    isLoading = uiState.isLoading,
+                                    onWordChange = { idx, word -> viewModel.onWordChange(idx, word) },
+                                    onPasteMulti = { raw ->
+                                        val count = viewModel.parsePastedWords(raw)
+                                        if (count > 0) {
+                                            Toast.makeText(
+                                                context,
+                                                "Filled $count recovery words",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        } else {
+                                            Toast.makeText(
+                                                context,
+                                                "Clipboard does not contain recovery words",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
+                                    },
+                                    onPasteAll = {
+                                        val clipText = readClipboardText(context)
+                                        if (clipText != null) {
+                                            val count = viewModel.parsePastedWords(clipText)
+                                            Toast.makeText(
+                                                context,
+                                                "Filled $count recovery words",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        } else {
+                                            Toast.makeText(
+                                                context,
+                                                "Clipboard is empty",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
+                                    },
+                                    onContinueClick = {
+                                        focusManager.clearFocus()
+                                        viewModel.proceedToPinFromWords()
+                                    },
+                                    onSwitchToOtpClick = {
+                                        focusManager.clearFocus()
+                                        runWithRequiredSimPermission {
+                                            viewModel.initiateOtpRecovery(context, isResend = false)
+                                        }
+                                    }
+                                )
+                            }
+
+                            RestoreStep.FALLBACK_OTP -> {
+                                FallbackOtpStepContent(
+                                    otpCode = uiState.otpCode,
+                                    otpError = uiState.otpError,
+                                    resendCooldownSeconds = uiState.resendCooldownSeconds,
+                                    resendsRemaining = uiState.resendsRemaining,
+                                    attemptsRemaining = uiState.attemptsRemaining,
+                                    rateLimitLockSeconds = uiState.rateLimitLockSeconds,
+                                    isLoading = uiState.isLoading,
+                                    onOtpChange = { viewModel.onOtpChange(it) },
+                                    onVerifyClick = {
+                                        focusManager.clearFocus()
+                                        runWithRequiredSimPermission {
+                                            viewModel.verifyFallbackOtp(context, onSuccess = onRestoreSuccess)
+                                        }
+                                    },
+                                    onResendClick = {
+                                        runWithRequiredSimPermission {
+                                            viewModel.initiateOtpRecovery(context, isResend = true)
+                                        }
+                                    }
+                                )
+                            }
+
+                            RestoreStep.PIN_CODE -> {
+                                PinCodeStepContent(
+                                    pinCode = uiState.pinCode,
+                                    expectedPinLength = uiState.expectedPinLength,
+                                    isPinVisible = uiState.isPinVisible,
+                                    pinError = uiState.pinError,
+                                    isLoading = uiState.isLoading,
+                                    onPinChange = { viewModel.onPinChange(it) },
+                                    onTogglePinVisibility = { viewModel.togglePinVisibility() },
+                                    onRestoreClick = {
+                                        focusManager.clearFocus()
+                                        runWithRequiredSimPermission {
+                                            viewModel.executeRestore(context, onSuccess = onRestoreSuccess)
+                                        }
+                                    }
+                                )
+                            }
+
+                            RestoreStep.RESTORING -> {}
+                        }
+                    }
+                }
+            }
+        }
+
+        // Unified Bottom Dialog Modal for Loading & Errors (matching LoginScreen & CreateAccountScreen)
+        if (uiState.isLoading) {
+            BottomDialogModal(
+                isOpen = true,
+                onDismiss = {},
+                title = uiState.loadingTitle ?: "Processing",
+                description = uiState.loadingSubtitle ?: "Please wait a moment",
+                isProcessing = true,
+                showOutsideCloseButton = false
+            )
+        } else if (uiState.activeError != null) {
+            BottomDialogModal(
+                isOpen = true,
+                onDismiss = { viewModel.dismissError() },
+                title = if (uiState.rateLimitLockSeconds > 0) "Too many attempts" else "Unable to continue",
+                description = uiState.activeError,
+                icon = Icons.Default.ErrorOutline,
+                iconColor = RestorePalette.DangerRed,
+                iconBgColor = Color(0xFFFEF2F2),
+                primaryButtonText = "Try again",
+                onPrimaryClick = { viewModel.dismissError() }
+            )
+        }
+    }
+}
+
+// =========================================================================
+// STEP 1: ACCOUNT LOOKUP (PHONE NUMBER OR ACCOUNT ID)
+// =========================================================================
+
+@Composable
+private fun AccountLookupStepContent(
+    identifier: String,
+    isAccountIdMode: Boolean,
+    identifierError: String?,
+    rateLimitLockSeconds: Int,
+    isLoading: Boolean,
+    onToggleMode: () -> Unit,
+    onIdentifierChange: (String) -> Unit,
+    onPasteId: () -> Unit,
+    onWordsContinueClick: () -> Unit,
+    onOtpRecoverClick: () -> Unit
+) {
+    val isLocked = rateLimitLockSeconds > 0
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = if (isAccountIdMode) "Account ID" else "Phone number",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = RestorePalette.TextPrimary
+            )
+            Text(
+                text = if (isAccountIdMode) "Use phone number" else "Use Account ID",
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = RestorePalette.PrimaryTeal,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(enabled = !isLoading) { onToggleMode() }
+                    .padding(horizontal = 4.dp, vertical = 2.dp)
+            )
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        OutlinedTextField(
+            value = identifier,
+            onValueChange = onIdentifierChange,
+            modifier = Modifier.fillMaxWidth(),
+            enabled = !isLoading,
+            isError = identifierError != null,
+            placeholder = {
+                Text(
+                    text = if (isAccountIdMode) "AC-XXXX-XXXX-XXXX" else "+91 98765 43210",
+                    color = RestorePalette.TextMuted,
+                    fontSize = 14.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            },
+            leadingIcon = {
+                Icon(
+                    imageVector = if (isAccountIdMode) Icons.Default.Key else Icons.Default.Phone,
+                    contentDescription = null,
+                    tint = if (identifier.isNotBlank()) RestorePalette.PrimaryTeal else RestorePalette.TextMuted,
+                    modifier = Modifier.size(19.dp)
+                )
+            },
+            trailingIcon = {
+                if (identifier.isNotEmpty()) {
+                    IconButton(onClick = { onIdentifierChange("") }) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Clear",
+                            tint = RestorePalette.TextMuted,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                } else if (isAccountIdMode) {
+                    IconButton(onClick = onPasteId) {
+                        Icon(
+                            imageVector = Icons.Default.ContentPaste,
+                            contentDescription = "Paste Account ID",
+                            tint = RestorePalette.PrimaryTeal,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            },
+            textStyle = LocalTextStyle.current.copy(
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Medium,
+                fontFamily = if (isAccountIdMode) FontFamily.Monospace else FontFamily.Default,
+                color = RestorePalette.TextPrimary
+            ),
+            shape = RoundedCornerShape(14.dp),
+            colors = restoreTextFieldColors(),
+            singleLine = true,
+            maxLines = 1,
+            keyboardOptions = KeyboardOptions(
+                keyboardType = if (isAccountIdMode) KeyboardType.Ascii else KeyboardType.Phone,
+                imeAction = ImeAction.Done
+            ),
+            keyboardActions = KeyboardActions(onDone = { onWordsContinueClick() })
+        )
+
+        if (identifierError != null) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = identifierError,
+                fontSize = 12.5.sp,
+                color = RestorePalette.DangerRed,
+                lineHeight = 17.sp
+            )
+        }
+
+        Spacer(modifier = Modifier.height(24.dp))
+
+        Button(
+            onClick = onWordsContinueClick,
+            enabled = !isLoading && identifier.isNotBlank(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = LithoqMetrics.buttonMinHeight),
+            shape = RoundedCornerShape(14.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = RestorePalette.PrimaryTeal,
+                contentColor = Color.White,
+                disabledContainerColor = RestorePalette.TextMuted.copy(alpha = 0.45f),
+                disabledContentColor = Color.White
+            )
+        ) {
+            Text(
+                text = "Continue with 24 words",
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Bold
+            )
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        OutlinedButton(
+            onClick = onOtpRecoverClick,
+            enabled = !isLoading && !isLocked && identifier.isNotBlank(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = LithoqMetrics.buttonMinHeight),
+            shape = RoundedCornerShape(14.dp),
+            colors = ButtonDefaults.outlinedButtonColors(
+                containerColor = RestorePalette.SurfaceMuted,
+                contentColor = RestorePalette.TextPrimary
+            ),
+            border = BorderStroke(1.dp, RestorePalette.BorderLight)
+        ) {
+            Text(
+                text = if (isLocked) {
+                    "Code locked · ${RestoreViewModel.formatDurationMmSs(rateLimitLockSeconds)}"
                 } else {
-                    // -------------------------------------------------------------
-                    // STATE 2: VERIFICATION ERROR / ACCOUNT NOT FOUND
-                    // -------------------------------------------------------------
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(30.dp)
-                                    .background(Color(0xFFDC2626), RoundedCornerShape(15.dp)),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Close,
-                                    contentDescription = "Error",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(17.dp)
-                                )
-                            }
-
-                            Text(
-                                text = if (uiState.isAccountIdNotFound) "Account Not Found" else "Verification Error",
-                                fontSize = 18.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = Color(0xFFDC2626)
-                            )
-                        }
-
-                        IconButton(onClick = { viewModel.dismissError() }) {
-                            Icon(
-                                imageVector = Icons.Default.Close,
-                                contentDescription = "Close",
-                                tint = textSecondary
-                            )
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(14.dp))
-
-                    Text(
-                        text = uiState.activeError ?: "Verification check failed. Please verify and try again.",
-                        fontSize = 14.sp,
-                        color = textPrimary,
-                        lineHeight = 20.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-
-                    Spacer(modifier = Modifier.height(24.dp))
-
-                    if (uiState.isAccountIdNotFound) {
-                        // Action 1: "Register a New Account" Button
-                        Surface(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = metrics.smallButtonMinHeight)
-                                .clip(RoundedCornerShape(24.dp))
-                                .clickable {
-                                    viewModel.dismissError()
-                                    onNavigateToRegister()
-                                },
-                            shape = RoundedCornerShape(24.dp),
-                            color = primaryTeal
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .defaultMinSize(minHeight = metrics.smallButtonMinHeight)
-                                    .background(
-                                        Brush.horizontalGradient(
-                                            listOf(Color(0xFF1E758C), Color(0xFF2B8EA6))
-                                        )
-                                    )
-                                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.PersonAdd,
-                                        contentDescription = null,
-                                        tint = Color.White,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Text(
-                                        text = "Create New Account",
-                                        color = Color.White,
-                                        fontSize = 15.sp,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
-                            }
-                        }
-
-                        Spacer(modifier = Modifier.height(10.dp))
-
-                        // Action 2: "Try Another ID" Button
-                        Surface(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = metrics.smallButtonMinHeight)
-                                .clip(RoundedCornerShape(24.dp))
-                                .clickable { viewModel.dismissError() },
-                            shape = RoundedCornerShape(24.dp),
-                            color = Color(0xFFF1F5F9)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .defaultMinSize(minHeight = metrics.smallButtonMinHeight)
-                                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    text = "Try Another Account ID",
-                                    color = textSecondary,
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                            }
-                        }
-                    } else {
-                        // Generic "Got It, Try Again" Button
-                        Surface(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = metrics.smallButtonMinHeight)
-                                .clip(RoundedCornerShape(24.dp))
-                                .clickable { viewModel.dismissError() },
-                            shape = RoundedCornerShape(24.dp),
-                            color = Color(0xFFDC2626)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .defaultMinSize(minHeight = metrics.smallButtonMinHeight)
-                                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    text = "Got It, Try Again",
-                                    color = Color.White,
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(18.dp))
-                }
-            }
-            }
-        }
-    }
-}
-
-// =========================================================================
-// 1. STEP 1: ACCOUNT ID CONTENT
-// =========================================================================
-
-@Composable
-private fun AccountIdStepContent(
-    accountId: String,
-    accountIdError: String?,
-    isLoading: Boolean,
-    onAccountIdChange: (String) -> Unit,
-    onVerifyClick: () -> Unit,
-    onRecoverViaPhoneEmail: () -> Unit,
-    cardWhite: Color,
-    primaryTeal: Color,
-    textPrimary: Color,
-    textSecondary: Color,
-    borderLight: Color,
-    onPaste: () -> Unit
-) {
-    Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        Text(
-            text = "Enter Your Account ID",
-            fontSize = 22.sp,
-            fontWeight = FontWeight.Bold,
-            color = textPrimary
-        )
-        Text(
-            text = "Enter the Sovereign Account ID you received during registration to verify your identity.",
-            fontSize = 14.sp,
-            color = textSecondary
-        )
-
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp),
-            color = cardWhite,
-            shadowElevation = 2.dp,
-            border = androidx.compose.foundation.BorderStroke(
-                1.dp,
-                if (accountIdError != null) Color(0xFFEF4444) else borderLight
+                    "Send verification code instead"
+                },
+                fontSize = 14.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = if (isLocked) RestorePalette.DangerRed else RestorePalette.TextPrimary
             )
-        ) {
-            Column(modifier = Modifier.padding(18.dp)) {
-                OutlinedTextField(
-                    value = accountId,
-                    onValueChange = onAccountIdChange,
-                    label = { Text("Sovereign Account ID") },
-                    placeholder = { Text("KTD6-G2FG-MC34") },
-                    isError = accountIdError != null,
-                    leadingIcon = {
-                        Icon(
-                            Icons.Default.Badge,
-                            contentDescription = null,
-                            tint = if (accountIdError != null) Color(0xFFDC2626) else primaryTeal
-                        )
-                    },
-                    trailingIcon = {
-                        IconButton(onClick = onPaste) {
-                            Icon(
-                                Icons.Default.ContentPaste,
-                                contentDescription = "Paste ID",
-                                tint = primaryTeal
-                            )
-                        }
-                    },
-                    singleLine = true,
-                    textStyle = LocalTextStyle.current.copy(
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold
-                    ),
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp)
-                )
-            }
-        }
-
-        // Action Button (Hides when loading/verifying, directly below card)
-        AnimatedVisibility(
-            visible = !isLoading,
-            enter = fadeIn() + expandVertically(),
-            exit = fadeOut() + shrinkVertically()
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                FloatingPillButton(
-                    text = "Verify Account ID",
-                    onClick = onVerifyClick,
-                    primaryColor = primaryTeal,
-                    isReady = accountId.isNotBlank() && accountId.length >= 8
-                )
-
-                TextButton(
-                    onClick = onRecoverViaPhoneEmail,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        text = "Forgot Account ID? Recover via Phone or Email OTP",
-                        color = primaryTeal,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-            }
         }
     }
 }
 
 // =========================================================================
-// 2. STEP 2: VERIFY CONTACT CONTENT (PHONE OR EMAIL)
-// =========================================================================
-
-@Composable
-private fun VerifyContactStepContent(
-    contactNumber: String,
-    contactError: String?,
-    isLoading: Boolean,
-    onContactChange: (String) -> Unit,
-    onConfirmClick: () -> Unit,
-    onRecoverViaOtpClick: () -> Unit,
-    cardWhite: Color,
-    primaryTeal: Color,
-    textPrimary: Color,
-    textSecondary: Color,
-    borderLight: Color
-) {
-    val trimmedContact = contactNumber.trim()
-    val isEmailReady = trimmedContact.contains("@") && trimmedContact.contains(".")
-    val isPhoneReady = !trimmedContact.contains("@") && trimmedContact.filter { it.isDigit() }.length >= 10
-    val isContactReady = isEmailReady || isPhoneReady
-
-    Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        Text(
-            text = "Verify Account Contact",
-            fontSize = 22.sp,
-            fontWeight = FontWeight.Bold,
-            color = textPrimary
-        )
-        Text(
-            text = "Enter your registered mobile number or email address to continue with 24-word recovery or request a recovery OTP.",
-            fontSize = 14.sp,
-            color = textSecondary
-        )
-
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp),
-            color = cardWhite,
-            shadowElevation = 2.dp,
-            border = androidx.compose.foundation.BorderStroke(
-                1.dp,
-                if (contactError != null) Color(0xFFEF4444) else borderLight
-            )
-        ) {
-            Column(modifier = Modifier.padding(18.dp)) {
-                OutlinedTextField(
-                    value = contactNumber,
-                    onValueChange = onContactChange,
-                    label = { Text("Registered Phone or Email") },
-                    placeholder = { Text("+919876543210 or name@example.com") },
-                    isError = contactError != null,
-                    leadingIcon = {
-                        Icon(
-                            if (trimmedContact.contains("@")) Icons.Default.Email else Icons.Default.Phone,
-                            contentDescription = null,
-                            tint = if (contactError != null) Color(0xFFDC2626) else primaryTeal
-                        )
-                    },
-                    keyboardOptions = KeyboardOptions(
-                        keyboardType = if (trimmedContact.contains("@")) KeyboardType.Email else KeyboardType.Text
-                    ),
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp)
-                )
-            }
-        }
-
-        // Action Buttons (Hide when loading/verifying)
-        AnimatedVisibility(
-            visible = !isLoading,
-            enter = fadeIn() + expandVertically(),
-            exit = fadeOut() + shrinkVertically()
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                FloatingPillButton(
-                    text = "Continue to 24 Recovery Words",
-                    onClick = onConfirmClick,
-                    primaryColor = primaryTeal,
-                    isReady = isContactReady
-                )
-
-                OutlinedButton(
-                    onClick = onRecoverViaOtpClick,
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                    shape = RoundedCornerShape(24.dp),
-                    border = androidx.compose.foundation.BorderStroke(1.2.dp, primaryTeal)
-                ) {
-                    Text(
-                        text = "Send Phone / Email Recovery OTP",
-                        color = primaryTeal,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-            }
-        }
-    }
-}
-
-// =========================================================================
-// 3. STEP 3: 24 WORDS CONTENT (+ FALLBACK BUTTON)
+// STEP 2A: EDITABLE 2-COLUMN 24-WORD RECOVERY GRID
 // =========================================================================
 
 @Composable
 private fun Words24StepContent(
     words: List<String>,
-    wordsError: String?,
     filledCount: Int,
+    areAllWordsFilled: Boolean,
+    wordsError: String?,
     isLoading: Boolean,
     onWordChange: (Int, String) -> Unit,
+    onPasteMulti: (String) -> Unit,
     onPasteAll: () -> Unit,
-    onVerifyClick: () -> Unit,
-    onSwitchToFallback: () -> Unit,
-    cardWhite: Color,
-    primaryTeal: Color,
-    textPrimary: Color,
-    textSecondary: Color,
-    borderLight: Color,
-    amberWarning: Color,
-    successGreen: Color
+    onContinueClick: () -> Unit,
+    onSwitchToOtpClick: () -> Unit
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        Text(
-            text = "Enter 24 Recovery Words",
-            fontSize = 22.sp,
-            fontWeight = FontWeight.Bold,
-            color = textPrimary
-        )
-        Text(
-            text = "Enter the 24 words in exact order, or tap 'Paste All Words' to paste from your clipboard.",
-            fontSize = 13.sp,
-            color = textSecondary
-        )
-
-        // Card with 1-Tap Paste and Words Grid
-        Surface(
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp),
-            color = cardWhite,
-            shadowElevation = 2.dp,
-            border = androidx.compose.foundation.BorderStroke(
-                1.dp,
-                if (wordsError != null) Color(0xFFEF4444) else borderLight
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "$filledCount of 24 words entered",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = if (filledCount == 24) RestorePalette.EmeraldAccent else RestorePalette.TextPrimary
             )
-        ) {
-            Column(modifier = Modifier.padding(14.dp)) {
-                // Header Action: Progress Pill + Paste All Words
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = if (filledCount == 24) successGreen.copy(alpha = 0.12f) else primaryTeal.copy(alpha = 0.1f)
-                    ) {
-                        Text(
-                            text = "$filledCount / 24 Words",
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                            color = if (filledCount == 24) successGreen else primaryTeal,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
 
-                    Surface(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(14.dp))
-                            .clickable { onPasteAll() },
-                        color = primaryTeal.copy(alpha = 0.12f)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Icon(
-                                Icons.Default.ContentPaste,
-                                contentDescription = null,
-                                tint = primaryTeal,
-                                modifier = Modifier.size(14.dp)
-                            )
-                            Text(
-                                "Paste All Words",
-                                color = primaryTeal,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                // Compact 3-Column Grid of 24 Words
-                words.chunked(3).forEachIndexed { rowIndex, rowWords ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        rowWords.forEachIndexed { colIndex, word ->
-                            val wordIndex = rowIndex * 3 + colIndex
-                            val isBlankAndErrored = word.isBlank() && wordsError != null
-
-                            Surface(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .heightIn(min = 34.dp),
-                                shape = RoundedCornerShape(6.dp),
-                                color = when {
-                                    word.isNotBlank() -> primaryTeal.copy(alpha = 0.08f)
-                                    isBlankAndErrored -> Color(0xFFFEF2F2)
-                                    else -> Color(0xFFF1F5F9)
-                                },
-                                border = when {
-                                    isBlankAndErrored -> androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFEF4444))
-                                    word.isNotBlank() -> androidx.compose.foundation.BorderStroke(1.dp, primaryTeal.copy(alpha = 0.3f))
-                                    else -> null
-                                }
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 6.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = "${wordIndex + 1}.",
-                                        fontSize = 9.sp,
-                                        color = if (isBlankAndErrored) Color(0xFFEF4444) else textSecondary,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                    Spacer(modifier = Modifier.width(3.dp))
-                                    Text(
-                                        text = word.ifBlank { "..." },
-                                        fontSize = 11.sp,
-                                        color = when {
-                                            word.isNotBlank() -> textPrimary
-                                            isBlankAndErrored -> Color(0xFFEF4444)
-                                            else -> textSecondary.copy(alpha = 0.5f)
-                                        },
-                                        fontWeight = if (word.isNotBlank()) FontWeight.SemiBold else FontWeight.Normal,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Action Button (Hides when loading/verifying, directly below card)
-        AnimatedVisibility(
-            visible = !isLoading,
-            enter = fadeIn() + expandVertically(),
-            exit = fadeOut() + shrinkVertically()
-        ) {
-            FloatingPillButton(
-                text = "Verify 24 Words",
-                onClick = onVerifyClick,
-                primaryColor = primaryTeal,
-                isReady = filledCount == 24
-            )
-        }
-
-        // FALLBACK: "Lost your 24 words?"
-        Surface(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(12.dp))
-                .clickable { onSwitchToFallback() },
-            shape = RoundedCornerShape(12.dp),
-            color = amberWarning.copy(alpha = 0.08f),
-            border = androidx.compose.foundation.BorderStroke(1.dp, amberWarning.copy(alpha = 0.25f))
-        ) {
-            Row(
+            Surface(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(14.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(enabled = !isLoading) { onPasteAll() },
+                shape = RoundedCornerShape(10.dp),
+                color = RestorePalette.SurfaceMuted,
+                border = BorderStroke(1.dp, RestorePalette.BorderLight)
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Lost your 24 words?",
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = amberWarning
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.ContentPaste,
+                        contentDescription = null,
+                        tint = RestorePalette.PrimaryTeal,
+                        modifier = Modifier.size(14.dp)
                     )
                     Text(
-                        text = "Recover via Phone or Email OTP verification",
-                        fontSize = 11.sp,
-                        color = textSecondary
+                        text = "Paste all",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = RestorePalette.PrimaryTeal
                     )
                 }
-                Icon(
-                    imageVector = Icons.Default.ChevronRight,
-                    contentDescription = null,
-                    tint = amberWarning,
-                    modifier = Modifier.size(18.dp)
-                )
             }
         }
 
         Spacer(modifier = Modifier.height(10.dp))
+
+        // Editable 2-column grid so users can type individual words OR paste all 24
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            words.chunked(2).forEachIndexed { rowIdx, rowWords ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    rowWords.forEachIndexed { colIdx, word ->
+                        val wordIndex = rowIdx * 2 + colIdx
+                        EditableWordCell(
+                            indexOneBased = wordIndex + 1,
+                            value = word,
+                            hasErrorHighlight = wordsError != null && word.isBlank(),
+                            imeAction = if (wordIndex == 23) ImeAction.Done else ImeAction.Next,
+                            onValueChange = { incoming ->
+                                val normalized = incoming.replace("\r", " ").replace("\n", " ")
+                                if (normalized.trim().contains(" ")) {
+                                    onPasteMulti(normalized)
+                                } else {
+                                    onWordChange(wordIndex, normalized.trim())
+                                }
+                            },
+                            onDone = onContinueClick,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+        }
+
+        if (wordsError != null) {
+            Spacer(modifier = Modifier.height(10.dp))
+            Text(
+                text = wordsError,
+                fontSize = 12.5.sp,
+                color = RestorePalette.DangerRed,
+                lineHeight = 17.sp
+            )
+        }
+
+        Spacer(modifier = Modifier.height(20.dp))
+
+        Button(
+            onClick = onContinueClick,
+            enabled = areAllWordsFilled && !isLoading,
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = LithoqMetrics.buttonMinHeight),
+            shape = RoundedCornerShape(14.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = RestorePalette.PrimaryTeal,
+                contentColor = Color.White,
+                disabledContainerColor = RestorePalette.TextMuted.copy(alpha = 0.45f),
+                disabledContentColor = Color.White
+            )
+        ) {
+            Text(
+                text = "Continue",
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Bold
+            )
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .clickable(enabled = !isLoading) { onSwitchToOtpClick() }
+                .padding(vertical = 10.dp),
+            horizontalArrangement = Arrangement.Center
+        ) {
+            Text(
+                text = "Don't have your 24 words? Use verification code",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = RestorePalette.PrimaryTeal
+            )
+        }
+    }
+}
+
+@Composable
+private fun EditableWordCell(
+    indexOneBased: Int,
+    value: String,
+    hasErrorHighlight: Boolean,
+    imeAction: ImeAction,
+    onValueChange: (String) -> Unit,
+    onDone: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var isFocused by remember { mutableStateOf(false) }
+
+    val borderColor = when {
+        hasErrorHighlight -> RestorePalette.DangerRed
+        isFocused -> RestorePalette.PrimaryTeal
+        else -> RestorePalette.BorderLight
+    }
+    val cellBg = if (hasErrorHighlight) Color(0xFFFEF2F2) else RestorePalette.SurfaceMuted
+
+    Row(
+        modifier = modifier
+            .heightIn(min = 42.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(cellBg)
+            .border(1.dp, borderColor, RoundedCornerShape(10.dp))
+            .padding(horizontal = 10.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(7.dp)
+    ) {
+        Text(
+            text = indexOneBased.toString().padStart(2, '0'),
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+            fontFamily = FontFamily.Monospace,
+            color = if (hasErrorHighlight) RestorePalette.DangerRed else RestorePalette.TextMuted
+        )
+
+        Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+            if (value.isEmpty()) {
+                Text(
+                    text = "word",
+                    fontSize = 13.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = RestorePalette.TextMuted.copy(alpha = 0.7f),
+                    maxLines = 1
+                )
+            }
+            BasicTextField(
+                value = value,
+                onValueChange = onValueChange,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .onFocusChanged { isFocused = it.isFocused },
+                singleLine = true,
+                cursorBrush = SolidColor(RestorePalette.PrimaryTeal),
+                textStyle = TextStyle(
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = FontFamily.Monospace,
+                    color = RestorePalette.TextPrimary
+                ),
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Ascii,
+                    autoCorrectEnabled = false,
+                    imeAction = imeAction
+                ),
+                keyboardActions = KeyboardActions(
+                    onDone = { onDone() }
+                )
+            )
+        }
     }
 }
 
 // =========================================================================
-// 3B. FALLBACK OTP STEP CONTENT
+// STEP 2B: RECOVERY OTP VERIFICATION WITH TIMERS & LOCKOUT
 // =========================================================================
 
 @Composable
 private fun FallbackOtpStepContent(
-    contactTarget: String,
-    deliveryChannel: String,
     otpCode: String,
     otpError: String?,
+    resendCooldownSeconds: Int,
+    resendsRemaining: Int,
+    attemptsRemaining: Int,
+    rateLimitLockSeconds: Int,
     isLoading: Boolean,
     onOtpChange: (String) -> Unit,
     onVerifyClick: () -> Unit,
-    onResendClick: () -> Unit,
-    cardWhite: Color,
-    primaryTeal: Color,
-    textPrimary: Color,
-    textSecondary: Color,
-    borderLight: Color
+    onResendClick: () -> Unit
 ) {
-    val channelLabel = if (deliveryChannel.equals("PHONE", ignoreCase = true)) "phone number" else "email"
-    Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        Text(
-            text = "Enter Recovery Code",
-            fontSize = 22.sp,
-            fontWeight = FontWeight.Bold,
-            color = textPrimary
-        )
-        Text(
-            text = "We sent a 6-digit verification code to your $channelLabel ($contactTarget) to confirm account ownership.",
-            fontSize = 14.sp,
-            color = textSecondary
-        )
+    val isLocked = rateLimitLockSeconds > 0
+    val canResend = !isLocked && resendCooldownSeconds == 0 && resendsRemaining > 0 && !isLoading
 
-        Surface(
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp),
-            color = cardWhite,
-            shadowElevation = 2.dp,
-            border = androidx.compose.foundation.BorderStroke(
-                1.dp,
-                if (otpError != null) Color(0xFFEF4444) else borderLight
-            )
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Column(
-                modifier = Modifier.padding(24.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                OutlinedTextField(
-                    value = otpCode,
-                    onValueChange = onOtpChange,
-                    label = { Text("6-Digit Verification Code") },
-                    placeholder = { Text("000000") },
-                    isError = otpError != null,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                    singleLine = true,
-                    textStyle = LocalTextStyle.current.copy(
-                        textAlign = TextAlign.Center,
-                        fontSize = 24.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 6.sp,
-                        fontFamily = FontFamily.Monospace
-                    ),
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp)
-                )
-            }
+            Text(
+                text = "6-digit verification code",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = RestorePalette.TextPrimary
+            )
+            Text(
+                text = "${otpCode.length}/6",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                fontFamily = FontFamily.Monospace,
+                color = if (otpCode.length == 6) RestorePalette.EmeraldAccent else RestorePalette.TextMuted
+            )
         }
 
-        // Action Button (Hides when loading/verifying, directly below card)
-        AnimatedVisibility(
-            visible = !isLoading,
-            enter = fadeIn() + expandVertically(),
-            exit = fadeOut() + shrinkVertically()
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                FloatingPillButton(
-                    text = "Verify & Recover Account",
-                    onClick = onVerifyClick,
-                    primaryColor = primaryTeal,
-                    isReady = otpCode.length == 6
+        Spacer(modifier = Modifier.height(8.dp))
+
+        OutlinedTextField(
+            value = otpCode,
+            onValueChange = onOtpChange,
+            modifier = Modifier.fillMaxWidth(),
+            enabled = !isLoading && !isLocked,
+            isError = otpError != null || isLocked,
+            placeholder = {
+                Text(
+                    text = "000000",
+                    color = RestorePalette.TextMuted,
+                    fontSize = 14.sp
                 )
-                TextButton(
-                    onClick = onResendClick,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        text = "Resend Verification Code",
-                        color = primaryTeal,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
+            },
+            leadingIcon = {
+                Icon(
+                    imageVector = Icons.Default.Lock,
+                    contentDescription = null,
+                    tint = if (otpCode.isNotEmpty()) RestorePalette.PrimaryTeal else RestorePalette.TextMuted,
+                    modifier = Modifier.size(19.dp)
+                )
+            },
+            textStyle = LocalTextStyle.current.copy(
+                fontSize = 16.sp,
+                fontWeight = FontWeight.SemiBold,
+                fontFamily = FontFamily.Monospace,
+                color = RestorePalette.TextPrimary
+            ),
+            shape = RoundedCornerShape(14.dp),
+            colors = restoreTextFieldColors(),
+            singleLine = true,
+            maxLines = 1,
+            keyboardOptions = KeyboardOptions(
+                keyboardType = KeyboardType.Number,
+                imeAction = ImeAction.Done
+            ),
+            keyboardActions = KeyboardActions(
+                onDone = { if (otpCode.length == 6 && !isLocked) onVerifyClick() }
+            )
+        )
+
+        Spacer(modifier = Modifier.height(14.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            val statusText = when {
+                isLocked -> "Locked · Retry in ${RestoreViewModel.formatDurationMmSs(rateLimitLockSeconds)}"
+                resendCooldownSeconds > 0 ->
+                    "Resend in ${RestoreViewModel.formatDurationMmSs(resendCooldownSeconds)}"
+                resendsRemaining > 0 -> "Didn't receive a code?"
+                else -> "No resends remaining"
             }
+
+            Text(
+                text = statusText,
+                fontSize = 12.5.sp,
+                color = if (isLocked || resendsRemaining == 0) {
+                    RestorePalette.DangerRed
+                } else {
+                    RestorePalette.TextSecondary
+                }
+            )
+
+            Text(
+                text = if (resendsRemaining > 0) "Resend code ($resendsRemaining left)" else "Resend limit reached",
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = if (canResend) RestorePalette.PrimaryTeal else RestorePalette.TextMuted,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(enabled = canResend) { onResendClick() }
+                    .padding(horizontal = 4.dp, vertical = 2.dp)
+            )
+        }
+
+        Spacer(modifier = Modifier.height(6.dp))
+
+        Text(
+            text = if (isLocked) {
+                "Verification temporarily locked after too many attempts."
+            } else {
+                "$attemptsRemaining of 7 verification attempts remaining"
+            },
+            fontSize = 12.sp,
+            color = if (isLocked || attemptsRemaining <= 2) {
+                RestorePalette.DangerRed
+            } else {
+                RestorePalette.TextSecondary
+            }
+        )
+
+        if (otpError != null) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = otpError,
+                fontSize = 12.5.sp,
+                color = RestorePalette.DangerRed,
+                lineHeight = 17.sp
+            )
+        }
+
+        Spacer(modifier = Modifier.height(24.dp))
+
+        Button(
+            onClick = onVerifyClick,
+            enabled = otpCode.length == 6 && !isLocked && !isLoading,
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = LithoqMetrics.buttonMinHeight),
+            shape = RoundedCornerShape(14.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = RestorePalette.PrimaryTeal,
+                contentColor = Color.White,
+                disabledContainerColor = RestorePalette.TextMuted.copy(alpha = 0.45f),
+                disabledContentColor = Color.White
+            )
+        ) {
+            Text(
+                text = if (isLocked) {
+                    "Try again in ${RestoreViewModel.formatDurationMmSs(rateLimitLockSeconds)}"
+                } else {
+                    "Verify & Continue"
+                },
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Bold
+            )
         }
     }
 }
 
 // =========================================================================
-// 4. STEP 4: VAULT / SOVEREIGN PIN CONTENT
+// STEP 3: PIN ENTRY (6-DIGIT BACKUP VAULT OR 8-DIGIT VAULT PIN)
 // =========================================================================
 
 @Composable
 private fun PinCodeStepContent(
     pinCode: String,
     expectedPinLength: Int,
+    isPinVisible: Boolean,
     pinError: String?,
     isLoading: Boolean,
     onPinChange: (String) -> Unit,
-    onRestoreClick: () -> Unit,
-    cardWhite: Color,
-    primaryTeal: Color,
-    textPrimary: Color,
-    textSecondary: Color,
-    borderLight: Color
+    onTogglePinVisibility: () -> Unit,
+    onRestoreClick: () -> Unit
 ) {
     val isVaultMode = expectedPinLength == 6
-    Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        Text(
-            text = if (isVaultMode) "Enter 6-Digit Vault PIN" else "Enter 8-Digit Sovereign PIN",
-            fontSize = 22.sp,
-            fontWeight = FontWeight.Bold,
-            color = textPrimary
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = if (isVaultMode) "6-digit Backup PIN" else "8-digit Vault PIN",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = RestorePalette.TextPrimary
+            )
+            Text(
+                text = "${pinCode.length}/$expectedPinLength",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                fontFamily = FontFamily.Monospace,
+                color = if (pinCode.length == expectedPinLength) {
+                    RestorePalette.EmeraldAccent
+                } else {
+                    RestorePalette.TextMuted
+                }
+            )
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        OutlinedTextField(
+            value = pinCode,
+            onValueChange = onPinChange,
+            modifier = Modifier.fillMaxWidth(),
+            enabled = !isLoading,
+            isError = pinError != null,
+            placeholder = {
+                Text(
+                    text = if (isVaultMode) "Enter 6-digit PIN" else "Enter 8-digit PIN",
+                    color = RestorePalette.TextMuted,
+                    fontSize = 14.sp
+                )
+            },
+            leadingIcon = {
+                Icon(
+                    imageVector = Icons.Default.Lock,
+                    contentDescription = null,
+                    tint = if (pinCode.isNotEmpty()) RestorePalette.PrimaryTeal else RestorePalette.TextMuted,
+                    modifier = Modifier.size(19.dp)
+                )
+            },
+            trailingIcon = {
+                IconButton(onClick = onTogglePinVisibility) {
+                    Icon(
+                        imageVector = if (isPinVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                        contentDescription = if (isPinVisible) "Hide PIN" else "Show PIN",
+                        tint = RestorePalette.TextSecondary,
+                        modifier = Modifier.size(19.dp)
+                    )
+                }
+            },
+            singleLine = true,
+            visualTransformation = if (isPinVisible) VisualTransformation.None else PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(
+                keyboardType = KeyboardType.NumberPassword,
+                imeAction = ImeAction.Done
+            ),
+            keyboardActions = KeyboardActions(
+                onDone = {
+                    if (pinCode.length == expectedPinLength && !isLoading) {
+                        onRestoreClick()
+                    }
+                }
+            ),
+            textStyle = LocalTextStyle.current.copy(
+                fontSize = 16.sp,
+                fontWeight = FontWeight.SemiBold,
+                fontFamily = FontFamily.Monospace,
+                letterSpacing = if (pinCode.isNotEmpty() && !isPinVisible) 3.sp else 0.5.sp,
+                color = RestorePalette.TextPrimary
+            ),
+            shape = RoundedCornerShape(14.dp),
+            colors = restoreTextFieldColors()
         )
+
+        Spacer(modifier = Modifier.height(8.dp))
+
         Text(
             text = if (isVaultMode) {
-                "Enter the 6-digit Backup Vault PIN you configured to unwrap your encrypted master keys."
+                "Unlocks your encrypted cloud backup onto this phone."
             } else {
-                "Enter the 8-digit Sovereign PIN issued during registration to complete 3-factor verification."
+                "Verified alongside your 24 recovery words to bind this phone and SIM."
             },
-            fontSize = 14.sp,
-            color = textSecondary
+            fontSize = 12.sp,
+            color = RestorePalette.TextSecondary,
+            lineHeight = 17.sp
         )
 
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp),
-            color = cardWhite,
-            shadowElevation = 2.dp,
-            border = androidx.compose.foundation.BorderStroke(
-                1.dp,
-                if (pinError != null) Color(0xFFEF4444) else borderLight
-            )
-        ) {
-            Column(
-                modifier = Modifier.padding(24.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                OutlinedTextField(
-                    value = pinCode,
-                    onValueChange = onPinChange,
-                    label = { Text(if (isVaultMode) "6-Digit Backup Vault PIN" else "8-Digit Sovereign PIN") },
-                    placeholder = { Text(if (isVaultMode) "••••••" else "••••••••") },
-                    isError = pinError != null,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                    singleLine = true,
-                    textStyle = LocalTextStyle.current.copy(
-                        textAlign = TextAlign.Center,
-                        fontSize = 24.sp,
-                        fontWeight = FontWeight.Black,
-                        letterSpacing = 6.sp,
-                        fontFamily = FontFamily.Monospace
-                    ),
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp)
-                )
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                Text(
-                    text = if (isVaultMode) {
-                        "PIN decrypts your escrowed Backup Key Vault"
-                    } else {
-                        "Combined with your 24 words to authorize this device"
-                    },
-                    fontSize = 11.sp,
-                    color = textSecondary
-                )
-            }
-        }
-
-        // Action Button (Hides when loading/verifying, directly below card)
-        AnimatedVisibility(
-            visible = !isLoading,
-            enter = fadeIn() + expandVertically(),
-            exit = fadeOut() + shrinkVertically()
-        ) {
-            FloatingPillButton(
-                text = "Restore Sovereign Account",
-                onClick = onRestoreClick,
-                primaryColor = primaryTeal,
-                isReady = pinCode.length == expectedPinLength
+        if (pinError != null) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = pinError,
+                fontSize = 12.5.sp,
+                color = RestorePalette.DangerRed,
+                lineHeight = 17.sp
             )
         }
-    }
-}
 
-// =========================================================================
-// FLOATING PILL BUTTON (Dual: Visual Feedback + Clickable Validation)
-// =========================================================================
+        Spacer(modifier = Modifier.height(24.dp))
 
-@Composable
-private fun FloatingPillButton(
-    text: String,
-    onClick: () -> Unit,
-    primaryColor: Color,
-    isReady: Boolean = true
-) {
-    val metrics = LithoqMetrics
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = metrics.buttonMinHeight)
-            .shadow(if (isReady) 8.dp else 2.dp, RoundedCornerShape(32.dp))
-            .clip(RoundedCornerShape(32.dp))
-            .clickable { onClick() },
-        shape = RoundedCornerShape(32.dp),
-        color = if (isReady) primaryColor else Color(0xFF94A3B8)
-    ) {
-        Box(
+        Button(
+            onClick = onRestoreClick,
+            enabled = pinCode.length == expectedPinLength && !isLoading,
             modifier = Modifier
                 .fillMaxWidth()
-                .defaultMinSize(minHeight = metrics.buttonMinHeight)
-                .background(
-                    if (isReady) {
-                        Brush.horizontalGradient(
-                            listOf(
-                                Color(0xFF1E758C),
-                                Color(0xFF2B8EA6)
-                            )
-                        )
-                    } else {
-                        Brush.horizontalGradient(
-                            listOf(
-                                Color(0xFF94A3B8),
-                                Color(0xFFA0AEC0)
-                            )
-                        )
-                    }
-                ),
-            contentAlignment = Alignment.Center
+                .heightIn(min = LithoqMetrics.buttonMinHeight),
+            shape = RoundedCornerShape(14.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = RestorePalette.PrimaryTeal,
+                contentColor = Color.White,
+                disabledContainerColor = RestorePalette.TextMuted.copy(alpha = 0.45f),
+                disabledContentColor = Color.White
+            )
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Text(
-                    text = text,
-                    color = Color.White,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 0.5.sp
-                )
-                Icon(
-                    imageVector = Icons.Default.ArrowForward,
-                    contentDescription = null,
-                    tint = Color.White,
-                    modifier = Modifier.size(16.dp)
-                )
-            }
+            Text(
+                text = "Restore account",
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Bold
+            )
         }
     }
 }
+
+@Composable
+private fun restoreTextFieldColors(): TextFieldColors = OutlinedTextFieldDefaults.colors(
+    focusedBorderColor = RestorePalette.PrimaryTeal,
+    unfocusedBorderColor = RestorePalette.BorderLight,
+    disabledBorderColor = RestorePalette.BorderLight,
+    errorBorderColor = RestorePalette.DangerRed,
+    focusedContainerColor = RestorePalette.SurfaceMuted,
+    unfocusedContainerColor = RestorePalette.SurfaceMuted,
+    disabledContainerColor = RestorePalette.SurfaceMuted,
+    errorContainerColor = RestorePalette.SurfaceMuted,
+    focusedTextColor = RestorePalette.TextPrimary,
+    unfocusedTextColor = RestorePalette.TextPrimary,
+    cursorColor = RestorePalette.PrimaryTeal
+)

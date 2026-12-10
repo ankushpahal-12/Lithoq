@@ -409,10 +409,6 @@ object PushNotificationCoordinator {
         app.platform.client.repository.CallHistoryRepository.getInstance(appContext).bindToCoordinator()
 
         val sessionManager = SessionManager.getInstance(appContext)
-        if (!sessionManager.isLoggedIn() || isDemoSession(appContext)) {
-            return
-        }
-
         val rawEventType = data["eventType"]?.trim().orEmpty()
         val eventType = if (rawEventType.isNotEmpty()) rawEventType else "MAILBOX_WAKEUP"
         val normalizedEventType = eventType.uppercase()
@@ -424,8 +420,32 @@ object PushNotificationCoordinator {
             "PREKEYS_LOW",
             "LOW_PREKEYS"
         )
-        if (!isSecurityCommand && SimBindingManager.isSessionHardLocked(appContext)) {
-            Log.w(TAG, "Skipping background FCM message wakeup because SIM binding is hard-locked.")
+        if (isDemoSession(appContext)) {
+            return
+        }
+        if (!sessionManager.isLoggedIn()) {
+            if (sessionManager.isLoggedOutBySimViolation() &&
+                normalizedEventType !in setOf("PREKEYS_LOW", "LOW_PREKEYS", "DEVICE_SYNC_AVAILABLE")
+            ) {
+                SovereignNotificationChannels.postNotification(
+                    context = appContext,
+                    title = "Lithoq",
+                    message = "SIM removed — sign in to view messages",
+                    isSecurityAlert = true
+                )
+            }
+            return
+        }
+        if (!isSecurityCommand && (SimBindingManager.isSessionHardLocked(appContext) ||
+                SimBindingManager.isSimMissingOrMismatched(appContext))
+        ) {
+            Log.w(TAG, "Masking background FCM wakeup because bound SIM is missing or mismatched.")
+            SovereignNotificationChannels.postNotification(
+                context = appContext,
+                title = "Lithoq",
+                message = "SIM removed — sign in to view messages",
+                isSecurityAlert = true
+            )
             return
         }
 

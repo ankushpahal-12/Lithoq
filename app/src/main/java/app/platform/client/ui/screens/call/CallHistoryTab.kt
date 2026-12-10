@@ -361,7 +361,7 @@ private fun FlatCallSummaryRow(
         verticalAlignment = Alignment.CenterVertically
     ) {
         SovereignCircularAvatar(
-            identifier = latest.peerAccountId.ifBlank { latest.peerDisplayName },
+            identifier = latest.peerAccountId?.takeIf { it.isNotBlank() } ?: latest.peerDisplayName,
             initials = initials,
             localPath = null,
             size = 46.dp,

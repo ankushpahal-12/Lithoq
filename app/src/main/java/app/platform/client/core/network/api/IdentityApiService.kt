@@ -28,17 +28,20 @@ interface IdentityApiService {
     suspend fun initiateSna(
         @Body request: InitiateSnaRequest,
         @Header("X-PoW-Challenge-Id") powChallengeId: String? = null,
-        @Header("X-PoW-Nonce") powNonce: String? = null
+        @Header("X-PoW-Nonce") powNonce: String? = null,
+        @Header("X-Number-Change-Permit") numberChangePermit: String? = null
     ): Response<InitiateSnaResponse>
 
     @GET("/api/v1/accounts/sna/callback")
     suspend fun snaCallback(
-        @Query("session") sessionId: String
+        @Query("session") sessionId: String,
+        @Query("sig") sig: String? = null
     ): Response<SnaCallbackResponse>
 
     @POST("/api/v1/accounts/sna/verify")
     suspend fun verifySna(
-        @Body request: VerifySnaRequest
+        @Body request: VerifySnaRequest,
+        @Header("X-Number-Change-Permit") numberChangePermit: String? = null
     ): Response<VerifyOtpResponse>
 
     @GET("/api/v1/accounts/magic-verify")
@@ -50,7 +53,8 @@ interface IdentityApiService {
     suspend fun sendOtp(
         @Header("X-PoW-Challenge-Id") powChallengeId: String? = null,
         @Header("X-PoW-Nonce") powNonce: String? = null,
-        @Body request: SendOtpRequest
+        @Body request: SendOtpRequest,
+        @Header("X-Number-Change-Permit") numberChangePermit: String? = null
     ): Response<SendOtpResponse>
 
     @POST("/api/v1/accounts/otp/verify")
@@ -131,9 +135,9 @@ interface IdentityApiService {
         @Path("sessionId") sessionId: String
     ): Response<Map<String, String>>
 
-    @GET("/api/v1/auth/magic-login")
+    @POST("/api/v1/auth/magic-login")
     suspend fun magicLogin(
-        @Query("token") token: String
+        @Body body: Map<String, String>
     ): Response<VerifyLoginOtpResponse>
 
     @GET("/api/v1/auth/emergency-revoke")
@@ -418,6 +422,12 @@ interface IdentityApiService {
         @Path("targetIdentifier") targetIdentifier: String
     ): Response<UnblockUserResponse>
 
+    @POST("/api/v1/accounts/me/contact/verify-pin")
+    suspend fun verifyPinForContactMigration(
+        @Header("Authorization") authHeader: String? = null,
+        @Body request: VerifyContactMigrationPinRequest
+    ): Response<NumberChangePermitResponse>
+
     @POST("/api/v1/accounts/me/contact")
     suspend fun migrateContact(
         @Header("Authorization") authHeader: String? = null,
@@ -464,6 +474,21 @@ interface IdentityApiService {
 
     @POST("/api/v1/auth/otp/verify")
     suspend fun verifyLoginOtp(
+        @Body body: Map<String, String>
+    ): Response<VerifyLoginOtpResponse>
+
+    @POST("/api/v1/auth/sna/initiate")
+    suspend fun initiateAuthSna(
+        @Body body: Map<String, String>
+    ): Response<InitiateSnaResponse>
+
+    @GET("/api/v1/auth/sna/callback")
+    suspend fun authSnaCallback(
+        @Query("session") sessionId: String
+    ): Response<SnaCallbackResponse>
+
+    @POST("/api/v1/auth/sna/verify")
+    suspend fun verifyAuthSna(
         @Body body: Map<String, String>
     ): Response<VerifyLoginOtpResponse>
 
@@ -576,6 +601,11 @@ data class SendOtpResponse(
     val contactType: String,
     val maskedContact: String,
     val expiresInSeconds: Long = 300,
+    val cooldownSeconds: Int = 30,
+    val resendsUsed: Int = 0,
+    val resendsRemaining: Int = 5,
+    val attemptsRemaining: Int = 7,
+    val maxAttempts: Int = 7,
     val message: String? = null
 )
 
@@ -688,6 +718,11 @@ data class RecoveryInitiateResponse(
     val maskedTarget: String? = null,
     val maskedRecoveryEmail: String? = null,
     val deliveryChannel: String? = null,
+    val cooldownSeconds: Int = 30,
+    val resendsUsed: Int = 0,
+    val resendsRemaining: Int = 5,
+    val attemptsRemaining: Int = 7,
+    val maxAttempts: Int = 7,
     val message: String? = null
 )
 
@@ -706,7 +741,9 @@ data class SovereignChallengeRequest(
 data class SovereignChallengeResponse(
     val challengeId: String,
     val challengeNonce: String,
-    val expiresAt: String
+    val expiresAt: String,
+    val algorithm: String? = null,
+    val accountId: String? = null
 )
 
 @Serializable
@@ -1077,8 +1114,9 @@ data class PanicLockRequest(
 
 @Serializable
 data class EmergencyLockoutRequest(
-    val accountId: String,
-    val username: String,
+    val identifier: String,
+    val accountId: String? = null,
+    val username: String? = null,
     val pin: String,
     val wipeAllDevices: Boolean = false
 )
@@ -1116,7 +1154,8 @@ data class UserProfileResponse(
     val deadManInactivityHours: Int? = 168,
     val avatarBlobId: String? = null,
     val avatarVersion: Long = 0L,
-    val avatarVisibility: String = "CONTACTS_ONLY"
+    val avatarVisibility: String = "CONTACTS_ONLY",
+    val simBindingAction: String? = null
 )
 
 @Serializable
@@ -1185,8 +1224,22 @@ data class ConfirmRecoveryEmailRequest(
 )
 
 @Serializable
+data class VerifyContactMigrationPinRequest(
+    val recoveryPin: String
+)
+
+@Serializable
+data class NumberChangePermitResponse(
+    val permitToken: String = "",
+    val expiresInSeconds: Long = 600L,
+    val maskedCurrentNumber: String? = null
+)
+
+@Serializable
 data class ChangeContactRequest(
-    val verificationToken: String
+    val verificationToken: String,
+    val permitToken: String? = null,
+    val simBinding: SimAttestationPayload? = null
 )
 
 @Serializable
@@ -1358,7 +1411,10 @@ data class SimAttestationPayload(
     val simState: String? = null,
     val simPresent: Boolean? = null,
     val recoveryPin: String? = null,
-    val strictSwapLock: Boolean? = null
+    val strictSwapLock: Boolean? = null,
+    val msisdnHash: String? = null,
+    val slotFingerprintHashes: List<String> = emptyList(),
+    val slotMsisdnHashes: List<String> = emptyList()
 )
 
 @Serializable

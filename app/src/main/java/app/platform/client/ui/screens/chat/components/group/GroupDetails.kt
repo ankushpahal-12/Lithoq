@@ -912,6 +912,7 @@ fun GroupInfoModal(
         val textSecondary = Color(0xFF64748B)
         val textMuted = Color(0xFF94A3B8)
         val dangerRed = Color(0xFFDC2626)
+        val dangerSoft = Color(0xFFFEF2F2)
 
         val displayInitials = groupInitials.ifBlank {
             groupName.take(2).uppercase()

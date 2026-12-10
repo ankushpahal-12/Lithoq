@@ -69,6 +69,15 @@ class PlatformGuardInterceptor(
             sim.countryIso?.takeIf { it.isNotBlank() }?.let {
                 requestBuilder.header("X-Sim-Country", it)
             }
+            sim.msisdnHash?.takeIf { it.isNotBlank() }?.let {
+                requestBuilder.header("X-Sim-Msisdn-Hash", it)
+            }
+            if (sim.slotFingerprintHashes.isNotEmpty()) {
+                requestBuilder.header("X-Sim-Slot-Hashes", sim.slotFingerprintHashes.joinToString(","))
+            }
+            if (sim.slotMsisdnHashes.isNotEmpty()) {
+                requestBuilder.header("X-Sim-Slot-Msisdns", sim.slotMsisdnHashes.joinToString(","))
+            }
         }
 
         return chain.proceed(requestBuilder.build())

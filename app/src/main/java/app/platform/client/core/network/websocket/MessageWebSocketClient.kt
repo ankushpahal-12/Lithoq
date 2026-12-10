@@ -101,6 +101,12 @@ class MessageWebSocketClient private constructor(
      */
     @Synchronized
     fun connect() {
+        if (app.platform.client.core.security.sim.SimBindingManager.isSessionHardLocked(context) ||
+            app.platform.client.core.security.sim.SimBindingManager.isSimMissingOrMismatched(context)
+        ) {
+            _connectionState.value = WebSocketConnectionState.DISCONNECTED
+            return
+        }
         if (_connectionState.value == WebSocketConnectionState.CONNECTED ||
             _connectionState.value == WebSocketConnectionState.CONNECTING ||
             _connectionState.value == WebSocketConnectionState.REVOKED_OR_TOMBSTONED) {

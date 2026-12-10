@@ -421,13 +421,11 @@ private fun SettingsHomeContent(
                 SettingsRowItem(
                     icon = Icons.Default.Devices,
                     title = "Linked devices",
-                    subtitle = "Desktop and web sessions",
                     onClick = onOpenLinkedDevices
                 )
                 SettingsRowItem(
                     icon = Icons.Default.Shield,
                     title = "Encryption",
-                    subtitle = "Recovery backup, chat backup, and app lock",
                     badgeText = when {
                         anyKeyShredded -> "Alert"
                         vaultArmed && chatArmed -> "Protected"
@@ -475,11 +473,10 @@ private fun SettingsHomeContent(
                 notifState.isMuted || !notifState.fullScreenCallIntentGranted -> amberBg
                 else -> emeraldBg
             }
-            SettingsCategoryCard(title = "NOTIFICATIONS & REAL-TIME", borderColor = borderLight) {
+            SettingsCategoryCard(title = "NOTIFICATIONS", borderColor = borderLight) {
                 SettingsRowItem(
                     icon = notifIcon,
-                    title = "Notifications & Alert Controls",
-                    subtitle = notifState.settingsSummarySubtitle(),
+                    title = "Notifications",
                     badgeText = notifState.settingsBadgeLabel(),
                     badgeContainerColor = notifAccentBg,
                     badgeTextColor = notifAccent,
@@ -489,12 +486,7 @@ private fun SettingsHomeContent(
                 )
                 SettingsRowItem(
                     icon = if (notifState.isMuted) Icons.Default.VolumeUp else Icons.Default.Schedule,
-                    title = if (notifState.isMuted) "Unmute Notifications" else "Mute Schedule & Quiet Hours",
-                    subtitle = if (notifState.isMuted) {
-                        "${notifState.remainingMuteText} • Tap to unmute now"
-                    } else {
-                        "Choose 1h, 4h, 8h, 12h, 24h, custom hours, or indefinite mute"
-                    },
+                    title = if (notifState.isMuted) "Unmute notifications" else "Quiet hours",
                     badgeText = if (notifState.isMuted) "Unmute" else "Hours",
                     badgeContainerColor = if (notifState.isMuted) amberBg else tealSoft,
                     badgeTextColor = if (notifState.isMuted) amberWarning else primaryTeal,
@@ -511,23 +503,12 @@ private fun SettingsHomeContent(
             }
 
             // 3. TRANSPORT & PRIVACY
-            SettingsCategoryCard(title = "TRANSPORT & PRIVACY", borderColor = borderLight) {
+            SettingsCategoryCard(title = "PRIVACY & SECURITY", borderColor = borderLight) {
                 val relayOnly = uiState.callPrivacy.relayOnlyIpPrivacy
                 val blindCallEnabled = uiState.callPrivacy.preferBlindCallTokens
                 SettingsRowItem(
                     icon = Icons.Default.Call,
-                    title = "Call Privacy & Blind Calls",
-                    subtitle = buildString {
-                        append(if (relayOnly) "Relay-Only IP Privacy" else "Direct P2P (Verified Only)")
-                        append(" • ")
-                        append(
-                            when {
-                                blindCallEnabled && uiState.callPrivacy.requireBlindCallTokensStrictly -> "Strict wk_..."
-                                blindCallEnabled -> "Blind wk_... (${uiState.syncedCallTokenPeersCount} synced)"
-                                else -> "Standard Wakeup"
-                            }
-                        )
-                    },
+                    title = "Call privacy",
                     badgeText = if (relayOnly && blindCallEnabled) "Private" else "Custom",
                     badgeContainerColor = if (relayOnly && blindCallEnabled) emeraldBg else amberBg,
                     badgeTextColor = if (relayOnly && blindCallEnabled) emeraldActive else amberWarning,
@@ -537,8 +518,7 @@ private fun SettingsHomeContent(
                 )
                 SettingsRowItem(
                     icon = Icons.Default.VerifiedUser,
-                    title = "Transport & Fail-Closed Audit",
-                    subtitle = uiState.activeTransportRoute,
+                    title = "Transport audit",
                     badgeText = if (uiState.isEnvironmentClean) "Clean" else "${uiState.environmentWarnings.size} Alert",
                     badgeContainerColor = if (uiState.isEnvironmentClean) emeraldBg else amberBg,
                     badgeTextColor = if (uiState.isEnvironmentClean) emeraldActive else amberWarning,
@@ -550,13 +530,6 @@ private fun SettingsHomeContent(
                 val simSwapAlert = simStatus?.status == "SWAP_DETECTED"
                 val simAbsentAlert = simStatus?.status == "SIM_REMOVED"
                 val simBound = simStatus?.isBound == true && !simSwapAlert && !simAbsentAlert
-                val simSubtitle = when {
-                    simSwapAlert -> "SIM swap detected • PIN verification required"
-                    simAbsentAlert -> "Bound SIM absent • Check SIM tray"
-                    simBound -> "Bound to ${simStatus?.carrierName ?: simStatus?.carrierMccMnc ?: "active SIM"}"
-                    !uiState.hasPhoneStatePermission -> "Grant phone permission to enable SIM-swap armor"
-                    else -> "Pin hardware/carrier SIM against SIM-swap attacks"
-                }
                 val simBadge = when {
                     simSwapAlert -> "Swap Alert"
                     simAbsentAlert -> "SIM Absent"
@@ -578,8 +551,7 @@ private fun SettingsHomeContent(
                 }
                 SettingsRowItem(
                     icon = Icons.Default.SimCard,
-                    title = "SIM & Carrier Shield",
-                    subtitle = simSubtitle,
+                    title = "SIM protection",
                     badgeText = simBadge,
                     badgeContainerColor = simBg,
                     badgeTextColor = simAccent,
@@ -589,8 +561,7 @@ private fun SettingsHomeContent(
                 )
                 SettingsRowItem(
                     icon = Icons.Default.Timer,
-                    title = "Inactivity Watchdog",
-                    subtitle = "Auto-freeze keys after prolonged inactivity",
+                    title = "Inactivity watchdog",
                     badgeText = "${uiState.deadManInactivityHours}h (${uiState.deadManInactivityHours / 24}d)",
                     badgeContainerColor = tealSoft,
                     badgeTextColor = primaryTeal,
@@ -598,8 +569,7 @@ private fun SettingsHomeContent(
                 )
                 SettingsRowItem(
                     icon = Icons.Default.VisibilityOff,
-                    title = "Capture & Recording Shield",
-                    subtitle = "Screen (FLAG_SECURE) & audio capture protection",
+                    title = "Capture protection",
                     badgeText = "Active",
                     badgeContainerColor = emeraldBg,
                     badgeTextColor = emeraldActive,
@@ -609,12 +579,7 @@ private fun SettingsHomeContent(
                 )
                 SettingsRowItem(
                     icon = Icons.Default.Block,
-                    title = "Blocked Contacts",
-                    subtitle = if (uiState.blockedUsersCount == 0) {
-                        "Manage blocked people across encrypted chats"
-                    } else {
-                        "${uiState.blockedUsersCount} blocked contact${if (uiState.blockedUsersCount == 1) "" else "s"}"
-                    },
+                    title = "Blocked contacts",
                     badgeText = if (uiState.blockedUsersCount > 0) "${uiState.blockedUsersCount}" else null,
                     badgeContainerColor = Color(0xFFFEF2F2),
                     badgeTextColor = Color(0xFFDC2626),
@@ -624,12 +589,7 @@ private fun SettingsHomeContent(
                 )
                 SettingsRowItem(
                     icon = Icons.Default.ErrorOutline,
-                    title = "Fault & Diagnostics Log",
-                    subtitle = if (faultCount == 0) {
-                        "No correlated faults recorded"
-                    } else {
-                        "Inspect $faultCount correlated fault trace(s)"
-                    },
+                    title = "Diagnostics log",
                     badgeText = if (faultCount == 0) "Healthy" else "$faultCount Fault",
                     badgeContainerColor = if (faultCount == 0) emeraldBg else amberBg,
                     badgeTextColor = if (faultCount == 0) emeraldActive else amberWarning,
@@ -640,11 +600,10 @@ private fun SettingsHomeContent(
             }
 
             // 4. EMERGENCY & SESSION
-            SettingsCategoryCard(title = "EMERGENCY & SESSION", borderColor = borderLight) {
+            SettingsCategoryCard(title = "ACCOUNT & EMERGENCY", borderColor = borderLight) {
                 SettingsRowItem(
                     icon = Icons.Default.Warning,
-                    title = "Emergency Panic Lockdown",
-                    subtitle = "Immediately freeze logins & terminate all sessions",
+                    title = "Emergency lockdown",
                     iconTint = crimsonRed,
                     iconBgColor = crimsonBg,
                     titleColor = crimsonRed,
@@ -652,16 +611,14 @@ private fun SettingsHomeContent(
                 )
                 SettingsRowItem(
                     icon = Icons.AutoMirrored.Filled.Logout,
-                    title = "Log Out",
-                    subtitle = "Sign out and clear local session keys on this phone",
+                    title = "Log out",
                     iconTint = textPrimary,
                     iconBgColor = Color(0xFFF1F5F9),
                     onClick = onOpenLogoutConfirm
                 )
                 SettingsRowItem(
                     icon = Icons.Default.DeleteOutline,
-                    title = "Deactivate Account",
-                    subtitle = "30-day deactivation grace window before purge",
+                    title = "Deactivate account",
                     iconTint = crimsonRed,
                     iconBgColor = crimsonBg,
                     titleColor = crimsonRed,

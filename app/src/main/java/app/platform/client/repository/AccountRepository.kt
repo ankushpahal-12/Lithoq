@@ -54,6 +54,47 @@ class AccountRepository(
     private val apiService: IdentityApiService? = null
 ) {
 
+    companion object {
+        fun purgeLocalDataIfAccountChanged(context: Context, newAccountId: String?) {
+            val cleanNewId = newAccountId?.trim().orEmpty()
+            if (cleanNewId.isEmpty()) return
+            try {
+                val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
+                val existingAccount = AccountDao(db).getAccount() ?: return
+                if (existingAccount.accountId.equals(cleanNewId, ignoreCase = true)) {
+                    return
+                }
+                val tables = listOf(
+                    "messages",
+                    "conversations",
+                    "contacts",
+                    "blocked_users",
+                    "ratchet_sessions",
+                    "group_policies",
+                    "group_members",
+                    "groups",
+                    "group_treekem_epochs",
+                    "group_message_receipts",
+                    "peer_call_wakeup_tokens",
+                    "call_logs",
+                    "kt_gossip_history",
+                    "peer_identity_trust",
+                    "transparency_audits",
+                    "prekeys",
+                    "identity_keys",
+                    "accounts"
+                )
+                for (table in tables) {
+                    runCatching { db.execSQL("DELETE FROM $table") }
+                }
+                runCatching { SenderFileAliasStore.clearAll(context) }
+                runCatching { ChatFileHelper.purgeDecryptedMediaCache(context) }
+                runCatching { PrekeyRepository.clearWatermarks(context) }
+                runCatching { PrekeyReplenishmentManager.onSessionCleared(context) }
+            } catch (_: Throwable) {}
+        }
+    }
+
     private fun getService(context: Context): IdentityApiService {
         return apiService ?: NetworkModule.getIdentityApiService(context)
     }
@@ -115,6 +156,65 @@ class AccountRepository(
         // 2. Local Cryptographic Purge: Wipe session credentials, SIM cache, prekeys, watermarks, aliases, and SQLCipher tables
         SimBindingManager.clearSessionState(context, activeAccountId)
         clearLocalIdentityAndMediaState(context, wipePrekeys = true)
+    }
+
+    /**
+     * Auto-logout triggered by SIM ejection or SIM mismatch:
+     * Revokes tokens / tears down push & session state while PRESERVING the encrypted Local SQLCipher DB
+     * so returning with the same bound SIM preserves chats & E2EE identity keys.
+     */
+    suspend fun logoutOnSimViolation(
+        context: Context,
+        noticeTitle: String? = null,
+        noticeMessage: String? = null
+    ) = withContext(Dispatchers.IO) {
+        val appCtx = context.applicationContext
+        val sessionManager = SessionManager.getInstance(appCtx)
+        val activeAccountId = sessionManager.getAccountId()
+        val refreshToken = sessionManager.getRefreshToken()
+
+        try {
+            PushNotificationCoordinator.onLogout(appCtx)
+        } catch (_: Throwable) {}
+
+        var serverRevoked = false
+        if (!refreshToken.isNullOrBlank()) {
+            try {
+                val res = NetworkModule.execute(appCtx) { api ->
+                    api.logout(request = RefreshTokenRequest(refreshToken = refreshToken))
+                }
+                serverRevoked = res is NetworkResult.Success
+            } catch (_: Throwable) {
+                serverRevoked = false
+            }
+            if (!serverRevoked) {
+                sessionManager.savePendingServerRevokeToken(refreshToken)
+            }
+        }
+
+        if (!noticeTitle.isNullOrBlank() && !noticeMessage.isNullOrBlank()) {
+            sessionManager.saveSimLogoutNotice(noticeTitle, noticeMessage)
+        }
+        sessionManager.setLoggedOutBySimViolation(true)
+
+        SimBindingManager.clearSessionState(appCtx, activeAccountId)
+        sessionManager.clearSession()
+    }
+
+    suspend fun flushPendingServerRevokeIfAny(context: Context) = withContext(Dispatchers.IO) {
+        val appCtx = context.applicationContext
+        if (!NetworkModule.isOnline(appCtx)) return@withContext
+        val pendingToken = SessionManager.getInstance(appCtx).consumePendingServerRevokeToken() ?: return@withContext
+        try {
+            val res = NetworkModule.execute(appCtx) { api ->
+                api.logout(request = RefreshTokenRequest(refreshToken = pendingToken))
+            }
+            if (res !is NetworkResult.Success) {
+                SessionManager.getInstance(appCtx).savePendingServerRevokeToken(pendingToken)
+            }
+        } catch (_: Throwable) {
+            SessionManager.getInstance(appCtx).savePendingServerRevokeToken(pendingToken)
+        }
     }
 
     private fun clearLocalIdentityAndMediaState(context: Context, wipePrekeys: Boolean) {
@@ -211,52 +311,6 @@ class AccountRepository(
         return res
     }
 
-    suspend fun rebindSimWithPin(
-        context: Context,
-        sovereignPin: String,
-        strictSwapLock: Boolean? = null
-    ): NetworkResult<SimBindingStatusResponse> {
-        val snap = withContext(Dispatchers.IO) {
-            SimBindingManager.getSnapshot(context, forceRefresh = true)
-        }
-        val res = NetworkModule.execute(context) { api ->
-            api.rebindSimBinding(
-                snap.toApiPayload(
-                    recoveryPin = sovereignPin.trim(),
-                    strictSwapLock = strictSwapLock
-                )
-            )
-        }
-        if (res is NetworkResult.Success) {
-            val accountId = getActiveAccountId(context)
-            if (!accountId.isNullOrBlank()) {
-                SimBindingManager.pinCurrentSimLocally(context, accountId, snap)
-                SimBindingManager.syncFromServerStatus(context, accountId, res.data, snap)
-            }
-            SimBindingManager.clearSwapAlertAfterRebind()
-        }
-        return res
-    }
-
-    suspend fun updateSimSwapStrictLock(
-        context: Context,
-        strictSwapLock: Boolean
-    ): NetworkResult<SimBindingStatusResponse> {
-        val snap = withContext(Dispatchers.IO) {
-            SimBindingManager.getSnapshot(context, forceRefresh = false)
-        }
-        val res = NetworkModule.execute(context) { api ->
-            api.updateSimBindingPolicy(SimBindingPolicyRequest(strictSwapLock = strictSwapLock))
-        }
-        if (res is NetworkResult.Success) {
-            val accountId = getActiveAccountId(context)
-            if (!accountId.isNullOrBlank()) {
-                SimBindingManager.syncFromServerStatus(context, accountId, res.data, snap)
-            }
-        }
-        return res
-    }
-
     suspend fun revokeLinkedDevice(context: Context, sessionId: String): NetworkResult<Map<String, String>> {
         return NetworkModule.execute(context) { api ->
             api.revokeLinkedDevice(sessionId = sessionId)
@@ -296,16 +350,13 @@ class AccountRepository(
 
     suspend fun emergencyLockoutAccount(
         context: Context,
-        accountId: String,
-        username: String,
+        identifier: String,
         pin: String,
         wipeAllDevices: Boolean
     ): NetworkResult<EmergencyLockoutResponse> {
-        val cleanAccountId = accountId.trim().uppercase().removePrefix("AC-")
-        val cleanUsername = username.trim().removePrefix("@")
+        val trimmedIdentifier = identifier.trim()
         val request = EmergencyLockoutRequest(
-            accountId = cleanAccountId,
-            username = cleanUsername,
+            identifier = trimmedIdentifier,
             pin = pin.trim(),
             wipeAllDevices = wipeAllDevices
         )
@@ -315,10 +366,16 @@ class AccountRepository(
         }
 
         if (result is NetworkResult.Success) {
-            withContext(Dispatchers.IO) {
-                setPanicLock(context, accountId, true)
-                if (wipeAllDevices) {
-                    SuicideWiper.wipeStorageWithoutExit(context)
+            val lockedAccountId = result.data.accountId?.trim()?.takeIf { it.isNotBlank() }
+            val activeAccountId = getActiveAccountId(context)?.trim()?.takeIf { it.isNotBlank() }
+            if (lockedAccountId != null && activeAccountId != null &&
+                lockedAccountId.equals(activeAccountId, ignoreCase = true)
+            ) {
+                withContext(Dispatchers.IO) {
+                    setPanicLock(context, lockedAccountId, true)
+                    if (wipeAllDevices) {
+                        SuicideWiper.wipeStorageWithoutExit(context)
+                    }
                 }
             }
         }
@@ -504,15 +561,51 @@ class AccountRepository(
     // Contact Number Migration
     // =========================================================================
 
-    suspend fun sendContactMigrationOtp(context: Context, newContact: String): Result<SendOtpResponse> {
-        return RegistrationRepository(apiService).sendVerificationCode(context, newContact)
+    suspend fun verifyPinForContactMigration(
+        context: Context,
+        sovereignPin: String
+    ): NetworkResult<NumberChangePermitResponse> {
+        val result = NetworkModule.execute(context) { api ->
+            api.verifyPinForContactMigration(
+                request = VerifyContactMigrationPinRequest(recoveryPin = sovereignPin.trim())
+            )
+        }
+        if (result is NetworkResult.Success) {
+            val accountId = getActiveAccountId(context).orEmpty()
+            if (accountId.isNotBlank() && result.data.permitToken.isNotBlank()) {
+                SimBindingManager.beginNumberChangeWindow(
+                    accountId = accountId,
+                    permitToken = result.data.permitToken,
+                    expiresInSeconds = result.data.expiresInSeconds,
+                    context = context
+                )
+            }
+        }
+        return result
+    }
+
+    suspend fun sendContactMigrationOtp(
+        context: Context,
+        newContact: String,
+        permitToken: String? = SimBindingManager.getActiveNumberChangePermit()
+    ): Result<SendOtpResponse> {
+        return RegistrationRepository(apiService).sendVerificationCode(context, newContact, permitToken)
+    }
+
+    suspend fun verifyPhoneViaSnaForContactMigration(
+        context: Context,
+        newPhone: String,
+        permitToken: String? = SimBindingManager.getActiveNumberChangePermit()
+    ): Result<VerifyOtpResponse> {
+        return RegistrationRepository(apiService).verifyPhoneViaSna(context, newPhone, permitToken)
     }
 
     suspend fun verifyAndMigrateContact(
         context: Context,
         challengeId: String?,
         otp: String,
-        newContact: String
+        newContact: String,
+        permitToken: String? = SimBindingManager.getActiveNumberChangePermit()
     ): NetworkResult<UserProfileResponse> {
         val verifyRes = RegistrationRepository(apiService).verifyOtp(
             context = context,
@@ -525,11 +618,29 @@ class AccountRepository(
             return NetworkResult.Failure.NetworkError(err)
         }.registrationToken
 
-        return migrateContact(context, verificationToken)
+        return migrateContact(
+            context = context,
+            verificationToken = verificationToken,
+            permitToken = permitToken,
+            newNormalizedPhoneHint = newContact
+        )
     }
 
-    suspend fun migrateContact(context: Context, verificationToken: String): NetworkResult<UserProfileResponse> {
-        val request = ChangeContactRequest(verificationToken = verificationToken)
+    suspend fun migrateContact(
+        context: Context,
+        verificationToken: String,
+        permitToken: String? = SimBindingManager.getActiveNumberChangePermit(),
+        newNormalizedPhoneHint: String? = null
+    ): NetworkResult<UserProfileResponse> {
+        SimBindingManager.invalidateCache()
+        val snap = withContext(Dispatchers.IO) {
+            SimBindingManager.getSnapshot(context, forceRefresh = true)
+        }
+        val request = ChangeContactRequest(
+            verificationToken = verificationToken,
+            permitToken = permitToken,
+            simBinding = snap.toApiPayload()
+        )
         val result = NetworkModule.execute(context) { api ->
             api.migrateContact(request = request)
         }
@@ -546,6 +657,35 @@ class AccountRepository(
                         recoveryEmail = serverProfile.maskedRecoveryEmail
                     )
                 } catch (_: Throwable) {}
+            }
+            when (serverProfile.simBindingAction) {
+                "AUTO_BOUND" -> {
+                    SimBindingManager.pinCurrentSimLocally(
+                        context = context,
+                        accountId = serverProfile.accountId,
+                        snapshot = snap,
+                        registeredPhone = newNormalizedPhoneHint
+                    )
+                    SimBindingManager.endNumberChangeWindow(context, recheckSim = false)
+                }
+                "AWAITING_NEW_SIM" -> {
+                    val noticeTitle = "Mobile Number Updated"
+                    val noticeMessage =
+                        "Your number changed to ${serverProfile.maskedContact ?: "your new number"}. Insert your new SIM card and sign in to activate."
+                    SimBindingManager.endNumberChangeWindow(context, recheckSim = false)
+                    logoutOnSimViolation(
+                        context = context,
+                        noticeTitle = noticeTitle,
+                        noticeMessage = noticeMessage
+                    )
+                    SimBindingManager.notifyExternalSimLogout(
+                        title = noticeTitle,
+                        message = noticeMessage
+                    )
+                }
+                else -> {
+                    SimBindingManager.endNumberChangeWindow(context, recheckSim = true)
+                }
             }
         }
         return result
@@ -837,7 +977,7 @@ class AccountRepository(
             )
         }
         return NetworkModule.execute(context) { api ->
-            api.magicLogin(token = token)
+            api.magicLogin(body = mapOf("token" to token))
         }
     }
 
@@ -924,9 +1064,11 @@ class AccountRepository(
         session: AuthSessionResponse,
         profile: UserProfileResponse?
     ) {
-        val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
+        purgeLocalDataIfAccountChanged(context, session.accountId)
+
+        val freshDb = LithoqDatabase.getInstance(context).openWritableDatabase(context)
         val hasIdentityKeys = try {
-            IdentityKeyDao(db).getIdentityKeys() != null
+            IdentityKeyDao(freshDb).getIdentityKeys() != null
         } catch (_: Throwable) {
             false
         }
@@ -948,12 +1090,12 @@ class AccountRepository(
         }
 
         val hasAccountRow = try {
-            AccountDao(db).getAccount() != null
+            AccountDao(freshDb).getAccount() != null
         } catch (_: Throwable) {
             false
         }
         if (!hasAccountRow) {
-            AccountDao(db).saveAccount(
+            AccountDao(freshDb).saveAccount(
                 AccountRecord(
                     accountId = session.accountId,
                     username = session.username,
@@ -1020,7 +1162,7 @@ class AccountRepository(
             if (response.isSuccessful && response.body() != null) {
                 Result.success(response.body()!!)
             } else {
-                Result.failure(Exception(extractHttpErrorMessage(response, "Unable to initiate account recovery")))
+                Result.failure(extractRepositoryErrorException(response, "Unable to initiate account recovery"))
             }
         } catch (e: Exception) {
             Result.failure(e)
@@ -1047,7 +1189,7 @@ class AccountRepository(
 
             if (!response.isSuccessful || response.body() == null) {
                 return@withContext Result.failure(
-                    Exception(extractHttpErrorMessage(response, "Verification code is invalid or expired"))
+                    extractRepositoryErrorException(response, "Verification code is invalid or expired")
                 )
             }
 
@@ -1323,15 +1465,19 @@ class AccountRepository(
             val service = getService(context)
             val sessionManager = SessionManager.getInstance(context)
             val deviceId = sessionManager.getDeviceId()
-            val cleanedIdentifier = accountIdInput.trim().uppercase().removePrefix("AC-").removePrefix("AC ")
+            val trimmedInput = accountIdInput.trim()
+            val strippedUpper = trimmedInput.uppercase().removePrefix("AC-").removePrefix("AC ").trim()
+            val looksLikeAccountId = strippedUpper.replace("-", "").matches(Regex("^[A-HJ-NP-Z2-9]{12}$"))
+            val requestIdentifier = if (looksLikeAccountId) strippedUpper else trimmedInput
 
-            val chalRes = service.requestSovereignChallenge(SovereignChallengeRequest(identifier = cleanedIdentifier))
+            val chalRes = service.requestSovereignChallenge(SovereignChallengeRequest(identifier = requestIdentifier))
             if (!chalRes.isSuccessful || chalRes.body() == null) {
                 return@withContext Result.failure(
-                    Exception(extractHttpErrorMessage(chalRes, "Unable to initiate sovereign challenge"))
+                    extractRepositoryErrorException(chalRes, "Unable to initiate recovery challenge")
                 )
             }
             val challenge = chalRes.body()!!
+            val canonicalAccountId = challenge.accountId?.trim()?.takeIf { it.isNotBlank() } ?: requestIdentifier
 
             seed = Bip39Mnemonic.toSeed(mnemonicWords.map { it.trim().lowercase() })
             val sovereignKeys = SovereignKeyDeriver.deriveAll(seed)
@@ -1348,14 +1494,14 @@ class AccountRepository(
             val b64Bundle = PrekeyBundleGenerator.toBase64Bundle(prekeyBundle)
             val networkPrekeys = PrekeyBundleGenerator.toNetworkPrekeys(prekeyBundle)
 
-            val signedPayload = "${cleanedIdentifier}:${challenge.challengeNonce}"
+            val signedPayload = "${canonicalAccountId}:${challenge.challengeNonce}"
             val sigBytes = MlDsaEngine.sign(
                 message = signedPayload.toByteArray(Charsets.UTF_8),
                 privateKeyBytes = mlDsaPriv,
                 publicKeyBytes = sovereignKeys.mlDsaMasterKeyPair.publicKey
             )
             val continuitySigB64 = ContinuityAndGossipCodec.signDeviceContinuity(
-                accountId = cleanedIdentifier,
+                accountId = canonicalAccountId,
                 deviceId = deviceId,
                 identityKeyPublic = sovereignKeys.curve25519IdentityKeyPair.publicKey,
                 kyberIdentityKeyPublic = kyberIdentityKp.publicKey,
@@ -1368,7 +1514,7 @@ class AccountRepository(
 
             val recoverRes = service.authenticateSovereign(
                 SovereignRecoveryRequest(
-                    identifier = cleanedIdentifier,
+                    identifier = canonicalAccountId,
                     recoveryPin = sovereignPin.trim(),
                     challengeId = challenge.challengeId,
                     pqcSignature = b64.encodeToString(sigBytes),
@@ -1393,7 +1539,7 @@ class AccountRepository(
 
             if (!recoverRes.isSuccessful || recoverRes.body() == null) {
                 return@withContext Result.failure(
-                    Exception(extractHttpErrorMessage(recoverRes, "Sovereign recovery verification failed"))
+                    extractRepositoryErrorException(recoverRes, "Account recovery verification failed")
                 )
             }
 
@@ -1506,6 +1652,7 @@ class AccountRepository(
             }
         }
 
+        purgeLocalDataIfAccountChanged(context, session.accountId)
         val now = System.currentTimeMillis()
         val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
         AccountDao(db).saveAccount(

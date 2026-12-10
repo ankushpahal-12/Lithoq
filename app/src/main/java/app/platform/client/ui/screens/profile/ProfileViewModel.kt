@@ -10,6 +10,7 @@ import app.platform.client.core.network.api.FileTransferRateLimiter
 import app.platform.client.core.network.api.TransferDirection
 import app.platform.client.core.network.model.NetworkResult
 import app.platform.client.core.security.antiforensic.SecureZeroizer
+import app.platform.client.core.security.sim.SimBindingManager
 import app.platform.client.core.security.suicide.DuressSecurityManager
 import app.platform.client.core.session.SessionManager
 import app.platform.client.repository.AccountRepository
@@ -209,14 +210,18 @@ class ProfileViewModel(
     }
 
     // -------------------------------------------------------------------------
-    // Contact Number / Email Migration Flow (POST /api/v1/accounts/me/contact)
+    // PIN-Verified Mobile Number Migration & Auto SIM-Bind Flow
     // -------------------------------------------------------------------------
 
     fun openContactMigrationSheet() {
+        SimBindingManager.endNumberChangeWindow()
         _uiState.update {
             it.copy(
                 showContactMigrationSheet = true,
-                contactMigrationOtpSent = false,
+                contactMigrationStep = ContactMigrationStep.PIN_VERIFY,
+                tempMigrationPinInput = "",
+                isMigrationPinVisible = false,
+                contactMigrationPermitToken = null,
                 contactMigrationChallengeId = null,
                 contactMigrationMaskedTarget = "",
                 tempNewContactInput = "",
@@ -227,14 +232,89 @@ class ProfileViewModel(
         }
     }
 
-    fun closeContactMigrationSheet() {
-        if (_uiState.value.isContactMigrating) return
+    fun closeContactMigrationSheet(context: Context? = null) {
+        val state = _uiState.value
+        if (state.isContactMigrating) return
+        val hadActivePermit = !state.contactMigrationPermitToken.isNullOrBlank()
+        if (hadActivePermit && context != null) {
+            SimBindingManager.cancelNumberChangeAndLogout(context)
+        } else {
+            SimBindingManager.endNumberChangeWindow(context = context, recheckSim = context != null)
+        }
         _uiState.update {
             it.copy(
                 showContactMigrationSheet = false,
-                contactMigrationOtpSent = false,
+                contactMigrationStep = ContactMigrationStep.PIN_VERIFY,
+                tempMigrationPinInput = "",
+                isMigrationPinVisible = false,
+                contactMigrationPermitToken = null,
                 contactMigrationError = null
             )
+        }
+    }
+
+    fun onMigrationPinChange(pin: String) {
+        val digits = pin.filter { it.isDigit() }.take(8)
+        _uiState.update { it.copy(tempMigrationPinInput = digits, contactMigrationError = null) }
+    }
+
+    fun toggleMigrationPinVisibility() {
+        _uiState.update { it.copy(isMigrationPinVisible = !it.isMigrationPinVisible) }
+    }
+
+    fun verifyMigrationPin(context: Context) {
+        val pin = _uiState.value.tempMigrationPinInput.trim()
+        if (pin.length < 6) {
+            _uiState.update { it.copy(contactMigrationError = "Enter your 8-digit Sovereign PIN to continue.") }
+            return
+        }
+
+        if (_uiState.value.isDemoMode) {
+            _uiState.update {
+                it.copy(
+                    contactMigrationStep = ContactMigrationStep.NEW_NUMBER_INPUT,
+                    contactMigrationPermitToken = "demo-number-change-permit",
+                    tempMigrationPinInput = "",
+                    contactMigrationError = null
+                )
+            }
+            return
+        }
+
+        val snap = SimBindingManager.getSnapshot(context, forceRefresh = true)
+        if (!snap.permissionGranted || !snap.simPresent || snap.simState == "ABSENT") {
+            _uiState.update {
+                it.copy(contactMigrationError = "Keep your current registered SIM card inserted while verifying your identity.")
+            }
+            return
+        }
+
+        _uiState.update { it.copy(isContactMigrating = true, contactMigrationError = null) }
+        viewModelScope.launch {
+            val result = accountRepository.verifyPinForContactMigration(context, pin)
+            _uiState.update { it.copy(isContactMigrating = false) }
+            when (result) {
+                is NetworkResult.Success -> {
+                    _uiState.update {
+                        it.copy(
+                            contactMigrationStep = ContactMigrationStep.NEW_NUMBER_INPUT,
+                            contactMigrationPermitToken = result.data.permitToken,
+                            tempMigrationPinInput = "",
+                            contactMigrationError = null
+                        )
+                    }
+                }
+                is NetworkResult.Failure -> {
+                    _uiState.update {
+                        it.copy(
+                            contactMigrationError = extractCleanError(
+                                result.message,
+                                "Identity verification failed. Check your Sovereign PIN."
+                            )
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -251,7 +331,7 @@ class ProfileViewModel(
         if (_uiState.value.isContactMigrating) return
         _uiState.update {
             it.copy(
-                contactMigrationOtpSent = false,
+                contactMigrationStep = ContactMigrationStep.NEW_NUMBER_INPUT,
                 tempContactOtpInput = "",
                 contactMigrationError = null
             )
@@ -259,17 +339,29 @@ class ProfileViewModel(
     }
 
     fun sendContactMigrationOtp(context: Context) {
-        val raw = _uiState.value.tempNewContactInput.trim()
+        val state = _uiState.value
+        val permit = state.contactMigrationPermitToken?.takeIf { it.isNotBlank() }
+        if (permit == null) {
+            _uiState.update {
+                it.copy(
+                    contactMigrationStep = ContactMigrationStep.PIN_VERIFY,
+                    contactMigrationError = "Verify your Sovereign PIN before entering a new mobile number."
+                )
+            }
+            return
+        }
+
+        val raw = state.tempNewContactInput.trim()
         val validationError = validateContactInput(raw)
         if (validationError != null) {
             _uiState.update { it.copy(contactMigrationError = validationError) }
             return
         }
 
-        if (_uiState.value.isDemoMode) {
+        if (state.isDemoMode) {
             _uiState.update {
                 it.copy(
-                    contactMigrationOtpSent = true,
+                    contactMigrationStep = ContactMigrationStep.OTP_VERIFY,
                     contactMigrationChallengeId = "demo-contact-migration-challenge",
                     contactMigrationMaskedTarget = maskPreviewContact(raw),
                     contactMigrationError = null,
@@ -281,12 +373,12 @@ class ProfileViewModel(
 
         _uiState.update { it.copy(isContactMigrating = true, contactMigrationError = null) }
         viewModelScope.launch {
-            val result = accountRepository.sendContactMigrationOtp(context, raw)
+            val result = accountRepository.sendContactMigrationOtp(context, raw, permit)
             _uiState.update { it.copy(isContactMigrating = false) }
             result.onSuccess { response ->
                 _uiState.update {
                     it.copy(
-                        contactMigrationOtpSent = true,
+                        contactMigrationStep = ContactMigrationStep.OTP_VERIFY,
                         contactMigrationChallengeId = response.challengeId,
                         contactMigrationMaskedTarget = response.maskedContact,
                         contactMigrationError = null
@@ -297,7 +389,7 @@ class ProfileViewModel(
                     it.copy(
                         contactMigrationError = extractCleanError(
                             err.message,
-                            "Unable to dispatch verification code to this contact."
+                            "Unable to send verification SMS to this number."
                         )
                     )
                 }
@@ -305,8 +397,80 @@ class ProfileViewModel(
         }
     }
 
+    fun verifyContactMigrationViaSna(context: Context) {
+        val state = _uiState.value
+        val permit = state.contactMigrationPermitToken?.takeIf { it.isNotBlank() }
+        if (permit == null) {
+            _uiState.update {
+                it.copy(
+                    contactMigrationStep = ContactMigrationStep.PIN_VERIFY,
+                    contactMigrationError = "Verify your Sovereign PIN first."
+                )
+            }
+            return
+        }
+
+        val raw = state.tempNewContactInput.trim()
+        val validationError = validateContactInput(raw)
+        if (validationError != null) {
+            _uiState.update { it.copy(contactMigrationError = validationError) }
+            return
+        }
+
+        if (state.isDemoMode) {
+            val masked = maskPreviewContact(raw)
+            SessionManager.getInstance(context).savePrimaryContact(masked)
+            _uiState.update {
+                it.copy(
+                    contactNumber = masked,
+                    contactType = "PHONE",
+                    showContactMigrationSheet = false,
+                    contactMigrationStep = ContactMigrationStep.PIN_VERIFY,
+                    feedbackMessage = "Mobile number updated & SIM bound"
+                )
+            }
+            return
+        }
+
+        _uiState.update { it.copy(isContactMigrating = true, contactMigrationError = null) }
+        viewModelScope.launch {
+            val snaRes = accountRepository.verifyPhoneViaSnaForContactMigration(context, raw, permit)
+            val verificationToken = snaRes.getOrElse { err ->
+                _uiState.update {
+                    it.copy(
+                        isContactMigrating = false,
+                        contactMigrationError = extractCleanError(
+                            err.message,
+                            "Carrier cellular check failed. Use the 6-digit SMS code instead."
+                        )
+                    )
+                }
+                return@launch
+            }.registrationToken
+
+            val result = accountRepository.migrateContact(
+                context = context,
+                verificationToken = verificationToken,
+                permitToken = permit,
+                newNormalizedPhoneHint = raw
+            )
+            _uiState.update { it.copy(isContactMigrating = false) }
+            handleMigrationCompletion(raw, result)
+        }
+    }
+
     fun confirmContactMigration(context: Context) {
         val state = _uiState.value
+        val permit = state.contactMigrationPermitToken?.takeIf { it.isNotBlank() }
+        if (permit == null) {
+            _uiState.update {
+                it.copy(
+                    contactMigrationStep = ContactMigrationStep.PIN_VERIFY,
+                    contactMigrationError = "Verify your Sovereign PIN first."
+                )
+            }
+            return
+        }
         val otp = state.tempContactOtpInput.trim()
         if (otp.length != 6) {
             _uiState.update { it.copy(contactMigrationError = "Enter all 6 digits of the verification code.") }
@@ -319,15 +483,14 @@ class ProfileViewModel(
                 return
             }
             val masked = maskPreviewContact(state.tempNewContactInput.trim())
-            val type = if (state.tempNewContactInput.contains("@")) "EMAIL" else "PHONE"
             SessionManager.getInstance(context).savePrimaryContact(masked)
             _uiState.update {
                 it.copy(
                     contactNumber = masked,
-                    contactType = type,
+                    contactType = "PHONE",
                     showContactMigrationSheet = false,
-                    contactMigrationOtpSent = false,
-                    feedbackMessage = "Primary contact updated"
+                    contactMigrationStep = ContactMigrationStep.PIN_VERIFY,
+                    feedbackMessage = "Mobile number updated & SIM bound"
                 )
             }
             return
@@ -335,36 +498,48 @@ class ProfileViewModel(
 
         _uiState.update { it.copy(isContactMigrating = true, contactMigrationError = null) }
         viewModelScope.launch {
+            val raw = state.tempNewContactInput.trim()
             val result = accountRepository.verifyAndMigrateContact(
                 context = context,
                 challengeId = state.contactMigrationChallengeId,
                 otp = otp,
-                newContact = state.tempNewContactInput.trim()
+                newContact = raw,
+                permitToken = permit
             )
             _uiState.update { it.copy(isContactMigrating = false) }
-            when (result) {
-                is NetworkResult.Success -> {
-                    val fresh = result.data
-                    _uiState.update {
-                        it.copy(
-                            contactNumber = fresh.maskedContact?.takeIf { c -> c.isNotBlank() }
-                                ?: maskPreviewContact(state.tempNewContactInput.trim()),
-                            contactType = fresh.contactType ?: it.contactType,
-                            showContactMigrationSheet = false,
-                            contactMigrationOtpSent = false,
-                            feedbackMessage = "Primary contact updated"
-                        )
-                    }
+            handleMigrationCompletion(raw, result)
+        }
+    }
+
+    private fun handleMigrationCompletion(rawInput: String, result: NetworkResult<app.platform.client.core.network.api.UserProfileResponse>) {
+        when (result) {
+            is NetworkResult.Success -> {
+                val fresh = result.data
+                val feedback = when (fresh.simBindingAction) {
+                    "AUTO_BOUND" -> "Mobile number updated & new SIM bound"
+                    "AWAITING_NEW_SIM" -> "Mobile number updated — insert your new SIM to sign in"
+                    else -> "Mobile number updated"
                 }
-                is NetworkResult.Failure -> {
-                    _uiState.update {
-                        it.copy(
-                            contactMigrationError = extractCleanError(
-                                result.message,
-                                "Verification or contact migration failed. Please try again."
-                            )
+                _uiState.update {
+                    it.copy(
+                        contactNumber = fresh.maskedContact?.takeIf { c -> c.isNotBlank() }
+                            ?: maskPreviewContact(rawInput),
+                        contactType = fresh.contactType ?: "PHONE",
+                        showContactMigrationSheet = false,
+                        contactMigrationStep = ContactMigrationStep.PIN_VERIFY,
+                        contactMigrationPermitToken = null,
+                        feedbackMessage = feedback
+                    )
+                }
+            }
+            is NetworkResult.Failure -> {
+                _uiState.update {
+                    it.copy(
+                        contactMigrationError = extractCleanError(
+                            result.message,
+                            "Verification or mobile number update failed. Please try again."
                         )
-                    }
+                    )
                 }
             }
         }
@@ -887,16 +1062,13 @@ class ProfileViewModel(
     }
 
     private fun validateContactInput(input: String): String? {
-        if (input.isBlank()) return "Enter your new mobile number or email address."
-        return if (input.contains("@")) {
-            if (!emailRegex.matches(input)) "Enter a valid email address (e.g. name@example.com)." else null
-        } else {
-            val digits = input.filter { it.isDigit() }
-            when {
-                digits.length < 10 -> "Enter a valid 10-digit mobile number (with or without country code)."
-                digits.length > 15 -> "Mobile number cannot exceed 15 digits."
-                else -> null
-            }
+        if (input.isBlank()) return "Enter your new mobile phone number."
+        if (input.contains("@")) return "Primary number change supports mobile phone numbers only."
+        val digits = input.filter { it.isDigit() }
+        return when {
+            digits.length < 10 -> "Enter a valid 10-digit mobile number (with or without country code)."
+            digits.length > 15 -> "Mobile number cannot exceed 15 digits."
+            else -> null
         }
     }
 

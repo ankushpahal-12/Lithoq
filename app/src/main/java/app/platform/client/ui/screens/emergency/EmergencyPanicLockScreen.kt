@@ -4,35 +4,33 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Phone
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontFamily
@@ -41,26 +39,19 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import app.platform.client.ui.screens.login.BottomDialogModal
+import app.platform.client.ui.screens.settings.components.SettingsBottomSheet
 import app.platform.client.ui.theme.LithoqMetrics
 import app.platform.client.ui.theme.LithoqMotion
 import app.platform.client.ui.theme.responsiveMaxWidth
 
 /**
- * LITHOQ Unauthenticated Emergency Panic Lock Screen.
- *
- * Features:
- * - Clean edge-to-edge sticky top strip with Back button and title.
- * - Minimalist Light Theme elevated card for manual credential verification
- *   (Sovereign Account ID, Username, 8-digit PIN).
- * - Fixed-height animated toggle card for optional all-device hardware zeroization
- *   (no layout jumping or width overflow when toggled ON/OFF).
- * - Bottom-to-Up Dialog Box system for all validation errors, warnings, and
- *   progressive execution states ("Locking account..." / "Removing...").
+ * Unauthenticated Emergency Account Lockout Screen.
+ * Lets users freeze a lost/stolen account using Phone Number (or Account ID) + 8-digit Vault PIN.
  */
 @Composable
 fun EmergencyPanicLockScreen(
@@ -89,754 +80,453 @@ fun EmergencyPanicLockScreen(
         val focusManager = LocalFocusManager.current
         val metrics = LithoqMetrics
 
-        // Light Theme Palette
-        val bgCream = Color(0xFFF8FAFC)
-        val cardWhite = Color(0xFFFFFFFF)
-        val fieldBg = Color(0xFFFAFAFA)
+        val bgScreen = Color.White
+        val surfaceMuted = Color(0xFFF4F6F8)
+        val borderLight = Color(0xFFE2E8F0)
         val primaryTeal = Color(0xFF1E758C)
         val textPrimary = Color(0xFF0F172A)
         val textSecondary = Color(0xFF64748B)
         val textMuted = Color(0xFF94A3B8)
-        val borderLight = Color(0xFFE2E8F0)
-        val crimsonRed = Color(0xFFDC2626)
-        val crimsonDark = Color(0xFFB91C1C)
-        val crimsonBg = Color(0xFFFEF2F2)
-        val crimsonBorder = Color(0xFFFCA5A5)
-        val amberWarning = Color(0xFFD97706)
-        val amberBg = Color(0xFFFFFBEB)
-        val amberBorder = Color(0xFFFDE68A)
-        val emeraldActive = Color(0xFF10B981)
-        val emeraldBg = Color(0xFFECFDF5)
-        val emeraldBorder = Color(0xFFA7F3D0)
+        val dangerRed = Color(0xFFDC2626)
+        val dangerDark = Color(0xFFB91C1C)
+        val dangerSoft = Color(0xFFFEF2F2)
+        val dangerBorder = Color(0xFFFCA5A5)
+        val emeraldAccent = Color(0xFF059669)
+        val emeraldSoft = Color(0xFFECFDF5)
+        val amberAccent = Color(0xFFD97706)
+        val amberSoft = Color(0xFFFFFBEB)
 
-        // Smooth transitions for toggle card and action button
-        val toggleCardBg by animateColorAsState(
-            targetValue = if (uiState.wipeAllDevices) crimsonBg else cardWhite,
-            animationSpec = tween(220),
-            label = "toggleBg"
+        val toggleBg by animateColorAsState(
+            targetValue = if (uiState.wipeAllDevices) dangerSoft else surfaceMuted,
+            animationSpec = tween(200),
+            label = "wipeToggleBg"
         )
-        val toggleCardBorder by animateColorAsState(
-            targetValue = if (uiState.wipeAllDevices) crimsonBorder else borderLight,
-            animationSpec = tween(220),
-            label = "toggleBorder"
+        val toggleBorder by animateColorAsState(
+            targetValue = if (uiState.wipeAllDevices) dangerBorder else borderLight,
+            animationSpec = tween(200),
+            label = "wipeToggleBorder"
         )
-        val toggleIconBg by animateColorAsState(
-            targetValue = if (uiState.wipeAllDevices) Color(0xFFFEE2E2) else Color(0xFFF1F5F9),
-            animationSpec = tween(220),
-            label = "toggleIconBg"
+        val buttonColor by animateColorAsState(
+            targetValue = if (uiState.wipeAllDevices) dangerDark else dangerRed,
+            animationSpec = tween(200),
+            label = "lockButtonColor"
         )
-        val actionBtnColor by animateColorAsState(
-            targetValue = if (uiState.wipeAllDevices) crimsonDark else crimsonRed,
-            animationSpec = tween(220),
-            label = "actionBtnColor"
+
+        val textFieldColors = OutlinedTextFieldDefaults.colors(
+            focusedBorderColor = primaryTeal,
+            unfocusedBorderColor = borderLight,
+            focusedContainerColor = surfaceMuted,
+            unfocusedContainerColor = surfaceMuted,
+            focusedTextColor = textPrimary,
+            unfocusedTextColor = textPrimary,
+            cursorColor = primaryTeal
         )
 
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(bgCream)
+                .background(bgScreen)
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
-
-                // ── 1. CLEAN STICKY TOP STRIP (Zero border radius) ──
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RectangleShape,
-                    color = cardWhite,
-                    shadowElevation = 2.dp
+                // Minimal Flat Top Bar
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .statusBarsPadding()
+                        .heightIn(min = 54.dp)
+                        .padding(horizontal = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .statusBarsPadding()
-                                .heightIn(min = 56.dp)
-                                .padding(horizontal = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            IconButton(onClick = {
-                                focusManager.clearFocus()
-                                onBackClick()
-                            }) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                                    contentDescription = "Back to Welcome Screen",
-                                    tint = textPrimary
-                                )
-                            }
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(
-                                text = "Emergency Lockout",
-                                color = textPrimary,
-                                fontSize = 18.5.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                letterSpacing = (-0.3).sp
-                            )
-                        }
-                        HorizontalDivider(thickness = 1.dp, color = borderLight)
+                    IconButton(onClick = {
+                        focusManager.clearFocus()
+                        onBackClick()
+                    }) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Back",
+                            tint = textPrimary
+                        )
                     }
+
+                    Text(
+                        text = "Emergency",
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = dangerRed,
+                        modifier = Modifier.padding(end = 10.dp)
+                    )
                 }
 
-                // ── 2. SCROLLABLE FORM CONTENT ──
+                // Cardless Scroll Body
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
                         .imePadding()
                         .navigationBarsPadding()
                         .verticalScroll(rememberScrollState())
-                        .padding(horizontal = metrics.formPaddingH, vertical = metrics.sectionSpacing),
+                        .padding(horizontal = metrics.formPaddingH, vertical = 18.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    Column(
-                        modifier = Modifier.responsiveMaxWidth(metrics.maxFormWidth),
-                        verticalArrangement = Arrangement.spacedBy(16.dp)
-                    ) {
-                    // Minimal concise helper subtitle
-                    Text(
-                        text = "Enter your account credentials to immediately freeze logins and sign out all active devices.",
-                        color = textSecondary,
-                        fontSize = 13.5.sp,
-                        lineHeight = 19.sp
-                    )
+                    Column(modifier = Modifier.responsiveMaxWidth(metrics.maxFormWidth)) {
+                        Text(
+                            text = "Lock a lost account",
+                            fontSize = metrics.displaySp(25f),
+                            fontWeight = FontWeight.Bold,
+                            color = textPrimary
+                        )
 
-                    // Elevated White Form Card
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .shadow(elevation = 3.dp, shape = RoundedCornerShape(20.dp)),
-                        shape = RoundedCornerShape(20.dp),
-                        color = cardWhite,
-                        border = BorderStroke(1.dp, borderLight)
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(18.dp),
-                            verticalArrangement = Arrangement.spacedBy(16.dp)
-                        ) {
-                            // 1. Sovereign Account ID Input
-                            Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                                Text(
-                                    text = "SOVEREIGN ACCOUNT ID",
-                                    color = textSecondary,
-                                    fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    letterSpacing = 0.8.sp
-                                )
-                                OutlinedTextField(
-                                    value = uiState.accountId,
-                                    onValueChange = { viewModel.onAccountIdChange(it) },
-                                    modifier = Modifier.fillMaxWidth(),
-                                    placeholder = {
-                                        Text(
-                                            text = "AC-XXXX-XXXX-XXXX",
-                                            color = textMuted,
-                                            fontSize = 14.sp
-                                        )
-                                    },
-                                    leadingIcon = {
-                                        Icon(
-                                            imageVector = Icons.Default.Key,
-                                            contentDescription = null,
-                                            tint = primaryTeal,
-                                            modifier = Modifier.size(19.dp)
-                                        )
-                                    },
-                                    trailingIcon = if (uiState.accountId.isNotEmpty()) {
-                                        {
-                                            IconButton(onClick = { viewModel.onAccountIdChange("") }) {
-                                                Icon(
-                                                    imageVector = Icons.Default.Close,
-                                                    contentDescription = "Clear Account ID",
-                                                    tint = textMuted,
-                                                    modifier = Modifier.size(18.dp)
-                                                )
-                                            }
-                                        }
-                                    } else null,
-                                    singleLine = true,
-                                    textStyle = LocalTextStyle.current.copy(
-                                        fontFamily = FontFamily.Monospace,
-                                        fontSize = 14.5.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = textPrimary
-                                    ),
-                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
-                                    shape = RoundedCornerShape(14.dp),
-                                    colors = OutlinedTextFieldDefaults.colors(
-                                        focusedContainerColor = fieldBg,
-                                        unfocusedContainerColor = fieldBg,
-                                        focusedBorderColor = primaryTeal,
-                                        unfocusedBorderColor = borderLight,
-                                        focusedTextColor = textPrimary,
-                                        unfocusedTextColor = textPrimary,
-                                        cursorColor = primaryTeal
-                                    )
-                                )
-                            }
+                        Spacer(modifier = Modifier.height(6.dp))
 
-                            // 2. Registered Username Input
-                            Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                                Text(
-                                    text = "REGISTERED USERNAME",
-                                    color = textSecondary,
-                                    fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    letterSpacing = 0.8.sp
-                                )
-                                OutlinedTextField(
-                                    value = uiState.username,
-                                    onValueChange = { viewModel.onUsernameChange(it) },
-                                    modifier = Modifier.fillMaxWidth(),
-                                    placeholder = {
-                                        Text(
-                                            text = "@username",
-                                            color = textMuted,
-                                            fontSize = 14.sp
-                                        )
-                                    },
-                                    leadingIcon = {
-                                        Icon(
-                                            imageVector = Icons.Default.Person,
-                                            contentDescription = null,
-                                            tint = primaryTeal,
-                                            modifier = Modifier.size(19.dp)
-                                        )
-                                    },
-                                    singleLine = true,
-                                    textStyle = LocalTextStyle.current.copy(
-                                        fontSize = 14.5.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        color = textPrimary
-                                    ),
-                                    keyboardOptions = KeyboardOptions(
-                                        keyboardType = KeyboardType.Ascii,
-                                        imeAction = ImeAction.Next
-                                    ),
-                                    shape = RoundedCornerShape(14.dp),
-                                    colors = OutlinedTextFieldDefaults.colors(
-                                        focusedContainerColor = fieldBg,
-                                        unfocusedContainerColor = fieldBg,
-                                        focusedBorderColor = primaryTeal,
-                                        unfocusedBorderColor = borderLight,
-                                        focusedTextColor = textPrimary,
-                                        unfocusedTextColor = textPrimary,
-                                        cursorColor = primaryTeal
-                                    )
-                                )
-                            }
+                        Text(
+                            text = "Freeze sign-ins immediately and end active sessions across all your devices.",
+                            fontSize = 14.sp,
+                            color = textSecondary,
+                            lineHeight = 20.sp
+                        )
 
-                            // 3. 8-digit Sovereign PIN Input
-                            Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = "8-DIGIT SOVEREIGN PIN",
-                                        color = textSecondary,
-                                        fontSize = 11.5.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        letterSpacing = 0.8.sp
-                                    )
-                                    Text(
-                                        text = "${uiState.pin.length}/8",
-                                        color = if (uiState.pin.length == 8) emeraldActive else textMuted,
-                                        fontSize = 11.5.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        fontFamily = FontFamily.Monospace
-                                    )
-                                }
-                                OutlinedTextField(
-                                    value = uiState.pin,
-                                    onValueChange = { viewModel.onPinChange(it) },
-                                    modifier = Modifier.fillMaxWidth(),
-                                    placeholder = {
-                                        Text(
-                                            text = "Enter 8-digit PIN",
-                                            color = textMuted,
-                                            fontSize = 14.sp
-                                        )
-                                    },
-                                    leadingIcon = {
-                                        Icon(
-                                            imageVector = Icons.Default.Lock,
-                                            contentDescription = null,
-                                            tint = primaryTeal,
-                                            modifier = Modifier.size(19.dp)
-                                        )
-                                    },
-                                    singleLine = true,
-                                    visualTransformation = if (uiState.isPinVisible) VisualTransformation.None else PasswordVisualTransformation(),
-                                    keyboardOptions = KeyboardOptions(
-                                        keyboardType = KeyboardType.NumberPassword,
-                                        imeAction = ImeAction.Done
-                                    ),
-                                    keyboardActions = KeyboardActions(
-                                        onDone = { focusManager.clearFocus() }
-                                    ),
-                                    trailingIcon = {
-                                        IconButton(onClick = { viewModel.togglePinVisibility() }) {
-                                            Icon(
-                                                imageVector = if (uiState.isPinVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                                contentDescription = if (uiState.isPinVisible) "Hide PIN" else "Show PIN",
-                                                tint = textSecondary,
-                                                modifier = Modifier.size(20.dp)
-                                            )
-                                        }
-                                    },
-                                    textStyle = LocalTextStyle.current.copy(
-                                        fontFamily = FontFamily.Monospace,
-                                        fontSize = 15.5.sp,
-                                        letterSpacing = if (uiState.pin.isNotEmpty() && !uiState.isPinVisible) 4.sp else 0.5.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = textPrimary
-                                    ),
-                                    shape = RoundedCornerShape(14.dp),
-                                    colors = OutlinedTextFieldDefaults.colors(
-                                        focusedContainerColor = fieldBg,
-                                        unfocusedContainerColor = fieldBg,
-                                        focusedBorderColor = primaryTeal,
-                                        unfocusedBorderColor = borderLight,
-                                        focusedTextColor = textPrimary,
-                                        unfocusedTextColor = textPrimary,
-                                        cursorColor = primaryTeal
-                                    )
-                                )
-                            }
-                        }
-                    }
+                        Spacer(modifier = Modifier.height(26.dp))
 
-                    // Compact Fixed-Height Wipe Toggle Card (Zero length/width jump when toggled)
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(18.dp))
-                            .clickable { viewModel.toggleWipeAllDevices() },
-                        shape = RoundedCornerShape(18.dp),
-                        color = toggleCardBg,
-                        border = BorderStroke(1.2.dp, toggleCardBorder)
-                    ) {
+                        // 1. Registered Phone Number OR Account ID
                         Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Box(
+                            Text(
+                                text = if (uiState.isAccountIdMode) "Account ID" else "Phone number",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = textPrimary
+                            )
+                            Text(
+                                text = if (uiState.isAccountIdMode) "Use phone number" else "Use Account ID",
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = primaryTeal,
                                 modifier = Modifier
-                                    .size(38.dp)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(toggleIconBg),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = if (uiState.wipeAllDevices) Icons.Default.DeleteForever else Icons.Default.DeleteOutline,
-                                    contentDescription = null,
-                                    tint = if (uiState.wipeAllDevices) crimsonRed else textSecondary,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { viewModel.toggleIdentifierMode() }
+                                    .padding(horizontal = 4.dp, vertical = 2.dp)
+                            )
+                        }
 
-                            Spacer(modifier = Modifier.width(12.dp))
+                        Spacer(modifier = Modifier.height(8.dp))
 
-                            Column(modifier = Modifier.weight(1f)) {
+                        OutlinedTextField(
+                            value = uiState.identifier,
+                            onValueChange = { viewModel.onIdentifierChange(it) },
+                            modifier = Modifier.fillMaxWidth(),
+                            placeholder = {
                                 Text(
-                                    text = "Wipe data on all devices",
-                                    color = if (uiState.wipeAllDevices) crimsonRed else textPrimary,
+                                    text = if (uiState.isAccountIdMode) "AC-XXXX-XXXX-XXXX" else "+91 98765 43210",
+                                    color = textMuted,
                                     fontSize = 14.sp,
-                                    fontWeight = FontWeight.Bold,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
-                                Spacer(modifier = Modifier.height(2.dp))
-                                Text(
-                                    text = if (uiState.wipeAllDevices) {
-                                        "Erase local chats & keys on all devices when online."
-                                    } else {
-                                        "Freeze logins & sessions. Local data remains safe."
-                                    },
-                                    color = textSecondary,
-                                    fontSize = 12.sp,
-                                    lineHeight = 16.sp,
-                                    minLines = 2,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = if (uiState.isAccountIdMode) Icons.Default.Key else Icons.Default.Phone,
+                                    contentDescription = null,
+                                    tint = if (uiState.identifier.isNotBlank()) primaryTeal else textMuted,
+                                    modifier = Modifier.size(19.dp)
                                 )
-                            }
-
-                            Spacer(modifier = Modifier.width(12.dp))
-
-                            Switch(
-                                checked = uiState.wipeAllDevices,
-                                onCheckedChange = { viewModel.toggleWipeAllDevices() },
-                                colors = SwitchDefaults.colors(
-                                    checkedThumbColor = Color.White,
-                                    checkedTrackColor = crimsonRed,
-                                    uncheckedThumbColor = Color.White,
-                                    uncheckedTrackColor = Color(0xFFCBD5E1),
-                                    uncheckedBorderColor = Color.Transparent
-                                )
+                            },
+                            trailingIcon = if (uiState.identifier.isNotEmpty()) {
+                                {
+                                    IconButton(onClick = { viewModel.onIdentifierChange("") }) {
+                                        Icon(
+                                            imageVector = Icons.Default.Close,
+                                            contentDescription = "Clear",
+                                            tint = textMuted,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                            } else null,
+                            textStyle = LocalTextStyle.current.copy(
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Medium,
+                                fontFamily = if (uiState.isAccountIdMode) FontFamily.Monospace else FontFamily.Default,
+                                color = textPrimary
+                            ),
+                            shape = RoundedCornerShape(14.dp),
+                            colors = textFieldColors,
+                            singleLine = true,
+                            maxLines = 1,
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = if (uiState.isAccountIdMode) KeyboardType.Ascii else KeyboardType.Phone,
+                                imeAction = ImeAction.Next
                             )
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(4.dp))
-
-                    // Primary Red Submit Button
-                    Button(
-                        onClick = {
-                            focusManager.clearFocus()
-                            viewModel.validateAndShowConfirmation()
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = metrics.buttonMinHeight),
-                        colors = ButtonDefaults.buttonColors(containerColor = actionBtnColor),
-                        shape = RoundedCornerShape(26.dp),
-                        elevation = ButtonDefaults.buttonElevation(defaultElevation = 3.dp)
-                    ) {
-                        Icon(
-                            imageVector = if (uiState.wipeAllDevices) Icons.Default.DeleteForever else Icons.Default.Lock,
-                            contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(18.dp)
                         )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = if (uiState.wipeAllDevices) "Lock & Wipe All Devices" else "Lock Account",
-                            color = Color.White,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.ExtraBold
-                        )
-                    }
 
-                    // Tokenized Email Security Link Handler (GET /api/v1/auth/emergency-revoke & GET /api/v1/auth/panic-lock)
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(18.dp),
-                        color = cardWhite,
-                        border = BorderStroke(1.dp, borderLight)
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        Spacer(modifier = Modifier.height(18.dp))
+
+                        // 2. 8-Digit Vault PIN
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "ONE-CLICK EMAIL SECURITY LINK / TOKEN",
-                                color = textSecondary,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                letterSpacing = 0.7.sp
+                                text = "8-digit Vault PIN",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = textPrimary
                             )
-                            OutlinedTextField(
-                                value = uiState.securityLinkInput,
-                                onValueChange = { viewModel.onSecurityLinkChange(it) },
-                                modifier = Modifier.fillMaxWidth(),
-                                placeholder = {
-                                    Text(
-                                        text = "Paste /emergency-revoke?token=... or /panic-lock?token=...",
-                                        color = textMuted,
-                                        fontSize = 12.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
+                            Text(
+                                text = "${uiState.pin.length}/8",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                fontFamily = FontFamily.Monospace,
+                                color = if (uiState.pin.length == 8) emeraldAccent else textMuted
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        OutlinedTextField(
+                            value = uiState.pin,
+                            onValueChange = { viewModel.onPinChange(it) },
+                            modifier = Modifier.fillMaxWidth(),
+                            placeholder = {
+                                Text(
+                                    text = "Enter 8-digit PIN",
+                                    color = textMuted,
+                                    fontSize = 14.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Default.Lock,
+                                    contentDescription = null,
+                                    tint = if (uiState.pin.isNotEmpty()) primaryTeal else textMuted,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                            },
+                            trailingIcon = {
+                                IconButton(onClick = { viewModel.togglePinVisibility() }) {
+                                    Icon(
+                                        imageVector = if (uiState.isPinVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                        contentDescription = if (uiState.isPinVisible) "Hide PIN" else "Show PIN",
+                                        tint = textSecondary,
+                                        modifier = Modifier.size(19.dp)
                                     )
-                                },
-                                singleLine = true,
-                                shape = RoundedCornerShape(12.dp)
-                            )
+                                }
+                            },
+                            singleLine = true,
+                            visualTransformation = if (uiState.isPinVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.NumberPassword,
+                                imeAction = ImeAction.Done
+                            ),
+                            keyboardActions = KeyboardActions(
+                                onDone = {
+                                    focusManager.clearFocus()
+                                    viewModel.validateAndShowConfirmation()
+                                }
+                            ),
+                            textStyle = LocalTextStyle.current.copy(
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                letterSpacing = if (uiState.pin.isNotEmpty() && !uiState.isPinVisible) 3.sp else 0.5.sp,
+                                color = textPrimary
+                            ),
+                            shape = RoundedCornerShape(14.dp),
+                            colors = textFieldColors
+                        )
+
+                        Spacer(modifier = Modifier.height(18.dp))
+
+                        // 3. Flat Remote Erase Toggle Row
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable { viewModel.toggleWipeAllDevices() },
+                            shape = RoundedCornerShape(14.dp),
+                            color = toggleBg,
+                            border = BorderStroke(1.dp, toggleBorder)
+                        ) {
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                OutlinedButton(
-                                    onClick = {
-                                        focusManager.clearFocus()
-                                        viewModel.executeEmergencyTokenLink(context, isPanicLock = false)
-                                    },
-                                    enabled = uiState.securityLinkInput.isNotBlank() && !uiState.isLoading,
-                                    modifier = Modifier.weight(1f),
-                                    shape = RoundedCornerShape(12.dp),
-                                    border = BorderStroke(1.dp, borderLight)
-                                ) {
-                                    Text("Revoke Session", color = primaryTeal, fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
+                                Icon(
+                                    imageVector = Icons.Default.DeleteOutline,
+                                    contentDescription = null,
+                                    tint = if (uiState.wipeAllDevices) dangerRed else textSecondary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Erase data on signed-out devices",
+                                        fontSize = 13.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (uiState.wipeAllDevices) dangerRed else textPrimary
+                                    )
+                                    Spacer(modifier = Modifier.height(2.dp))
+                                    Text(
+                                        text = if (uiState.wipeAllDevices) {
+                                            "Chats and local keys will erase on all devices when online."
+                                        } else {
+                                            "Freeze logins only. Local chats stay intact."
+                                        },
+                                        fontSize = 12.sp,
+                                        color = textSecondary,
+                                        lineHeight = 16.sp
+                                    )
                                 }
-                                OutlinedButton(
-                                    onClick = {
-                                        focusManager.clearFocus()
-                                        viewModel.executeEmergencyTokenLink(context, isPanicLock = true)
-                                    },
-                                    enabled = uiState.securityLinkInput.isNotBlank() && !uiState.isLoading,
-                                    modifier = Modifier.weight(1f),
-                                    shape = RoundedCornerShape(12.dp),
-                                    border = BorderStroke(1.dp, crimsonBorder)
-                                ) {
-                                    Text("Panic Lock", color = crimsonRed, fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
-                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Switch(
+                                    checked = uiState.wipeAllDevices,
+                                    onCheckedChange = { viewModel.toggleWipeAllDevices() },
+                                    colors = SwitchDefaults.colors(
+                                        checkedThumbColor = Color.White,
+                                        checkedTrackColor = dangerRed,
+                                        uncheckedThumbColor = Color.White,
+                                        uncheckedTrackColor = Color(0xFFCBD5E1),
+                                        uncheckedBorderColor = Color.Transparent
+                                    )
+                                )
                             }
                         }
-                    }
+
+                        Spacer(modifier = Modifier.height(24.dp))
+
+                        // 4. Primary Solid Action Button
+                        Button(
+                            onClick = {
+                                focusManager.clearFocus()
+                                viewModel.validateAndShowConfirmation()
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = metrics.buttonMinHeight),
+                            shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = buttonColor,
+                                contentColor = Color.White
+                            )
+                        ) {
+                            Text(
+                                text = if (uiState.wipeAllDevices) "Lock & Erase All Devices" else "Lock Account",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
                     }
                 }
             }
 
-            // =========================================================================
-            // 3. BOTTOM TO UP DIALOG BOX (SLIDES FROM BOTTOM UPWARDS FOR ALL DIALOGS)
-            // =========================================================================
-            val dialog = uiState.activeBottomDialog
-            if (dialog != null) {
-                // Dimmed Backdrop Scrim
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(Color.Black.copy(alpha = 0.62f))
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null
-                        ) {
-                            if (!uiState.isLoading) viewModel.dismissBottomDialog()
-                        }
+            // Shared Modal Handling (Processing / Error / Destructive Confirm / Success)
+            if (uiState.isLoading) {
+                BottomDialogModal(
+                    isOpen = true,
+                    onDismiss = {},
+                    title = if (uiState.wipeAllDevices) "Locking & queuing wipe" else "Locking account",
+                    description = "Ending active sessions across all devices...",
+                    isProcessing = true,
+                    showOutsideCloseButton = false
                 )
-
-                // Slide Up Container from Bottom
-                AnimatedVisibility(
-                    visible = true,
-                    enter = LithoqMotion.bottomSheetEnter(),
-                    exit = LithoqMotion.bottomSheetExit(),
-                    modifier = Modifier.align(Alignment.BottomCenter)
-                ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        modifier = Modifier.responsiveMaxWidth(metrics.maxSheetWidth)
-                    ) {
-                        // Floating Outside Circular Close 'X' Button on top of sheet
-                        if (dialog !is BottomDialogType.Success && !uiState.isLoading) {
-                            Box(
-                                modifier = Modifier
-                                    .padding(bottom = 12.dp)
-                                    .size(44.dp)
-                                    .shadow(8.dp, CircleShape)
-                                    .clip(CircleShape)
-                                    .background(cardWhite)
-                                    .clickable { viewModel.dismissBottomDialog() },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Close,
-                                    contentDescription = "Close",
-                                    tint = textPrimary,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
-                        }
-
-                        // Bottom Sheet Card
-                        Surface(
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp),
-                            color = cardWhite,
-                            shadowElevation = 16.dp
+            } else {
+                when (val dialog = uiState.activeBottomDialog) {
+                    is BottomDialogType.Warning -> {
+                        SettingsBottomSheet(
+                            isOpen = true,
+                            onDismiss = { viewModel.dismissBottomDialog() },
+                            title = dialog.title,
+                            subtitle = "Emergency verification passed",
+                            icon = Icons.Default.WarningAmber,
+                            iconTint = amberAccent,
+                            iconBgColor = amberSoft
                         ) {
-                            Column(
+                            Text(
+                                text = dialog.message,
+                                fontSize = 13.5.sp,
+                                color = textSecondary,
+                                lineHeight = 20.sp
+                            )
+                            Spacer(modifier = Modifier.height(14.dp))
+                            Button(
+                                onClick = { viewModel.confirmLockout(context) },
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .navigationBarsPadding()
-                                    .imePadding()
-                                    .verticalScroll(rememberScrollState())
-                                    .padding(horizontal = metrics.modalPaddingH, vertical = 20.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally
+                                    .heightIn(min = metrics.buttonMinHeight),
+                                shape = RoundedCornerShape(14.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = dangerRed,
+                                    contentColor = Color.White
+                                )
                             ) {
-                                // Top Drag Handle
-                                Box(
-                                    modifier = Modifier
-                                        .width(44.dp)
-                                        .height(5.dp)
-                                        .clip(RoundedCornerShape(3.dp))
-                                        .background(Color(0xFFCBD5E1))
-                                )
-
-                                Spacer(modifier = Modifier.height(18.dp))
-
-                                // Icon Wrap
-                                when (dialog) {
-                                    is BottomDialogType.Error -> {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(60.dp)
-                                                .clip(RoundedCornerShape(20.dp))
-                                                .background(crimsonBg)
-                                                .border(1.dp, crimsonBorder, RoundedCornerShape(20.dp)),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Default.ErrorOutline,
-                                                contentDescription = null,
-                                                tint = crimsonRed,
-                                                modifier = Modifier.size(30.dp)
-                                            )
-                                        }
-                                    }
-                                    is BottomDialogType.Warning -> {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(60.dp)
-                                                .clip(RoundedCornerShape(20.dp))
-                                                .background(amberBg)
-                                                .border(1.dp, amberBorder, RoundedCornerShape(20.dp)),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Default.WarningAmber,
-                                                contentDescription = null,
-                                                tint = amberWarning,
-                                                modifier = Modifier.size(30.dp)
-                                            )
-                                        }
-                                    }
-                                    is BottomDialogType.Success -> {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(60.dp)
-                                                .clip(RoundedCornerShape(20.dp))
-                                                .background(emeraldBg)
-                                                .border(1.dp, emeraldBorder, RoundedCornerShape(20.dp)),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Default.Check,
-                                                contentDescription = null,
-                                                tint = emeraldActive,
-                                                modifier = Modifier.size(30.dp)
-                                            )
-                                        }
-                                    }
-                                }
-
-                                Spacer(modifier = Modifier.height(14.dp))
-
-                                // Title
-                                val title = when (dialog) {
-                                    is BottomDialogType.Error -> dialog.title
-                                    is BottomDialogType.Warning -> dialog.title
-                                    is BottomDialogType.Success -> dialog.title
-                                }
                                 Text(
-                                    text = title,
-                                    color = textPrimary,
-                                    fontSize = 19.sp,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    textAlign = TextAlign.Center
+                                    text = if (uiState.wipeAllDevices) "Lock & Erase All Devices" else "Confirm Lock Account",
+                                    fontSize = 14.5.sp,
+                                    fontWeight = FontWeight.Bold
                                 )
-
-                                Spacer(modifier = Modifier.height(8.dp))
-
-                                // Description Message
-                                val message = when (dialog) {
-                                    is BottomDialogType.Error -> dialog.message
-                                    is BottomDialogType.Warning -> dialog.message
-                                    is BottomDialogType.Success -> dialog.message
-                                }
+                            }
+                            OutlinedButton(
+                                onClick = { viewModel.dismissBottomDialog() },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = metrics.smallButtonMinHeight),
+                                shape = RoundedCornerShape(14.dp),
+                                border = BorderStroke(1.dp, borderLight)
+                            ) {
                                 Text(
-                                    text = message,
-                                    color = textSecondary,
-                                    fontSize = 13.5.sp,
-                                    lineHeight = 18.sp,
-                                    textAlign = TextAlign.Center
+                                    text = "Cancel",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = textPrimary
                                 )
-
-                                Spacer(modifier = Modifier.height(24.dp))
-
-                                // Action Buttons
-                                if (dialog is BottomDialogType.Warning) {
-                                    // Progressive Confirm Row
-                                    Button(
-                                        onClick = { viewModel.confirmLockout(context) },
-                                        enabled = !uiState.isLoading,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .heightIn(min = metrics.buttonMinHeight),
-                                        colors = ButtonDefaults.buttonColors(containerColor = crimsonRed),
-                                        shape = RoundedCornerShape(25.dp)
-                                    ) {
-                                        if (uiState.isLoading) {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                            ) {
-                                                CircularProgressIndicator(
-                                                    color = Color.White,
-                                                    modifier = Modifier.size(16.dp),
-                                                    strokeWidth = 2.dp
-                                                )
-                                                Text(
-                                                    text = if (uiState.wipeAllDevices) "Removing..." else "Locking account...",
-                                                    color = Color.White,
-                                                    fontSize = 14.sp,
-                                                    fontWeight = FontWeight.Bold
-                                                )
-                                            }
-                                        } else {
-                                            Text(
-                                                text = if (uiState.wipeAllDevices) "Confirm Lock & Wipe All Devices" else "Confirm Emergency Lockout",
-                                                color = Color.White,
-                                                fontSize = 14.sp,
-                                                fontWeight = FontWeight.Bold
-                                            )
-                                        }
-                                    }
-
-                                    Spacer(modifier = Modifier.height(10.dp))
-
-                                    OutlinedButton(
-                                        onClick = { viewModel.dismissBottomDialog() },
-                                        enabled = !uiState.isLoading,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .heightIn(min = metrics.smallButtonMinHeight),
-                                        shape = RoundedCornerShape(24.dp),
-                                        border = BorderStroke(1.dp, borderLight)
-                                    ) {
-                                        Text(
-                                            text = "Cancel",
-                                            color = textPrimary,
-                                            fontSize = 14.sp,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                    }
-
-                                } else {
-                                    // Single Dismiss or Done Button
-                                    Button(
-                                        onClick = {
-                                            if (dialog is BottomDialogType.Success) {
-                                                viewModel.resetState()
-                                                onBackClick()
-                                            } else {
-                                                viewModel.dismissBottomDialog()
-                                            }
-                                        },
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .heightIn(min = metrics.buttonMinHeight),
-                                        colors = ButtonDefaults.buttonColors(
-                                            containerColor = if (dialog is BottomDialogType.Success) primaryTeal else crimsonRed
-                                        ),
-                                        shape = RoundedCornerShape(25.dp)
-                                    ) {
-                                        Text(
-                                            text = if (dialog is BottomDialogType.Success) "Done (Return to Welcome)" else "Dismiss",
-                                            color = Color.White,
-                                            fontSize = 14.5.sp,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                    }
-                                }
-
-                                Spacer(modifier = Modifier.height(8.dp))
                             }
                         }
                     }
+
+                    is BottomDialogType.Error -> {
+                        BottomDialogModal(
+                            isOpen = true,
+                            onDismiss = { viewModel.dismissBottomDialog() },
+                            title = dialog.title,
+                            description = dialog.message,
+                            icon = Icons.Default.ErrorOutline,
+                            iconColor = dangerRed,
+                            iconBgColor = dangerSoft,
+                            primaryButtonText = "Try again",
+                            onPrimaryClick = { viewModel.dismissBottomDialog() }
+                        )
+                    }
+
+                    is BottomDialogType.Success -> {
+                        BottomDialogModal(
+                            isOpen = true,
+                            onDismiss = {
+                                viewModel.resetState()
+                                onBackClick()
+                            },
+                            title = dialog.title,
+                            description = dialog.message,
+                            icon = Icons.Default.CheckCircle,
+                            iconColor = emeraldAccent,
+                            iconBgColor = emeraldSoft,
+                            primaryButtonText = "Done",
+                            onPrimaryClick = {
+                                viewModel.resetState()
+                                onBackClick()
+                            },
+                            showOutsideCloseButton = false
+                        )
+                    }
+
+                    null -> {}
                 }
             }
         }

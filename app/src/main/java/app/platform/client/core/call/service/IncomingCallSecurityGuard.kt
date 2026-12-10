@@ -50,7 +50,10 @@ object IncomingCallSecurityGuard {
     ): IncomingCallSecurityVerdict {
         val appContext = context.applicationContext
         val sessionManager = SessionManager.getInstance(appContext)
-        if (!sessionManager.isLoggedIn() || SimBindingManager.isSessionHardLocked(appContext)) {
+        if (!sessionManager.isLoggedIn() ||
+            SimBindingManager.isSessionHardLocked(appContext) ||
+            SimBindingManager.isSimMissingOrMismatched(appContext)
+        ) {
             return IncomingCallSecurityVerdict.HardLockedOrSessionMissing
         }
 

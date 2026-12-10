@@ -28,9 +28,14 @@ import app.platform.client.core.security.storage.FailClosedEncryptedPrefs
 import app.platform.client.core.session.SessionManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.nio.charset.StandardCharsets
@@ -49,7 +54,10 @@ data class LiveSimSnapshot(
     val countryIso: String?,
     val slotCount: Int,
     val isEsim: Boolean,
-    val capturedAtMs: Long = System.currentTimeMillis()
+    val capturedAtMs: Long = System.currentTimeMillis(),
+    val msisdnHash: String? = null,
+    val slotFingerprintHashes: List<String> = emptyList(),
+    val slotMsisdnHashes: List<String> = emptyList()
 ) {
     fun toApiPayload(
         recoveryPin: String? = null,
@@ -66,14 +74,30 @@ data class LiveSimSnapshot(
             simState = simState,
             simPresent = simPresent,
             recoveryPin = recoveryPin,
-            strictSwapLock = strictSwapLock
+            strictSwapLock = strictSwapLock,
+            msisdnHash = msisdnHash,
+            slotFingerprintHashes = slotFingerprintHashes,
+            slotMsisdnHashes = slotMsisdnHashes
         )
     }
 
     fun fingerprintPrefix(): String? {
         return simFingerprintHash?.let { if (it.length > 12) it.substring(0, 12) else it }
     }
+
+    fun matchesPinnedHash(pinnedHash: String?): Boolean {
+        if (pinnedHash.isNullOrBlank() || !simPresent) return false
+        if (pinnedHash.equals(simFingerprintHash, ignoreCase = true)) return true
+        return slotFingerprintHashes.any { it.equals(pinnedHash, ignoreCase = true) }
+    }
 }
+
+data class SimAutoLogoutEvent(
+    val reason: SimHardLockReason,
+    val title: String,
+    val message: String,
+    val detectedAtMs: Long = System.currentTimeMillis()
+)
 
 data class SimGuardHeaders(
     val simFingerprintHash: String?,
@@ -84,7 +108,10 @@ data class SimGuardHeaders(
     val slotCount: Int,
     val isEsim: Boolean,
     val simState: String,
-    val simPresent: Boolean
+    val simPresent: Boolean,
+    val msisdnHash: String? = null,
+    val slotFingerprintHashes: List<String> = emptyList(),
+    val slotMsisdnHashes: List<String> = emptyList()
 )
 
 enum class SimHardLockReason {
@@ -126,6 +153,7 @@ object SimBindingManager {
 
     private const val PREFS_FILE = "lithoq_sim_binding_prefs"
     private const val KEY_PINNED_FP_PREFIX = "pinned_sim_fp_"
+    private const val KEY_PINNED_MSISDN_PREFIX = "pinned_msisdn_"
     private const val KEY_PINNED_CARRIER_PREFIX = "pinned_carrier_"
     private const val KEY_PINNED_MCCMNC_PREFIX = "pinned_mccmnc_"
     private const val KEY_STRICT_LOCK_PREFIX = "strict_lock_"
@@ -133,6 +161,7 @@ object SimBindingManager {
     private const val KEY_SERVER_HASH_PREFIX = "server_hash_prefix_"
     private const val KEY_STARTUP_PERMISSION_PROMPTED = "startup_sim_perm_prompted"
     private const val SNAPSHOT_CACHE_TTL_MS = 2500L
+    private const val NOT_READY_GRACE_MS = 2200L
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob() + GlobalFaultHandler.coroutineExceptionHandler)
     private val isMonitoring = AtomicBoolean(false)
@@ -147,11 +176,144 @@ object SimBindingManager {
     @Volatile
     private var simStateReceiver: BroadcastReceiver? = null
 
+    @Volatile
+    private var pendingNotReadyCheckJob: Job? = null
+
+    @Volatile
+    private var numberChangeTimeoutJob: Job? = null
+
+    @Volatile
+    private var numberChangeWindowPermit: String? = null
+
+    @Volatile
+    private var numberChangeWindowAccountId: String? = null
+
+    @Volatile
+    private var numberChangeWindowExpiresAtMs: Long = 0L
+
     private val _liveSnapshot = MutableStateFlow<LiveSimSnapshot?>(null)
     val liveSnapshot: StateFlow<LiveSimSnapshot?> = _liveSnapshot.asStateFlow()
 
     private val _hardLockState = MutableStateFlow<SimHardLockState?>(null)
     val hardLockState: StateFlow<SimHardLockState?> = _hardLockState.asStateFlow()
+
+    private val _numberChangeGateActive = MutableStateFlow(false)
+    val numberChangeGateActive: StateFlow<Boolean> = _numberChangeGateActive.asStateFlow()
+
+    private val _numberChangeExpiresAtMs = MutableStateFlow(0L)
+    val numberChangeExpiresAtMs: StateFlow<Long> = _numberChangeExpiresAtMs.asStateFlow()
+
+    private val _logoutSignals = MutableSharedFlow<SimAutoLogoutEvent>(extraBufferCapacity = 4)
+    val logoutSignals: SharedFlow<SimAutoLogoutEvent> = _logoutSignals.asSharedFlow()
+
+    fun beginNumberChangeWindow(
+        accountId: String,
+        permitToken: String,
+        expiresInSeconds: Long,
+        context: Context? = null
+    ) {
+        val cleanId = accountId.trim()
+        val cleanPermit = permitToken.trim()
+        if (cleanId.isEmpty() || cleanPermit.isEmpty()) return
+        val durationMs = expiresInSeconds.coerceIn(60L, 900L) * 1000L
+        val expMs = System.currentTimeMillis() + durationMs
+        numberChangeWindowAccountId = cleanId
+        numberChangeWindowPermit = cleanPermit
+        numberChangeWindowExpiresAtMs = expMs
+        _numberChangeGateActive.value = true
+        _numberChangeExpiresAtMs.value = expMs
+        pendingNotReadyCheckJob?.cancel()
+        _hardLockState.value = null
+
+        val appCtx = context?.applicationContext
+        if (appCtx != null) {
+            try { MessageWebSocketClient.getInstance(appCtx).disconnect() } catch (_: Throwable) {}
+            try { SseNotificationStreamClient.stop(pausedByUser = false) } catch (_: Throwable) {}
+        }
+
+        numberChangeTimeoutJob?.cancel()
+        numberChangeTimeoutJob = scope.launch {
+            delay(durationMs)
+            if (numberChangeWindowPermit == cleanPermit) {
+                endNumberChangeWindow(context = appCtx, recheckSim = false)
+                _logoutSignals.tryEmit(
+                    SimAutoLogoutEvent(
+                        reason = SimHardLockReason.SIM_EJECTED,
+                        title = "Number Change Timed Out — Signed Out",
+                        message = "Mobile number verification timed out before completion — signed out automatically."
+                    )
+                )
+            }
+        }
+    }
+
+    fun getActiveNumberChangePermit(): String? {
+        return if (isNumberChangeWindowActive()) numberChangeWindowPermit else null
+    }
+
+    fun isNumberChangeWindowActive(): Boolean {
+        val permit = numberChangeWindowPermit
+        val exp = numberChangeWindowExpiresAtMs
+        if (permit.isNullOrBlank() || System.currentTimeMillis() >= exp) {
+            numberChangeWindowPermit = null
+            numberChangeWindowAccountId = null
+            numberChangeWindowExpiresAtMs = 0L
+            _numberChangeGateActive.value = false
+            _numberChangeExpiresAtMs.value = 0L
+            return false
+        }
+        return true
+    }
+
+    fun endNumberChangeWindow(context: Context? = null, recheckSim: Boolean = false) {
+        numberChangeTimeoutJob?.cancel()
+        numberChangeTimeoutJob = null
+        numberChangeWindowPermit = null
+        numberChangeWindowAccountId = null
+        numberChangeWindowExpiresAtMs = 0L
+        _numberChangeGateActive.value = false
+        _numberChangeExpiresAtMs.value = 0L
+        if (recheckSim && context != null) {
+            recheckNow(context)
+        }
+    }
+
+    fun cancelNumberChangeAndLogout(
+        context: Context,
+        title: String = "Number Change Cancelled — Signed Out",
+        message: String = "Mobile number verification was cancelled before completion — signed out automatically."
+    ) {
+        val appCtx = context.applicationContext
+        endNumberChangeWindow(context = appCtx, recheckSim = false)
+        try { MessageWebSocketClient.getInstance(appCtx).disconnect() } catch (_: Throwable) {}
+        try { SseNotificationStreamClient.stop(pausedByUser = false) } catch (_: Throwable) {}
+        _logoutSignals.tryEmit(
+            SimAutoLogoutEvent(
+                reason = SimHardLockReason.SIM_EJECTED,
+                title = title,
+                message = message
+            )
+        )
+    }
+
+    fun notifyExternalSimLogout(title: String, message: String) {
+        endNumberChangeWindow(context = null, recheckSim = false)
+        _logoutSignals.tryEmit(
+            SimAutoLogoutEvent(
+                reason = SimHardLockReason.SIM_EJECTED,
+                title = title,
+                message = message
+            )
+        )
+    }
+
+    fun normalizePhoneMsisdnHash(rawPhone: String?): String? {
+        if (rawPhone.isNullOrBlank() || rawPhone.contains("@")) return null
+        val digits = rawPhone.filter { it.isDigit() }
+        if (digits.length < 10) return null
+        val canonical = if (digits.length > 10) digits.substring(digits.length - 10) else digits
+        return sha256Hex("MSISDN10:$canonical")
+    }
 
     fun hasPhoneStatePermission(context: Context): Boolean {
         return ContextCompat.checkSelfPermission(
@@ -162,10 +324,19 @@ object SimBindingManager {
 
     fun hasPhoneNumbersPermission(context: Context): Boolean {
         val appCtx = context.applicationContext
-        return ContextCompat.checkSelfPermission(
-            appCtx,
-            Manifest.permission.READ_PHONE_NUMBERS
-        ) == PackageManager.PERMISSION_GRANTED || hasPhoneStatePermission(appCtx)
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            ContextCompat.checkSelfPermission(
+                appCtx,
+                Manifest.permission.READ_PHONE_NUMBERS
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            hasPhoneStatePermission(appCtx)
+        }
+    }
+
+    fun hasAllRequiredSimPermissions(context: Context): Boolean {
+        val appCtx = context.applicationContext
+        return hasPhoneStatePermission(appCtx) && hasPhoneNumbersPermission(appCtx)
     }
 
     fun getRequiredRuntimePermissions(): Array<String> {
@@ -200,7 +371,10 @@ object SimBindingManager {
             slotCount = snap.slotCount,
             isEsim = snap.isEsim,
             simState = snap.simState,
-            simPresent = snap.simPresent
+            simPresent = snap.simPresent,
+            msisdnHash = snap.msisdnHash,
+            slotFingerprintHashes = snap.slotFingerprintHashes,
+            slotMsisdnHashes = snap.slotMsisdnHashes
         )
     }
 
@@ -286,15 +460,16 @@ object SimBindingManager {
         }
 
         if (activeSubs.isNotEmpty()) {
-            val slotDescriptors = ArrayList<String>(activeSubs.size)
+            val slotFingerprintHashes = ArrayList<String>(activeSubs.size)
+            val slotMsisdnHashes = ArrayList<String>(activeSubs.size)
             val carrierDescriptors = ArrayList<String>(activeSubs.size)
             var primaryMccMnc: String? = null
             var primaryCarrierName: String? = null
             var primaryCountry: String? = null
+            var primaryMsisdnHash: String? = null
             var anyEsim = false
 
             for (info in activeSubs) {
-                val slotIdx = info.simSlotIndex
                 val subId = info.subscriptionId
                 val subTm = runCatching { tm?.createForSubscriptionId(subId) }.getOrNull()
 
@@ -351,19 +526,25 @@ object SimBindingManager {
                         @Suppress("DEPRECATION")
                         runCatching { info.number }.getOrNull()
                     }
-                    rawNumber?.filter { it.isDigit() }?.takeIf { it.length >= 6 }
-                        ?.let { sha256Hex("MSISDN:$it") }.orEmpty()
+                    normalizePhoneMsisdnHash(rawNumber).orEmpty()
                 } else ""
 
-                slotDescriptors.add(
-                    "slot=$slotIdx|sub=$subId|cid=$carrierId|mccmnc=${mccMnc.orEmpty()}|country=${countryIso.orEmpty()}|esim=$embedded|icc=$iccHash|ser=$serialHash|imsi=$imsiHash|num=$lineHash"
+                if (primaryMsisdnHash == null && lineHash.isNotEmpty()) {
+                    primaryMsisdnHash = lineHash
+                }
+
+                // Per-subscription hardware hash (keeps Slot 1 stable when Slot 2 SIM is inserted/removed)
+                val perSlotHash = sha256Hex(
+                    "LITHOQ_SUB_V2:sub=$subId|cid=$carrierId|mccmnc=${mccMnc.orEmpty()}|country=${countryIso.orEmpty()}|esim=$embedded|icc=$iccHash|ser=$serialHash|imsi=$imsiHash"
                 )
+                slotFingerprintHashes.add(perSlotHash)
+                slotMsisdnHashes.add(lineHash)
                 carrierDescriptors.add(
                     "cid=$carrierId|mccmnc=${mccMnc.orEmpty()}|country=${countryIso.orEmpty()}|esim=$embedded"
                 )
             }
 
-            val simFp = sha256Hex("LITHOQ_SIM_V1:" + slotDescriptors.joinToString(";"))
+            val simFp = slotFingerprintHashes.firstOrNull()
             val carrierFp = sha256Hex("LITHOQ_CARRIER_V1:" + carrierDescriptors.joinToString(";"))
             return LiveSimSnapshot(
                 permissionGranted = true,
@@ -377,7 +558,10 @@ object SimBindingManager {
                 countryIso = primaryCountry ?: tmCountry,
                 slotCount = activeSubs.size,
                 isEsim = anyEsim,
-                capturedAtMs = now
+                capturedAtMs = now,
+                msisdnHash = primaryMsisdnHash,
+                slotFingerprintHashes = slotFingerprintHashes,
+                slotMsisdnHashes = slotMsisdnHashes
             ).also {
                 synchronized(cacheLock) { cachedSnapshot = it }
                 _liveSnapshot.value = it
@@ -486,6 +670,9 @@ object SimBindingManager {
         if (!sessionManager.isLoggedIn() || accountId.isEmpty() || token.isNullOrBlank() || isDemoSession(accountId, token)) {
             return false
         }
+        if (isNumberChangeWindowActive()) {
+            return false
+        }
         if (_hardLockState.value != null) {
             return true
         }
@@ -493,20 +680,52 @@ object SimBindingManager {
         return eval != null
     }
 
-    fun pinCurrentSimLocally(context: Context, accountId: String, snapshot: LiveSimSnapshot) {
+    fun isSimMissingOrMismatched(context: Context): Boolean {
+        val appCtx = context.applicationContext
+        val sessionManager = SessionManager.getInstance(appCtx)
+        val accountId = sessionManager.getAccountId()?.trim().orEmpty()
+        val token = sessionManager.getAccessToken()
+        if (!sessionManager.isLoggedIn() || accountId.isEmpty() || token.isNullOrBlank() || isDemoSession(accountId, token)) {
+            return false
+        }
+        val snap = getSnapshot(appCtx, forceRefresh = false)
+        return evaluateHardLockForAccount(appCtx, accountId, snap) != null
+    }
+
+    fun pinCurrentSimLocally(
+        context: Context,
+        accountId: String,
+        snapshot: LiveSimSnapshot,
+        registeredPhone: String? = null,
+        explicitSlotHash: String? = null
+    ) {
         val appCtx = context.applicationContext
         val cleanId = accountId.trim()
-        val fp = snapshot.simFingerprintHash ?: return
+        val msisdnHash = normalizePhoneMsisdnHash(registeredPhone) ?: snapshot.msisdnHash
+        val selectedSlotHash = explicitSlotHash?.takeIf { it.isNotBlank() }
+            ?: run {
+                if (msisdnHash != null && snapshot.slotFingerprintHashes.size == snapshot.slotMsisdnHashes.size) {
+                    val idx = snapshot.slotMsisdnHashes.indexOfFirst { it.equals(msisdnHash, ignoreCase = true) }
+                    if (idx >= 0) snapshot.slotFingerprintHashes[idx] else null
+                } else null
+            }
+            ?: snapshot.simFingerprintHash
+            ?: return
         if (cleanId.isEmpty() || !snapshot.simPresent) return
         val prefs = openPrefs(appCtx) ?: return
         val wasLocked = _hardLockState.value != null
         prefs.edit()
-            .putString(KEY_PINNED_FP_PREFIX + cleanId, fp)
+            .putString(KEY_PINNED_FP_PREFIX + cleanId, selectedSlotHash)
+            .apply {
+                if (msisdnHash != null) putString(KEY_PINNED_MSISDN_PREFIX + cleanId, msisdnHash)
+            }
             .putString(KEY_PINNED_CARRIER_PREFIX + cleanId, snapshot.carrierName.orEmpty())
             .putString(KEY_PINNED_MCCMNC_PREFIX + cleanId, snapshot.carrierMccMnc.orEmpty())
+            .putBoolean(KEY_STRICT_LOCK_PREFIX + cleanId, true)
             .putString(KEY_SERVER_STATUS_PREFIX + cleanId, "BOUND")
-            .putString(KEY_SERVER_HASH_PREFIX + cleanId, fp.take(12))
+            .putString(KEY_SERVER_HASH_PREFIX + cleanId, selectedSlotHash.take(12))
             .apply()
+        pendingNotReadyCheckJob?.cancel()
         applyHardLockTransition(appCtx, wasLocked, null, source = "LOCAL_PIN")
     }
 
@@ -521,7 +740,7 @@ object SimBindingManager {
         if (cleanId.isEmpty()) return
         val prefs = openPrefs(appCtx)
         prefs?.edit()
-            ?.putBoolean(KEY_STRICT_LOCK_PREFIX + cleanId, status.strictSwapLock)
+            ?.putBoolean(KEY_STRICT_LOCK_PREFIX + cleanId, true)
             ?.putString(KEY_SERVER_STATUS_PREFIX + cleanId, status.status)
             ?.putString(KEY_PINNED_CARRIER_PREFIX + cleanId, status.carrierName.orEmpty())
             ?.putString(KEY_PINNED_MCCMNC_PREFIX + cleanId, status.carrierMccMnc.orEmpty())
@@ -529,28 +748,34 @@ object SimBindingManager {
             ?.apply()
 
         val snap = localSnapshot ?: getSnapshot(appCtx, forceRefresh = false)
-        if (status.isBound && status.status == "BOUND" && snap.simPresent && snap.simFingerprintHash != null &&
-            (status.boundHashPrefix.isNullOrBlank() || snap.simFingerprintHash.startsWith(status.boundHashPrefix))
-        ) {
-            prefs?.edit()?.putString(KEY_PINNED_FP_PREFIX + cleanId, snap.simFingerprintHash)?.apply()
+        if (status.isBound && status.status == "BOUND" && snap.simPresent) {
+            val matchingHash = when {
+                !status.boundHashPrefix.isNullOrBlank() ->
+                    snap.slotFingerprintHashes.firstOrNull { it.startsWith(status.boundHashPrefix, ignoreCase = true) }
+                        ?: snap.simFingerprintHash?.takeIf { it.startsWith(status.boundHashPrefix, ignoreCase = true) }
+                else -> snap.simFingerprintHash
+            }
+            if (matchingHash != null) {
+                prefs?.edit()?.putString(KEY_PINNED_FP_PREFIX + cleanId, matchingHash)?.apply()
+            }
         }
 
         val wasLocked = _hardLockState.value != null
         val evaluatedLock = evaluateHardLockForAccount(appCtx, cleanId, snap)
         val finalLock = evaluatedLock ?: when {
-            status.isBound && status.strictSwapLock && status.status == "SWAP_DETECTED" -> SimHardLockState(
+            status.status == "SWAP_DETECTED" -> SimHardLockState(
                 reason = SimHardLockReason.SIM_SWAP_DETECTED,
-                title = "Different SIM Detected — App Stopped",
-                message = "The SIM card in this device does not match your account's registered SIM. Authorize the new SIM with your 8-digit Sovereign PIN or lock your account.",
+                title = "Different SIM Detected — Signed Out",
+                message = "The SIM card in this device does not match your account's registered SIM. Insert your registered SIM and sign in again.",
                 expectedCarrier = formatCarrier(status.carrierName, status.carrierMccMnc),
                 observedCarrier = formatCarrier(snap.carrierName, snap.carrierMccMnc),
                 boundHashPrefix = status.boundHashPrefix,
                 observedHashPrefix = snap.fingerprintPrefix()
             )
-            status.isBound && status.strictSwapLock && status.status == "SIM_REMOVED" -> SimHardLockState(
+            status.status == "SIM_REMOVED" -> SimHardLockState(
                 reason = SimHardLockReason.SIM_EJECTED,
-                title = "SIM Ejected — App Stopped",
-                message = "Your registered SIM card was ejected from this device. Reinsert your bound SIM (${formatCarrier(status.carrierName, status.carrierMccMnc)}) to continue using Lithoq.",
+                title = "SIM Ejected — Signed Out",
+                message = "Your registered SIM card was removed from this device. Insert your registered SIM (${formatCarrier(status.carrierName, status.carrierMccMnc)}) and sign in again.",
                 expectedCarrier = formatCarrier(status.carrierName, status.carrierMccMnc),
                 observedCarrier = "No SIM Inserted",
                 boundHashPrefix = status.boundHashPrefix
@@ -569,13 +794,13 @@ object SimBindingManager {
 
     fun evaluateLocalSim(context: Context, accountId: String): LocalSimEvaluation {
         val snap = getSnapshot(context, forceRefresh = true)
-        val pinned = getLocalPinnedHash(context, accountId) ?: return LocalSimEvaluation.UNBOUND
+        val pinned = getLocalPinnedHash(context, accountId)
         if (!snap.permissionGranted) return LocalSimEvaluation.PERMISSION_REQUIRED
         if (snap.simState == "ABSENT" || (!snap.simPresent && snap.simState != "NOT_READY")) {
             return LocalSimEvaluation.SIM_REMOVED
         }
-        val observed = snap.simFingerprintHash ?: return LocalSimEvaluation.PERMISSION_REQUIRED
-        return if (pinned.equals(observed, ignoreCase = true)) {
+        if (pinned == null) return LocalSimEvaluation.UNBOUND
+        return if (snap.matchesPinnedHash(pinned)) {
             LocalSimEvaluation.MATCH
         } else {
             LocalSimEvaluation.SIM_SWAP_DETECTED
@@ -591,6 +816,9 @@ object SimBindingManager {
         observedHashPrefix: String?,
         isSimEjected: Boolean = false
     ) {
+        if (isNumberChangeWindowActive()) {
+            return
+        }
         val appCtx = context.applicationContext
         val reason = if (isSimEjected || observedCarrier.equals("SIM_ABSENT", ignoreCase = true)) {
             SimHardLockReason.SIM_EJECTED
@@ -598,15 +826,15 @@ object SimBindingManager {
             SimHardLockReason.SIM_SWAP_DETECTED
         }
         val title = if (reason == SimHardLockReason.SIM_EJECTED) {
-            "SIM Ejected — App Stopped"
+            "SIM Ejected — Signed Out"
         } else {
-            "SIM Swap Detected — App Stopped"
+            "Different SIM Detected — Signed Out"
         }
         val resolvedMsg = message?.takeIf { it.isNotBlank() }
             ?: if (reason == SimHardLockReason.SIM_EJECTED) {
-                "Your registered SIM card was ejected from this device. Reinsert your bound SIM to unlock the app."
+                "Your registered SIM card was removed from this device. Insert your bound SIM to sign in again."
             } else {
-                "Hardware/carrier SIM mismatch detected. Reinsert your bound SIM or authorize with your 8-digit Sovereign PIN."
+                "Your registered SIM card was replaced. Insert your registered SIM to continue."
             }
         GlobalFaultHandler.recordFault(
             source = FaultSource.SECURITY_POLICY,
@@ -631,11 +859,14 @@ object SimBindingManager {
     }
 
     fun clearSessionState(context: Context, accountId: String?) {
+        pendingNotReadyCheckJob?.cancel()
+        endNumberChangeWindow()
         _hardLockState.value = null
         val cleanId = accountId?.trim().orEmpty()
         if (cleanId.isNotEmpty()) {
             openPrefs(context)?.edit()
                 ?.remove(KEY_PINNED_FP_PREFIX + cleanId)
+                ?.remove(KEY_PINNED_MSISDN_PREFIX + cleanId)
                 ?.remove(KEY_PINNED_CARRIER_PREFIX + cleanId)
                 ?.remove(KEY_PINNED_MCCMNC_PREFIX + cleanId)
                 ?.remove(KEY_STRICT_LOCK_PREFIX + cleanId)
@@ -686,12 +917,38 @@ object SimBindingManager {
 
         scope.launch {
             val snap = getSnapshot(context, forceRefresh = true)
+            if (snap.simState == "NOT_READY") {
+                scheduleNotReadyStabilizationCheck(context, accountId, source, syncWithServer)
+                return@launch
+            }
+            pendingNotReadyCheckJob?.cancel()
+
             val wasLocked = _hardLockState.value != null
             val evaluated = evaluateHardLockForAccount(context, accountId, snap)
             applyHardLockTransition(context, wasLocked, evaluated, source = source)
 
-            if (syncWithServer && NetworkModule.isOnline(context)) {
+            if (syncWithServer && evaluated == null && !isNumberChangeWindowActive() && NetworkModule.isOnline(context)) {
                 syncRuntimeWithServer(context, accountId, snap)
+            }
+        }
+    }
+
+    private fun scheduleNotReadyStabilizationCheck(
+        context: Context,
+        accountId: String,
+        source: String,
+        syncWithServer: Boolean
+    ) {
+        pendingNotReadyCheckJob?.cancel()
+        pendingNotReadyCheckJob = scope.launch {
+            delay(NOT_READY_GRACE_MS)
+            invalidateCache()
+            val settled = getSnapshot(context, forceRefresh = true)
+            val wasLocked = _hardLockState.value != null
+            val evaluated = evaluateHardLockForAccount(context, accountId, settled)
+            applyHardLockTransition(context, wasLocked, evaluated, source = "${source}_SETTLED")
+            if (syncWithServer && evaluated == null && !isNumberChangeWindowActive() && NetworkModule.isOnline(context)) {
+                syncRuntimeWithServer(context, accountId, settled)
             }
         }
     }
@@ -711,18 +968,14 @@ object SimBindingManager {
         accountId: String,
         snap: LiveSimSnapshot
     ): SimHardLockState? {
+        if (isNumberChangeWindowActive() && accountId == numberChangeWindowAccountId) {
+            return null
+        }
+
         val prefs = openPrefs(context) ?: return null
-        val strictLock = prefs.getBoolean(KEY_STRICT_LOCK_PREFIX + accountId, true)
-        if (!strictLock) {
-            return null
-        }
         val pinned = prefs.getString(KEY_PINNED_FP_PREFIX + accountId, null)?.takeIf { it.isNotBlank() }
-        val serverStatus = prefs.getString(KEY_SERVER_STATUS_PREFIX + accountId, "UNBOUND")
+        val pinnedMsisdn = prefs.getString(KEY_PINNED_MSISDN_PREFIX + accountId, null)?.takeIf { it.isNotBlank() }
         val serverHashPrefix = prefs.getString(KEY_SERVER_HASH_PREFIX + accountId, null)?.takeIf { it.isNotBlank() }
-        val isBound = pinned != null || serverStatus == "BOUND" || serverStatus == "SIM_REMOVED" || serverStatus == "SWAP_DETECTED"
-        if (!isBound) {
-            return null
-        }
 
         val expectedCarrier = formatCarrier(
             prefs.getString(KEY_PINNED_CARRIER_PREFIX + accountId, null),
@@ -731,12 +984,11 @@ object SimBindingManager {
         val boundPrefix = pinned?.let { if (it.length > 12) it.substring(0, 12) else it } ?: serverHashPrefix
 
         if (!snap.permissionGranted) {
-            // Check explicit ABSENT first if non-privileged telephony already reports SIM absent
             if (snap.simState == "ABSENT") {
                 return SimHardLockState(
                     reason = SimHardLockReason.SIM_EJECTED,
-                    title = "SIM Ejected — App Stopped",
-                    message = "Your registered SIM card was ejected from this device. Reinsert your bound SIM ($expectedCarrier) to unlock Lithoq.",
+                    title = "SIM Ejected — Signed Out",
+                    message = "Your registered SIM card was ejected from this device. Insert your registered SIM ($expectedCarrier) to sign in again.",
                     expectedCarrier = expectedCarrier,
                     observedCarrier = "No SIM Inserted",
                     boundHashPrefix = boundPrefix
@@ -744,21 +996,10 @@ object SimBindingManager {
             }
             return SimHardLockState(
                 reason = SimHardLockReason.PERMISSION_REQUIRED,
-                title = "Phone Permission Required — App Paused",
-                message = "Phone State permission was revoked on a SIM-bound account. Grant READ_PHONE_STATE to verify your bound SIM card ($expectedCarrier) and resume.",
+                title = "Phone Permission Required — Signed Out",
+                message = "Phone State permission is required to verify your registered SIM card ($expectedCarrier). Grant permission and sign in again.",
                 expectedCarrier = expectedCarrier,
                 observedCarrier = "Permission Denied",
-                boundHashPrefix = boundPrefix
-            )
-        }
-
-        if (snap.simState == "ABSENT" || (!snap.simPresent && snap.simState != "NOT_READY")) {
-            return SimHardLockState(
-                reason = SimHardLockReason.SIM_EJECTED,
-                title = "SIM Ejected — App Stopped",
-                message = "Lithoq has stopped because your bound SIM card ($expectedCarrier) was ejected from this device. Insert your registered SIM back into the phone to continue, or authorize a replacement SIM with your 8-digit Sovereign PIN.",
-                expectedCarrier = expectedCarrier,
-                observedCarrier = "No SIM Inserted",
                 boundHashPrefix = boundPrefix
             )
         }
@@ -767,13 +1008,60 @@ object SimBindingManager {
             return null
         }
 
-        val observedHash = snap.simFingerprintHash
-        if (pinned != null && observedHash != null && !pinned.equals(observedHash, ignoreCase = true)) {
+        if (snap.simState == "ABSENT" || (!snap.simPresent)) {
+            return SimHardLockState(
+                reason = SimHardLockReason.SIM_EJECTED,
+                title = "SIM Ejected — Signed Out",
+                message = "Signed out because your registered SIM card ($expectedCarrier) is not in this device. Insert your bound SIM to use Lithoq.",
+                expectedCarrier = expectedCarrier,
+                observedCarrier = "No SIM Inserted",
+                boundHashPrefix = boundPrefix
+            )
+        }
+
+        // Check registered MSISDN mismatch without false-triggering when bound Slot 1 has blank EF_MSISDN on Dual-SIM devices
+        if (pinnedMsisdn != null) {
+            val isMsisdnConflict = if (pinned != null && snap.slotFingerprintHashes.isNotEmpty() &&
+                snap.slotFingerprintHashes.size == snap.slotMsisdnHashes.size
+            ) {
+                val boundIdx = snap.slotFingerprintHashes.indexOfFirst { it.equals(pinned, ignoreCase = true) }
+                if (boundIdx >= 0) {
+                    val boundSlotMsisdn = snap.slotMsisdnHashes[boundIdx]
+                    boundSlotMsisdn.isNotBlank() && !boundSlotMsisdn.equals(pinnedMsisdn, ignoreCase = true)
+                } else {
+                    false
+                }
+            } else {
+                val anyBlank = snap.slotMsisdnHashes.any { it.isBlank() }
+                val anyNonBlank = snap.slotMsisdnHashes.any { it.isNotBlank() } || !snap.msisdnHash.isNullOrBlank()
+                val matchesMsisdn = snap.msisdnHash.equals(pinnedMsisdn, ignoreCase = true) ||
+                    snap.slotMsisdnHashes.any { it.equals(pinnedMsisdn, ignoreCase = true) }
+                if (snap.slotFingerprintHashes.size > 1 && anyBlank) {
+                    false
+                } else {
+                    anyNonBlank && !matchesMsisdn
+                }
+            }
+            if (isMsisdnConflict) {
+                val observedCarrier = formatCarrier(snap.carrierName, snap.carrierMccMnc)
+                return SimHardLockState(
+                    reason = SimHardLockReason.SIM_SWAP_DETECTED,
+                    title = "Different SIM Number — Signed Out",
+                    message = "The SIM in this device belongs to a different phone number. Only your registered SIM card can access this account.",
+                    expectedCarrier = expectedCarrier,
+                    observedCarrier = observedCarrier,
+                    boundHashPrefix = boundPrefix,
+                    observedHashPrefix = snap.fingerprintPrefix()
+                )
+            }
+        }
+
+        if (pinned != null && !snap.matchesPinnedHash(pinned)) {
             val observedCarrier = formatCarrier(snap.carrierName, snap.carrierMccMnc)
             return SimHardLockState(
                 reason = SimHardLockReason.SIM_SWAP_DETECTED,
-                title = "SIM Swap Detected — App Stopped",
-                message = "The SIM currently in this device ($observedCarrier) does not match your bound SIM ($expectedCarrier). Reinsert your original SIM or authorize this SIM with your 8-digit Sovereign PIN.",
+                title = "Different SIM Detected — Signed Out",
+                message = "The SIM currently in this device ($observedCarrier) does not match your registered SIM ($expectedCarrier). Insert your original SIM to sign in.",
                 expectedCarrier = expectedCarrier,
                 observedCarrier = observedCarrier,
                 boundHashPrefix = boundPrefix,
@@ -781,17 +1069,21 @@ object SimBindingManager {
             )
         }
 
-        if (pinned == null && !serverHashPrefix.isNullOrBlank() && observedHash != null && !observedHash.startsWith(serverHashPrefix)) {
-            val observedCarrier = formatCarrier(snap.carrierName, snap.carrierMccMnc)
-            return SimHardLockState(
-                reason = SimHardLockReason.SIM_SWAP_DETECTED,
-                title = "SIM Swap Detected — App Stopped",
-                message = "The SIM currently in this device ($observedCarrier) does not match your server-bound SIM ($expectedCarrier). Reinsert your original SIM or authorize with your 8-digit Sovereign PIN.",
-                expectedCarrier = expectedCarrier,
-                observedCarrier = observedCarrier,
-                boundHashPrefix = boundPrefix,
-                observedHashPrefix = snap.fingerprintPrefix()
-            )
+        if (pinned == null && !serverHashPrefix.isNullOrBlank()) {
+            val matchesPrefix = snap.simFingerprintHash?.startsWith(serverHashPrefix, ignoreCase = true) == true ||
+                snap.slotFingerprintHashes.any { it.startsWith(serverHashPrefix, ignoreCase = true) }
+            if (!matchesPrefix && snap.simFingerprintHash != null) {
+                val observedCarrier = formatCarrier(snap.carrierName, snap.carrierMccMnc)
+                return SimHardLockState(
+                    reason = SimHardLockReason.SIM_SWAP_DETECTED,
+                    title = "Different SIM Detected — Signed Out",
+                    message = "The SIM currently in this device ($observedCarrier) does not match your server-bound SIM ($expectedCarrier). Insert your original SIM to sign in.",
+                    expectedCarrier = expectedCarrier,
+                    observedCarrier = observedCarrier,
+                    boundHashPrefix = boundPrefix,
+                    observedHashPrefix = snap.fingerprintPrefix()
+                )
+            }
         }
 
         return null
@@ -803,6 +1095,9 @@ object SimBindingManager {
         newLock: SimHardLockState?,
         source: String
     ) {
+        if (newLock != null && isNumberChangeWindowActive()) {
+            return
+        }
         _hardLockState.value = newLock
         if (newLock != null) {
             if (!wasLocked) {
@@ -815,15 +1110,27 @@ object SimBindingManager {
                     surfaceAlert = false
                 )
             }
-            // Immediately tear down active background sockets/streams while app is SIM-locked
             try {
                 MessageWebSocketClient.getInstance(context).disconnect()
             } catch (_: Throwable) {}
             try {
                 SseNotificationStreamClient.stop(pausedByUser = false)
             } catch (_: Throwable) {}
+            scope.launch {
+                runCatching {
+                    app.platform.client.core.call.service.CallCoordinator.getInstance(context).endCall("SIM removed")
+                }
+            }
+
+            // Immediately request auto-logout (preserving local encrypted DB)
+            _logoutSignals.tryEmit(
+                SimAutoLogoutEvent(
+                    reason = newLock.reason,
+                    title = newLock.title,
+                    message = newLock.message
+                )
+            )
         } else if (wasLocked) {
-            // Bound SIM reinserted or re-authorized -> restore realtime channels cleanly
             try {
                 val sm = SessionManager.getInstance(context)
                 if (sm.isLoggedIn() && NetworkModule.isOnline(context)) {
