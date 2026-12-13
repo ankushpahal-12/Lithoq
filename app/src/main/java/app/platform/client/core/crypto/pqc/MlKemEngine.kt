@@ -1,5 +1,6 @@
 package app.platform.client.core.crypto.pqc
 
+import org.bouncycastle.crypto.digests.SHAKEDigest
 import org.bouncycastle.pqc.crypto.mlkem.MLKEMExtractor
 import org.bouncycastle.pqc.crypto.mlkem.MLKEMGenerator
 import org.bouncycastle.pqc.crypto.mlkem.MLKEMKeyGenerationParameters
@@ -18,6 +19,10 @@ import java.security.Security
  * for quantum-resistant E2EE session establishment and prekey pools.
  */
 object MlKemEngine {
+
+    const val PUBLIC_KEY_SIZE = 1568
+    const val PRIVATE_KEY_SIZE = 3168
+    const val CIPHERTEXT_SIZE = 1568
 
     init {
         if (Security.getProvider("BCPQC") == null) {
@@ -72,6 +77,14 @@ object MlKemEngine {
     }
 
     /**
+     * Deterministically generates an ML-KEM-1024 keypair from a 32-byte seed using SHAKE-256 XOF.
+     */
+    fun fromSeed(seed: ByteArray): KeyPair {
+        require(seed.size == 32) { "Seed must be strictly 32 bytes" }
+        return generateKeyPair(Shake256Random(seed))
+    }
+
+    /**
      * Encapsulates a shared secret against a recipient's ML-KEM-1024 public key.
      * Returns the shared secret (32 bytes) and ciphertext (1568 bytes).
      */
@@ -93,5 +106,17 @@ object MlKemEngine {
         val privParams = MLKEMPrivateKeyParameters(MLKEMParameters.ml_kem_1024, privateKeyBytes)
         val kemExt = MLKEMExtractor(privParams)
         return kemExt.extractSecret(cipherText)
+    }
+
+    private class Shake256Random(seed: ByteArray) : SecureRandom() {
+        private val shake = SHAKEDigest(256)
+
+        init {
+            shake.update(seed, 0, seed.size)
+        }
+
+        override fun nextBytes(bytes: ByteArray) {
+            shake.doOutput(bytes, 0, bytes.size)
+        }
     }
 }

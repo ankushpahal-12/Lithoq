@@ -1,8 +1,12 @@
 package app.platform.client.ui.screens.login
 
+import android.app.Activity
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import app.platform.client.core.crypto.vault.BackupStoragePreferences
 import app.platform.client.core.database.dao.ConversationDao
 import app.platform.client.core.database.engine.LithoqDatabase
 import app.platform.client.core.network.NetworkEnvironmentConfig
@@ -17,7 +21,12 @@ import app.platform.client.core.security.sim.SimBindingManager
 import app.platform.client.core.security.suicide.DuressSecurityManager
 import app.platform.client.core.session.SessionManager
 import app.platform.client.repository.AccountRepository
+import app.platform.client.repository.ChatBackupConsentRequiredException
+import app.platform.client.repository.ChatBackupDriveAccountMismatchException
+import app.platform.client.repository.ChatBackupLocalFileRequiredException
 import app.platform.client.repository.ChatBackupRepository
+import app.platform.client.repository.ChatBackupWebDavCredentialsRequiredException
+import app.platform.client.repository.backup.GoogleDriveAuthManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -915,8 +924,96 @@ class LoginViewModel(
         _uiState.update { it.copy(isChatBackupPinVisible = !it.isChatBackupPinVisible) }
     }
 
-    fun submitChatBackupPin(context: Context) {
-        val pin = _uiState.value.chatBackupPin.trim()
+    fun consumePendingDriveConsent() {
+        _uiState.update { it.copy(pendingDriveConsentIntent = null) }
+    }
+
+    fun consumePendingLocalRestorePicker() {
+        _uiState.update { it.copy(pendingLocalRestorePicker = false) }
+    }
+
+    fun onGoogleDriveConsentResult(context: Context, resultCode: Int, data: Intent?) {
+        _uiState.update { it.copy(pendingDriveConsentIntent = null) }
+        if (resultCode != Activity.RESULT_OK || data == null) {
+            _uiState.update {
+                it.copy(
+                    activeBottomSheet = LoginBottomSheetType.WRONG_PIN,
+                    bottomSheetTitle = "Google Drive Cancelled",
+                    bottomSheetDescription = "Authorize Google Drive access to restore your encrypted chat backup."
+                )
+            }
+            return
+        }
+        viewModelScope.launch {
+            GoogleDriveAuthManager.parseResolutionResult(context, data).fold(
+                onSuccess = { token -> submitChatBackupPin(context, driveAccessToken = token) },
+                onFailure = { err ->
+                    _uiState.update {
+                        it.copy(
+                            activeBottomSheet = LoginBottomSheetType.WRONG_PIN,
+                            bottomSheetTitle = "Google Drive Failed",
+                            bottomSheetDescription = err.message ?: "Unable to authorize Google Drive."
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun onLocalRestoreUriSelected(context: Context, uri: Uri?) {
+        _uiState.update { it.copy(pendingLocalRestorePicker = false) }
+        if (uri == null) return
+        submitChatBackupPin(context, localFileUri = uri)
+    }
+
+    fun onWebDavUrlChanged(value: String) {
+        _uiState.update { it.copy(webDavUrlInput = value) }
+    }
+
+    fun onWebDavUsernameChanged(value: String) {
+        _uiState.update { it.copy(webDavUsernameInput = value) }
+    }
+
+    fun onWebDavPasswordChanged(value: String) {
+        _uiState.update { it.copy(webDavPasswordInput = value) }
+    }
+
+    fun switchGoogleAccountForChatRestore(context: Context) {
+        viewModelScope.launch {
+            when (val auth = GoogleDriveAuthManager.authorizeDriveAppData(context, forceAccountPicker = true)) {
+                is GoogleDriveAuthManager.DriveAuthOutcome.Authorized -> {
+                    _uiState.update { it.copy(showSwitchDriveAccountButton = false, activeBottomSheet = LoginBottomSheetType.NONE) }
+                    submitChatBackupPin(context, driveAccessToken = auth.accessToken)
+                }
+                is GoogleDriveAuthManager.DriveAuthOutcome.ResolutionRequired -> {
+                    _uiState.update {
+                        it.copy(
+                            showSwitchDriveAccountButton = false,
+                            activeBottomSheet = LoginBottomSheetType.NONE,
+                            pendingDriveConsentIntent = auth.pendingIntent
+                        )
+                    }
+                }
+                is GoogleDriveAuthManager.DriveAuthOutcome.Unavailable -> {
+                    _uiState.update {
+                        it.copy(
+                            activeBottomSheet = LoginBottomSheetType.WRONG_PIN,
+                            bottomSheetTitle = "Google Drive Unavailable",
+                            bottomSheetDescription = auth.reason
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun submitChatBackupPin(
+        context: Context,
+        driveAccessToken: String? = null,
+        localFileUri: Uri? = null
+    ) {
+        val state = _uiState.value
+        val pin = state.chatBackupPin.trim()
         if (pin.length != 6) {
             _uiState.update {
                 it.copy(
@@ -928,28 +1025,89 @@ class LoginViewModel(
             return
         }
 
+        val webDavCfg = state.webDavUrlInput.trim().takeIf { it.isNotEmpty() }?.let { url ->
+            val user = state.webDavUsernameInput.trim()
+            val pass = state.webDavPasswordInput
+            if (user.isNotEmpty() && pass.isNotEmpty()) {
+                BackupStoragePreferences.WebDavConfig(url, user, pass)
+            } else {
+                null
+            }
+        }
+
         viewModelScope.launch {
             _uiState.update {
                 it.copy(
+                    showSwitchDriveAccountButton = false,
                     activeBottomSheet = LoginBottomSheetType.PROCESSING,
                     bottomSheetTitle = "Decrypting Chats",
-                    bottomSheetDescription = "Downloading cloud archive & sealing hardware split-shares...",
+                    bottomSheetDescription = "Verifying archive & sealing hardware split-shares...",
                     processingStep = 3
                 )
             }
 
-            chatBackupRepository.downloadAndDecryptChatsWithPin(context, pin).fold(
+            chatBackupRepository.downloadAndDecryptChatsWithPin(
+                context = context,
+                pin6 = pin,
+                driveAccessToken = driveAccessToken,
+                localFileUri = localFileUri,
+                webDavOverride = webDavCfg
+            ).fold(
                 onSuccess = {
                     _uiState.update {
                         it.copy(
                             chatBackupPin = "",
                             pendingChatBackupStatus = null,
+                            showSwitchDriveAccountButton = false,
+                            showWebDavRestoreInputs = false,
                             currentStep = LoginStep.SUCCESS,
                             activeBottomSheet = LoginBottomSheetType.NONE
                         )
                     }
                 },
                 onFailure = { err ->
+                    when (err) {
+                        is ChatBackupConsentRequiredException -> {
+                            _uiState.update {
+                                it.copy(
+                                    activeBottomSheet = LoginBottomSheetType.NONE,
+                                    pendingDriveConsentIntent = err.pendingIntent
+                                )
+                            }
+                            return@fold
+                        }
+                        is ChatBackupDriveAccountMismatchException -> {
+                            _uiState.update {
+                                it.copy(
+                                    showSwitchDriveAccountButton = true,
+                                    activeBottomSheet = LoginBottomSheetType.WRONG_PIN,
+                                    bottomSheetTitle = "Wrong Google Account",
+                                    bottomSheetDescription = err.message ?: "No backup found in this Google Drive account. Switch Google Account to pick the right one (0 PIN attempts spent)."
+                                )
+                            }
+                            return@fold
+                        }
+                        is ChatBackupLocalFileRequiredException -> {
+                            _uiState.update {
+                                it.copy(
+                                    activeBottomSheet = LoginBottomSheetType.NONE,
+                                    pendingLocalRestorePicker = true
+                                )
+                            }
+                            return@fold
+                        }
+                        is ChatBackupWebDavCredentialsRequiredException -> {
+                            _uiState.update {
+                                it.copy(
+                                    showWebDavRestoreInputs = true,
+                                    activeBottomSheet = LoginBottomSheetType.WRONG_PIN,
+                                    bottomSheetTitle = "WebDAV Credentials Needed",
+                                    bottomSheetDescription = err.message ?: "Enter your HTTPS WebDAV folder URL, username, and app password above."
+                                )
+                            }
+                            return@fold
+                        }
+                    }
                     val refreshedStatus = try {
                         when (val st = chatBackupRepository.getChatBackupStatus(context)) {
                             is NetworkResult.Success -> st.data

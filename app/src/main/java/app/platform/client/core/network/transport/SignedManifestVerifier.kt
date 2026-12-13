@@ -2,7 +2,9 @@ package app.platform.client.core.network.transport
 
 import android.content.Context
 import app.platform.client.R
+import app.platform.client.core.crypto.pqc.MlKemEngine
 import app.platform.client.core.network.NetworkEnvironmentConfig
+import app.platform.client.core.network.api.BackupOprfEnclaveKeyResponse
 import app.platform.client.core.network.api.JwksResponse
 import app.platform.client.core.network.api.SignedBridgeManifestResponse
 import app.platform.client.core.network.interceptor.SovereignCertificatePinner
@@ -111,6 +113,52 @@ object SignedManifestVerifier {
         )
     }
 
+    fun verifyOprfEnclaveKey(
+        context: Context?,
+        enclaveKey: BackupOprfEnclaveKeyResponse,
+        jwks: JwksResponse,
+        trustedPins: TrustedManifestKeyPins? = null
+    ): Boolean {
+        if (enclaveKey.keyId.isBlank() ||
+            !enclaveKey.algorithm.equals("ML-KEM-1024", ignoreCase = true) ||
+            enclaveKey.signatureBase64.isBlank()
+        ) {
+            return false
+        }
+        val decodedPub = try {
+            Base64.getDecoder().decode(enclaveKey.publicKeyBase64.trim())
+        } catch (_: Exception) {
+            return false
+        }
+        if (decodedPub.size != MlKemEngine.PUBLIC_KEY_SIZE) {
+            return false
+        }
+        val nowMs = System.currentTimeMillis()
+        val issuedMs = parseInstantMsOrNull(enclaveKey.issuedAt) ?: return false
+        val expiresMs = parseInstantMsOrNull(enclaveKey.expiresAt) ?: return false
+        if (expiresMs <= nowMs) return false
+        if (issuedMs > nowMs + MAX_CLOCK_SKEW_MS) return false
+        if (expiresMs <= issuedMs || (expiresMs - issuedMs) > MAX_MANIFEST_LIFETIME_MS) return false
+
+        val canonical = listOf(
+            "LITHOQ_OPRF_KEM_V1",
+            enclaveKey.keyId.trim(),
+            enclaveKey.algorithm.trim(),
+            enclaveKey.publicKeyBase64.trim(),
+            enclaveKey.issuedAt.trim(),
+            enclaveKey.expiresAt.trim()
+        ).joinToString("|")
+
+        return verifyCompositeSignatureAgainstJwks(
+            context = context,
+            payloadBytes = canonical.toByteArray(StandardCharsets.UTF_8),
+            signatureBase64 = enclaveKey.signatureBase64,
+            jwks = jwks,
+            trustedPins = trustedPins,
+            allowUnpinnedInDebug = true
+        )
+    }
+
     /**
      * Verifies a mandatory composite RSA-SHA256~ML-DSA-44 signature produced by identity-service
      * strictly against out-of-band pinned RSA and ML-DSA-44 SPKI SHA-256 hashes (no TOFU,
@@ -121,10 +169,13 @@ object SignedManifestVerifier {
         payloadBytes: ByteArray,
         signatureBase64: String,
         jwks: JwksResponse,
-        trustedPins: TrustedManifestKeyPins? = null
+        trustedPins: TrustedManifestKeyPins? = null,
+        allowUnpinnedInDebug: Boolean = false
     ): Boolean {
         val resolvedPins = trustedPins ?: resolveConfiguredPins(context)
-        if (!resolvedPins.isComplete()) {
+        val pinsComplete = resolvedPins.isComplete()
+        val enforcePins = !allowUnpinnedInDebug || !NetworkEnvironmentConfig.isDebugBuild || pinsComplete
+        if (enforcePins && !pinsComplete) {
             return false
         }
         if (signatureBase64.isBlank()) return false
@@ -151,9 +202,11 @@ object SignedManifestVerifier {
         } catch (_: Exception) {
             return false
         }
-        val rsaSpkiHex = computeSpkiSha256Hex(rsaPublicKey.encoded)
-        if (!containsConstantTime(resolvedPins.rsaSpkiSha256Pins, rsaSpkiHex)) {
-            return false
+        if (enforcePins) {
+            val rsaSpkiHex = computeSpkiSha256Hex(rsaPublicKey.encoded)
+            if (!containsConstantTime(resolvedPins.rsaSpkiSha256Pins, rsaSpkiHex)) {
+                return false
+            }
         }
 
         // 2. Locate & pin-verify Post-Quantum ML-DSA-44 (DILITHIUM2) signing key from JWKS
@@ -166,9 +219,11 @@ object SignedManifestVerifier {
         } catch (_: Exception) {
             return false
         }
-        val pqcSpkiHex = computeSpkiSha256Hex(pqcBytes)
-        if (!containsConstantTime(resolvedPins.pqcSpkiSha256Pins, pqcSpkiHex)) {
-            return false
+        if (enforcePins) {
+            val pqcSpkiHex = computeSpkiSha256Hex(pqcBytes)
+            if (!containsConstantTime(resolvedPins.pqcSpkiSha256Pins, pqcSpkiHex)) {
+                return false
+            }
         }
 
         // 3. Verify BOTH Classical RSA-SHA256 AND Post-Quantum ML-DSA-44 signatures

@@ -27,6 +27,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteForever
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.NotificationsOff
@@ -67,6 +68,7 @@ import app.platform.client.ui.screens.chat.components.SovereignCircularAvatar
 import app.platform.client.ui.screens.chat.getSovereignGradient
 import app.platform.client.ui.screens.settings.components.SettingsBottomSheet
 import app.platform.client.ui.theme.LithoqMetrics
+import app.platform.client.core.security.privacy.ConfidentialChatPolicy
 import app.platform.client.ui.theme.LithoqMotion
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -816,6 +818,8 @@ fun GroupInfoModal(
     onAddMemberClick: () -> Unit = {},
     onOpenGroupSettings: () -> Unit = {},
     isMuted: Boolean = false,
+    isConfidential: Boolean = false,
+    onConfidentialClick: () -> Unit = {},
     onOpenGroupNotifications: () -> Unit = {},
     onLeaveGroupClick: () -> Unit = {},
     canEditGroupAvatar: Boolean = false,
@@ -1274,6 +1278,18 @@ fun GroupInfoModal(
                             trailingColor = textMuted,
                             horizontalPadding = metrics.screenPaddingH,
                             onClick = onOpenGroupNotifications
+                        )
+
+                        GroupSeamlessActionRow(
+                            icon = Icons.Default.Lock,
+                            iconTint = if (isConfidential) primaryTeal else textSecondary,
+                            title = "Confidential chat",
+                            subtitle = ConfidentialChatPolicy.formatSettingSubtitle(isConfidential),
+                            textPrimary = textPrimary,
+                            textSecondary = if (isConfidential) primaryTeal else textSecondary,
+                            trailingColor = textMuted,
+                            horizontalPadding = metrics.screenPaddingH,
+                            onClick = onConfidentialClick
                         )
 
                         GroupSeamlessActionRow(

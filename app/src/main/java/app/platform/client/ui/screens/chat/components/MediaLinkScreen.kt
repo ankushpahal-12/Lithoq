@@ -202,7 +202,9 @@ fun MediaLinkScreen(
     onOpenDocumentMessage: ((ChatMessage) -> Unit)? = null,
     onPlayAudioMessage: ((ChatMessage) -> Unit)? = null,
     onToggleStarMedia: ((ChatMessage) -> Unit)? = null,
-    onForwardMedia: ((ChatMessage) -> Unit)? = null
+    onForwardMedia: ((ChatMessage) -> Unit)? = null,
+    isConfidentialChat: Boolean = false,
+    viewerWatermarkLabel: String = ""
 ) {
     BackHandler(enabled = isOpen) {
         onClose()
@@ -230,6 +232,7 @@ fun MediaLinkScreen(
 
         // Built-in lightbox fallback when launched from Home Global Search, Group Info, or User Profile
         var embeddedLightboxList by remember { mutableStateOf<List<ChatMessage>>(emptyList()) }
+        var embeddedLightboxConfidentialFlags by remember { mutableStateOf<List<Boolean>>(emptyList()) }
         var embeddedLightboxIndex by remember { mutableStateOf<Int?>(null) }
 
         val focusRequester = remember { FocusRequester() }
@@ -499,6 +502,10 @@ fun MediaLinkScreen(
                 callback(msgList, index)
             } else {
                 embeddedLightboxList = msgList
+                embeddedLightboxConfidentialFlags = list.map { item ->
+                    item.message.isConfidential ||
+                        availableChats.any { it.id == item.conversationId && it.isConfidential }
+                }
                 embeddedLightboxIndex = index
             }
         }
@@ -1220,12 +1227,19 @@ fun MediaLinkScreen(
 
             // Embedded Lightbox fallback when opened without external lightbox handler (Home Global Search / Group Info / Profile)
             embeddedLightboxIndex?.let { startIdx ->
+                val currentEmbeddedIdx = startIdx.coerceIn(0, (embeddedLightboxList.size - 1).coerceAtLeast(0))
+                val currentEmbeddedMsg = embeddedLightboxList.getOrNull(currentEmbeddedIdx)
+                val isEmbeddedChatConfidential = isConfidentialChat ||
+                    (currentEmbeddedMsg?.isConfidential == true) ||
+                    (embeddedLightboxConfidentialFlags.getOrNull(currentEmbeddedIdx) == true)
                 MediaLightBoxViewer(
                     isOpen = embeddedLightboxList.isNotEmpty(),
                     mediaList = embeddedLightboxList,
-                    initialIndex = startIdx.coerceIn(0, (embeddedLightboxList.size - 1).coerceAtLeast(0)),
+                    initialIndex = currentEmbeddedIdx,
                     downloadingTicketIds = downloadingTicketIds,
                     mediaTransfers = mediaTransfers,
+                    isConfidentialChat = isEmbeddedChatConfidential,
+                    viewerWatermarkLabel = viewerWatermarkLabel,
                     onClose = { embeddedLightboxIndex = null },
                     onToggleStar = { msg ->
                         if (onToggleStarMedia != null) {

@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Group
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.NotificationsOff
@@ -58,6 +59,8 @@ import androidx.compose.ui.unit.sp
 import app.platform.client.core.network.NetworkModule
 import app.platform.client.core.network.api.SovereignChunkCrypto
 import app.platform.client.core.network.model.NetworkResult
+import app.platform.client.core.security.privacy.ConfidentialChatPolicy
+import app.platform.client.core.session.SessionManager
 import app.platform.client.repository.MessageRepository
 import app.platform.client.repository.PeerSharedGroupInfo
 import app.platform.client.repository.PeerUserProfileData
@@ -69,6 +72,7 @@ import app.platform.client.ui.screens.chat.components.MediaLightBoxViewer
 import app.platform.client.ui.screens.chat.components.MessageMuteNotificationsScreen
 import app.platform.client.ui.screens.chat.components.SafetyNumberBottomSheet
 import app.platform.client.ui.screens.chat.components.SovereignCircularAvatar
+import app.platform.client.ui.screens.chat.components.TurnOffConfidentialConfirmationSheet
 import app.platform.client.ui.screens.settings.components.SettingsBottomSheet
 import app.platform.client.ui.theme.LithoqMetrics
 import app.platform.client.ui.theme.LithoqMotion
@@ -97,6 +101,7 @@ fun UserProfileOverlay(
     initialDisplayName: String = "",
     initialUsername: String = "",
     initialIsBlocked: Boolean = false,
+    externalIsConfidential: Boolean? = null,
     onClose: () -> Unit,
     onMessageClick: (peerId: String, displayName: String, username: String) -> Unit = { _, _, _ -> },
     onAudioCallClick: (peerId: String, displayName: String) -> Unit = { _, _ -> },
@@ -105,6 +110,7 @@ fun UserProfileOverlay(
     onBlockStateChanged: (peerId: String, isBlocked: Boolean) -> Unit = { _, _ -> },
     onMuteStateChanged: (peerId: String, isMuted: Boolean) -> Unit = { _, _ -> },
     onDisappearingTimerChanged: (peerId: String, seconds: Long) -> Unit = { _, _ -> },
+    onConfidentialChanged: ((peerId: String, enabled: Boolean) -> Unit)? = null,
     onJumpToChatMessage: ((conversationId: String, messageId: String, displayName: String, username: String) -> Unit)? = null
 ) {
     BackHandler(enabled = isOpen) {
@@ -121,6 +127,7 @@ fun UserProfileOverlay(
             initialDisplayName = initialDisplayName,
             initialUsername = initialUsername,
             initialIsBlocked = initialIsBlocked,
+            externalIsConfidential = externalIsConfidential,
             onBackClick = onClose,
             onMessageClick = onMessageClick,
             onAudioCallClick = onAudioCallClick,
@@ -129,6 +136,7 @@ fun UserProfileOverlay(
             onBlockStateChanged = onBlockStateChanged,
             onMuteStateChanged = onMuteStateChanged,
             onDisappearingTimerChanged = onDisappearingTimerChanged,
+            onConfidentialChanged = onConfidentialChanged,
             onJumpToChatMessage = onJumpToChatMessage
         )
     }
@@ -150,6 +158,7 @@ fun UserProfileScreen(
     initialDisplayName: String = "",
     initialUsername: String = "",
     initialIsBlocked: Boolean = false,
+    externalIsConfidential: Boolean? = null,
     onBackClick: () -> Unit,
     onMessageClick: (peerId: String, displayName: String, username: String) -> Unit = { _, _, _ -> },
     onAudioCallClick: (peerId: String, displayName: String) -> Unit = { _, _ -> },
@@ -158,6 +167,7 @@ fun UserProfileScreen(
     onBlockStateChanged: (peerId: String, isBlocked: Boolean) -> Unit = { _, _ -> },
     onMuteStateChanged: (peerId: String, isMuted: Boolean) -> Unit = { _, _ -> },
     onDisappearingTimerChanged: (peerId: String, seconds: Long) -> Unit = { _, _ -> },
+    onConfidentialChanged: ((peerId: String, enabled: Boolean) -> Unit)? = null,
     onJumpToChatMessage: ((conversationId: String, messageId: String, displayName: String, username: String) -> Unit)? = null
 ) {
     val context = LocalContext.current
@@ -205,7 +215,8 @@ fun UserProfileScreen(
                 mediaMessages = emptyList(),
                 sharedGroups = emptyList(),
                 accountStatus = "ACTIVE",
-                backendSynced = false
+                backendSynced = false,
+                isConfidential = externalIsConfidential ?: false
             )
         )
     }
@@ -224,6 +235,7 @@ fun UserProfileScreen(
     var showReportBlockSheet by remember { mutableStateOf(false) }
     var showSafetyNumberSheet by remember { mutableStateOf(false) }
     var showDisappearingModal by remember { mutableStateOf(false) }
+    var showTurnOffConfidentialSheet by remember { mutableStateOf(false) }
     var showMuteNotificationsScreen by remember { mutableStateOf(false) }
     var showSharedMediaScreen by remember { mutableStateOf(false) }
     var lightboxMediaIndex by remember { mutableStateOf<Int?>(null) }
@@ -239,7 +251,9 @@ fun UserProfileScreen(
             val loadedTrust = runCatching {
                 messageRepository.getPeerTrustUiStatus(context, peerId)
             }.getOrDefault(MessageRepository.PeerTrustUiStatus())
-            profile = loaded
+            profile = loaded.copy(
+                isConfidential = externalIsConfidential ?: loaded.isConfidential
+            )
             trustStatus = loadedTrust
             if (qrCodePayload.isBlank() && loaded.safetyNumber.isNotBlank()) {
                 qrCodePayload = "lithoq://verify?id=${loaded.peerId}&sn=${loaded.safetyNumber.replace(" ", "")}"
@@ -276,6 +290,12 @@ fun UserProfileScreen(
     LaunchedEffect(peerId) {
         isLoadingProfile = true
         reloadProfile(refreshSafetyFromBackend = false)
+    }
+
+    LaunchedEffect(externalIsConfidential) {
+        if (externalIsConfidential != null && profile.isConfidential != externalIsConfidential) {
+            profile = profile.copy(isConfidential = externalIsConfidential)
+        }
     }
 
     val qrScannerLauncher = rememberLauncherForActivityResult(
@@ -378,6 +398,34 @@ fun UserProfileScreen(
                 profile = profile.copy(isMuted = targetMute)
                 onMuteStateChanged(profile.peerId, targetMute)
             }
+        }
+    }
+
+    fun applyConfidentialMode(enabled: Boolean) {
+        if (profile.isConfidential == enabled) return
+        profile = profile.copy(isConfidential = enabled)
+        if (onConfidentialChanged != null) {
+            onConfidentialChanged.invoke(profile.peerId, enabled)
+        } else {
+            scope.launch {
+                runCatching {
+                    messageRepository.updateConfidentialMode(
+                        context = context,
+                        conversationId = profile.conversationId.ifBlank { profile.peerId },
+                        enabled = enabled
+                    )
+                }
+            }
+        }
+    }
+
+    val viewerWatermarkLabel = remember(context, profile.peerId) {
+        val myHandle = runCatching { SessionManager.getInstance(context).getUsername() }.getOrNull().orEmpty().trim()
+        if (myHandle.isNotBlank()) {
+            val formatted = if (myHandle.startsWith("@")) myHandle else "@$myHandle"
+            "Protected • $formatted"
+        } else {
+            "Protected"
         }
     }
 
@@ -1028,6 +1076,59 @@ fun UserProfileScreen(
                     horizontalPadding = metrics.screenPaddingH,
                     onClick = { showDisappearingModal = true }
                 )
+
+                // Confidential chat row
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            if (profile.isConfidential) {
+                                showTurnOffConfidentialSheet = true
+                            } else {
+                                applyConfidentialMode(true)
+                            }
+                        }
+                        .padding(horizontal = metrics.screenPaddingH, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Lock,
+                        contentDescription = null,
+                        tint = primaryTeal,
+                        modifier = Modifier.size(21.dp)
+                    )
+                    Spacer(modifier = Modifier.width(16.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Confidential chat",
+                            color = textPrimary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            text = ConfidentialChatPolicy.formatSettingSubtitle(profile.isConfidential),
+                            color = if (profile.isConfidential) primaryTeal else textSecondary,
+                            fontSize = 12.sp
+                        )
+                    }
+                    Switch(
+                        checked = profile.isConfidential,
+                        onCheckedChange = { checked ->
+                            if (checked) {
+                                applyConfidentialMode(true)
+                            } else {
+                                showTurnOffConfidentialSheet = true
+                            }
+                        },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = primaryTeal,
+                            uncheckedThumbColor = Color.White,
+                            uncheckedTrackColor = Color(0xFFCBD5E1),
+                            uncheckedBorderColor = Color.Transparent
+                        )
+                    )
+                }
             } else {
                 Spacer(modifier = Modifier.height(12.dp))
             }
@@ -1442,11 +1543,19 @@ fun UserProfileScreen(
         }
     )
 
+    TurnOffConfidentialConfirmationSheet(
+        isOpen = showTurnOffConfidentialSheet,
+        onConfirmTurnOff = { applyConfidentialMode(false) },
+        onDismiss = { showTurnOffConfidentialSheet = false }
+    )
+
     lightboxMediaIndex?.let { startIndex ->
         MediaLightBoxViewer(
             isOpen = safeMediaList.isNotEmpty(),
             mediaList = safeMediaList,
             initialIndex = startIndex.coerceIn(0, (safeMediaList.size - 1).coerceAtLeast(0)),
+            isConfidentialChat = profile.isConfidential,
+            viewerWatermarkLabel = viewerWatermarkLabel,
             onClose = { lightboxMediaIndex = null },
             onToggleStar = { mediaMsg ->
                 val nextStarred = !mediaMsg.isStarred
@@ -1469,6 +1578,8 @@ fun UserProfileScreen(
         conversationId = profile.conversationId.ifBlank { profile.peerId },
         title = profile.displayName,
         subtitle = "Media, links, and docs",
+        isConfidentialChat = profile.isConfidential,
+        viewerWatermarkLabel = viewerWatermarkLabel,
         onClose = { showSharedMediaScreen = false },
         onJumpToMessage = { convId, msgId ->
             showSharedMediaScreen = false

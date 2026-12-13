@@ -64,6 +64,8 @@ import app.platform.client.core.network.api.FileTransferFailureReason
 import app.platform.client.core.network.api.SovereignChunkCrypto
 import app.platform.client.core.notifications.BlockedGroupMessageMode
 import app.platform.client.core.notifications.PushNotificationCoordinator
+import app.platform.client.core.security.privacy.ConfidentialChatPolicy
+import app.platform.client.core.security.privacy.DisplayPrivacyShield
 import app.platform.client.core.session.SessionManager
 import app.platform.client.ui.screens.chat.components.*
 import app.platform.client.ui.screens.chat.components.group.ContactListScreen
@@ -107,6 +109,7 @@ fun ChatConversationScreen(
     chat: ChatItem,
     onBackClick: () -> Unit,
     onPeerBlockStateChanged: (peerId: String, isBlocked: Boolean) -> Unit = { _, _ -> },
+    onConfidentialChanged: (peerId: String, enabled: Boolean) -> Unit = { _, _ -> },
     onOpenPeerChatFromProfile: ((peerId: String, displayName: String, username: String) -> Unit)? = null,
     onGroupLeft: ((String) -> Unit)? = null,
     initialFocusedMessageId: String? = null,
@@ -201,6 +204,13 @@ fun ChatConversationScreen(
         }
     }
 
+    LaunchedEffect(uiState.peerId, uiState.isConfidential) {
+        val convId = uiState.peerId
+        if (convId.isNotBlank()) {
+            onConfidentialChanged(convId, uiState.isConfidential)
+        }
+    }
+
     // Handle physical / system back press
     BackHandler {
         viewModel.stopAudioPlayback()
@@ -274,7 +284,7 @@ fun ChatConversationScreen(
         onSaveOrOpenMedia = { rawDescriptor ->
             val displayName = ChatFileHelper.resolveDisplayNames(context, rawDescriptor, isFromMe = false).primaryName
             val parsedBlobId = SovereignChunkCrypto.decodeDescriptor(rawDescriptor)?.blobId.orEmpty()
-            viewModel.downloadAndOpenMedia(context, rawDescriptor) { file, mimeType ->
+            viewModel.saveOrOpenMediaIfAllowed(context, rawDescriptor) { file, mimeType ->
                 viewModel.showFileOpenErrorIfNeeded(context, file, mimeType, displayName, parsedBlobId)
             }
         },
@@ -295,7 +305,11 @@ fun ChatConversationScreen(
             viewModel.updateGroupAdmins(newAdmins, context)
         },
         onUpdateGroupPolicies = { newPolicies ->
+            val prevConfidential = uiState.isConfidential
             viewModel.updateGroupPolicies(newPolicies, context)
+            if (newPolicies.isConfidential != prevConfidential) {
+                onConfidentialChanged(uiState.peerId.ifBlank { chat.id }, newPolicies.isConfidential)
+            }
         },
         onMessageLongPress = { message -> viewModel.openMessageActions(message) },
         onDismissMessageActions = { viewModel.closeMessageActions() },
@@ -304,7 +318,7 @@ fun ChatConversationScreen(
         onForwardMessage = { message -> viewModel.startForward(message, context) },
         onConfirmForward = { targets, msg -> viewModel.forwardMessageToChats(context, targets, msg) },
         onCancelForward = { viewModel.cancelForward() },
-        onCopyMessage = { message -> MessageFunctions.copyMessageText(context, message.text) },
+        onCopyMessage = { message -> viewModel.copyMessageIfAllowed(context, message) },
         onToggleStar = { message -> viewModel.toggleStar(context, message) },
         onTogglePin = { message -> viewModel.togglePin(context, message) },
         onOpenMessageInfo = { message -> viewModel.openMessageInfo(message) },
@@ -363,7 +377,13 @@ fun ChatConversationScreen(
                 }
             }
         },
-        onAvatarScrubError = { msg -> viewModel.showAvatarScrubError(msg) }
+        onAvatarScrubError = { msg -> viewModel.showAvatarScrubError(msg) },
+        onToggleConfidentialMode = { enabled ->
+            viewModel.setConfidentialMode(context, enabled)
+            onConfidentialChanged(uiState.peerId.ifBlank { chat.id }, enabled)
+        },
+        onOpenConfidentialInfo = { viewModel.setConfidentialInfoVisible(true) },
+        onDismissConfidentialInfo = { viewModel.setConfidentialInfoVisible(false) }
     )
 }
 
@@ -452,7 +472,10 @@ fun ChatConversationContent(
     onLeaveGroupConfirmed: () -> Unit = {},
     onAvatarScrubError: (String) -> Unit = {},
     onSyncBlockStateFromProfile: (String, Boolean) -> Unit = { _, _ -> },
-    onOpenPeerChatFromProfile: ((peerId: String, displayName: String, username: String) -> Unit)? = null
+    onOpenPeerChatFromProfile: ((peerId: String, displayName: String, username: String) -> Unit)? = null,
+    onToggleConfidentialMode: (Boolean) -> Unit = {},
+    onOpenConfidentialInfo: () -> Unit = {},
+    onDismissConfidentialInfo: () -> Unit = {}
 ) {
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
@@ -467,7 +490,48 @@ fun ChatConversationContent(
     var isMediaLinksOpen by remember(uiState.peerId) { mutableStateOf(false) }
     var pendingChatLinkUrl by remember(uiState.peerId) { mutableStateOf<String?>(null) }
     var showOverflowBlockConfirm by remember { mutableStateOf(false) }
+    var showTurnOffConfidentialConfirm by remember { mutableStateOf(false) }
     var memberProfileTarget by remember { mutableStateOf<PeerProfileNavTarget?>(null) }
+
+    val canManageConfidential = remember(uiState.isGroup, uiState.groupMembers) {
+        if (!uiState.isGroup) {
+            true
+        } else {
+            val myId = SessionManager.getInstance(context).getAccountId().orEmpty()
+            val myMember = uiState.groupMembers.firstOrNull {
+                (myId.isNotBlank() && it.id == myId) || it.id == "self"
+            }
+            myMember == null ||
+                myMember.role == GroupRole.OWNER ||
+                myMember.role == GroupRole.ADMIN
+        }
+    }
+    val viewerWatermarkLabel = remember(context) {
+        val handle = SessionManager.getInstance(context).getUsername().orEmpty().trim()
+        if (handle.isNotBlank()) {
+            val clean = if (handle.startsWith("@")) handle else "@$handle"
+            "Protected • $clean"
+        } else {
+            "Protected"
+        }
+    }
+    var isExternalDisplayActive by remember(uiState.isConfidential) {
+        mutableStateOf(
+            uiState.isConfidential &&
+                DisplayPrivacyShield.isExternalOrVirtualDisplayActive(context)
+        )
+    }
+    DisposableEffect(context, uiState.isConfidential) {
+        if (!uiState.isConfidential) {
+            isExternalDisplayActive = false
+            onDispose {}
+        } else {
+            val unregister = DisplayPrivacyShield.registerExternalDisplayListener(context) { active ->
+                isExternalDisplayActive = active
+            }
+            onDispose { unregister() }
+        }
+    }
     var messagePendingDelete by remember { mutableStateOf<ChatMessage?>(null) }
     val expandedBlockedClusterKeys = remember(uiState.peerId, uiState.blockedGroupMode) {
         mutableStateMapOf<String, Boolean>()
@@ -606,14 +670,38 @@ fun ChatConversationContent(
                                             overflow = TextOverflow.Ellipsis
                                         )
                                         Spacer(modifier = Modifier.height(1.dp))
-                                        Text(
-                                            text = uiState.statusSubtitle,
-                                            fontSize = 11.5.sp,
-                                            fontWeight = FontWeight.Normal,
-                                            color = textSecondary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                            modifier = if (uiState.isConfidential) {
+                                                Modifier.clickable { onOpenConfidentialInfo() }
+                                            } else {
+                                                Modifier
+                                            }
+                                        ) {
+                                            if (uiState.isConfidential) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Lock,
+                                                    contentDescription = "Confidential chat",
+                                                    tint = primaryTeal,
+                                                    modifier = Modifier.size(11.dp)
+                                                )
+                                                Text(
+                                                    text = "Confidential •",
+                                                    fontSize = 11.5.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    color = primaryTeal
+                                                )
+                                            }
+                                            Text(
+                                                text = uiState.statusSubtitle,
+                                                fontSize = 11.5.sp,
+                                                fontWeight = FontWeight.Normal,
+                                                color = textSecondary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
                                     }
                                 }
                             },
@@ -709,8 +797,18 @@ fun ChatConversationContent(
                                     },
                                     isGroup = uiState.isGroup,
                                     isMuted = uiState.isMuted,
+                                    isConfidential = uiState.isConfidential,
                                     isBlocked = uiState.isBlocked,
                                     peerDisplayName = uiState.peerName,
+                                    onConfidentialClick = {
+                                        if (!canManageConfidential) {
+                                            onOpenConfidentialInfo()
+                                        } else if (uiState.isConfidential) {
+                                            showTurnOffConfidentialConfirm = true
+                                        } else {
+                                            onToggleConfidentialMode(true)
+                                        }
+                                    },
                                     onBlockToggleClick = { showOverflowBlockConfirm = true },
                                     primaryTeal = primaryTeal,
                                     cardWhite = cardWhite,
@@ -1509,6 +1607,8 @@ fun ChatConversationContent(
             groupAvatarLocalPath = uiState.peerAvatarUrl,
             members = uiState.groupMembers,
             isMuted = uiState.isMuted,
+            isConfidential = uiState.isConfidential,
+            onConfidentialClick = onOpenConfidentialInfo,
             canEditGroupAvatar = canEditGroupIcon,
             canManageMembers = isGroupAdminOrOwner,
             canAddMembers = canAddGroupMembers,
@@ -1559,6 +1659,7 @@ fun ChatConversationContent(
             groupAvatarLocalPath = uiState.peerAvatarUrl,
             members = uiState.groupMembers,
             policies = uiState.groupPolicies,
+            canManageConfidential = canManageConfidential,
             onUpdatePolicies = onUpdateGroupPolicies,
             onSaveAdmins = onSaveGroupAdmins
         )
@@ -1582,6 +1683,7 @@ fun ChatConversationContent(
     MessageFunctionModal(
         isOpen = uiState.isMessageActionsOpen,
         message = uiState.selectedMessageForActions,
+        isConfidentialChat = uiState.isConfidential,
         onDismiss = onDismissMessageActions,
         onReply = onReplyMessage,
         onForward = onForwardMessage,
@@ -1654,6 +1756,7 @@ fun ChatConversationContent(
         initialDisplayName = uiState.peerName,
         initialUsername = uiState.peerUsername,
         initialIsBlocked = uiState.isBlocked,
+        externalIsConfidential = uiState.isConfidential,
         onClose = onCloseContactInfo,
         onMessageClick = { _, _, _ -> onCloseContactInfo() },
         onAudioCallClick = { peerId, name ->
@@ -1675,6 +1778,7 @@ fun ChatConversationContent(
         },
         onMuteStateChanged = { _, muted -> onUpdateChatMuted(muted) },
         onDisappearingTimerChanged = { _, seconds -> onSelectDisappearingDuration(seconds) },
+        onConfidentialChanged = { _, enabled -> onToggleConfidentialMode(enabled) },
         onJumpToChatMessage = { _, msgId, _, _ ->
             onCloseContactInfo()
             onJumpToMessageById(msgId)
@@ -1796,6 +1900,8 @@ fun ChatConversationContent(
         blockedIdentifiers = if (uiState.isGroup) uiState.blockedGroupIdentifiers else emptySet(),
         downloadingTicketIds = uiState.downloadingTicketIds,
         mediaTransfers = uiState.mediaTransfers,
+        isConfidentialChat = uiState.isConfidential,
+        viewerWatermarkLabel = viewerWatermarkLabel,
         onClose = { isMediaLinksOpen = false },
         onJumpToMessage = { _, targetMsgId ->
             isMediaLinksOpen = false
@@ -1806,7 +1912,11 @@ fun ChatConversationContent(
             filteredMedia.getOrNull(idx)?.let { onOpenMediaByDescriptor(it.text) }
         },
         onOpenDocumentMessage = { docMsg ->
-            onSaveOrOpenMedia(docMsg.text)
+            if (uiState.isConfidential || docMsg.isConfidential) {
+                onMediaClick(docMsg.text)
+            } else {
+                onSaveOrOpenMedia(docMsg.text)
+            }
         },
         onPlayAudioMessage = { audioMsg ->
             onAudioToggleClick(audioMsg.id, audioMsg.text)
@@ -1845,6 +1955,8 @@ fun ChatConversationContent(
         downloadingTicketIds = uiState.downloadingTicketIds,
         mediaTransfers = uiState.mediaTransfers,
         viewOnceLocalFilePath = uiState.viewOnceLocalFilePath,
+        isConfidentialChat = uiState.isConfidential,
+        viewerWatermarkLabel = viewerWatermarkLabel,
         onClose = onCloseMediaLightbox,
         onToggleStar = onToggleStar,
         onForward = onForwardMessage,
@@ -1884,9 +1996,11 @@ fun ChatConversationContent(
                     }
                 }
                 FileTransferFailureReason.NO_VIEWER_APP -> {
-                    val path = err.localFilePath
-                    if (!path.isNullOrBlank()) {
-                        ChatFileHelper.shareDecryptedFile(sheetContext, File(path), err.mimeType)
+                    if (!uiState.isConfidential) {
+                        val path = err.localFilePath
+                        if (!path.isNullOrBlank()) {
+                            ChatFileHelper.shareDecryptedFile(sheetContext, File(path), err.mimeType)
+                        }
                     }
                 }
                 FileTransferFailureReason.FILE_EXPIRED_OR_CONSUMED -> Unit
@@ -1921,6 +2035,67 @@ fun ChatConversationContent(
         onClose = { isChatNotificationsOpen = false },
         onMuteStateChanged = onUpdateChatMuted
     )
+
+    ConfidentialChatInfoSheet(
+        isOpen = uiState.isConfidentialInfoOpen,
+        isConfidential = uiState.isConfidential,
+        isGroup = uiState.isGroup,
+        canToggle = canManageConfidential,
+        onTurnOnRequested = { onToggleConfidentialMode(true) },
+        onTurnOffRequested = { showTurnOffConfidentialConfirm = true },
+        onDismiss = onDismissConfidentialInfo
+    )
+
+    TurnOffConfidentialConfirmationSheet(
+        isOpen = showTurnOffConfidentialConfirm,
+        onConfirmTurnOff = { onToggleConfidentialMode(false) },
+        onDismiss = { showTurnOffConfidentialConfirm = false }
+    )
+
+    if (uiState.isConfidential && isExternalDisplayActive) {
+        Surface(
+            modifier = Modifier.fillMaxSize(),
+            color = Color(0xFF0F172A)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 32.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(64.dp)
+                        .clip(CircleShape)
+                        .background(Color.White.copy(alpha = 0.1f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.VisibilityOff,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(30.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.height(16.dp))
+                Text(
+                    text = "Confidential chat hidden",
+                    color = Color.White,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = "Disconnect screen casting or external displays to view this chat.",
+                    color = Color.White.copy(alpha = 0.72f),
+                    fontSize = 13.5.sp,
+                    textAlign = TextAlign.Center
+                )
+            }
+        }
+    }
 }
 
 /**

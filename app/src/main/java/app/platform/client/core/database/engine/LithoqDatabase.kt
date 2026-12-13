@@ -1,8 +1,10 @@
 package app.platform.client.core.database.engine
 
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import app.platform.client.core.database.security.DatabaseAuthRequiredException
 import app.platform.client.core.database.security.UnifiedDatabaseKeyManager
+import app.platform.client.core.security.tamper.TamperDetector
 import net.zetetic.database.sqlcipher.SQLiteConnection
 import net.zetetic.database.sqlcipher.SQLiteDatabase
 import net.zetetic.database.sqlcipher.SQLiteDatabaseHook
@@ -29,7 +31,7 @@ class LithoqDatabase private constructor(
 
     companion object {
         const val DATABASE_NAME = "lithoq_sovereign_identity.db"
-        const val DATABASE_VERSION = 12
+        const val DATABASE_VERSION = 13
 
         @Volatile
         private var instance: LithoqDatabase? = null
@@ -72,9 +74,20 @@ class LithoqDatabase private constructor(
     }
 
     /**
-     * Opens a writable encrypted database instance, zeroizing the passphrase from RAM immediately.
+     * Enforces runtime tamper checks and opens a writable encrypted database instance,
+     * zeroizing the passphrase from RAM immediately.
      */
     fun openWritableDatabase(context: Context): SQLiteDatabase {
+        val isDebuggableApp = runCatching {
+            (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        }.getOrDefault(false)
+        try {
+            TamperDetector.assertPristineForDatabaseMount(isDebuggableApp)
+        } catch (sec: SecurityException) {
+            runCatching { close() }
+            throw sec
+        }
+
         return UnifiedDatabaseKeyManager.withPassphrase(context) { passphrase ->
             val dbFile = context.getDatabasePath(DATABASE_NAME)
             dbFile.parentFile?.mkdirs()
@@ -208,11 +221,13 @@ class LithoqDatabase private constructor(
                 is_muted INTEGER NOT NULL DEFAULT 0,
                 safety_number TEXT NOT NULL DEFAULT '',
                 is_verified INTEGER NOT NULL DEFAULT 1,
-                disappearing_seconds INTEGER NOT NULL DEFAULT 0
+                disappearing_seconds INTEGER NOT NULL DEFAULT 0,
+                is_confidential INTEGER NOT NULL DEFAULT 0
             );
             """.trimIndent()
         )
         try { db.execSQL("ALTER TABLE conversations ADD COLUMN disappearing_seconds INTEGER NOT NULL DEFAULT 0;") } catch (_: Exception) {}
+        try { db.execSQL("ALTER TABLE conversations ADD COLUMN is_confidential INTEGER NOT NULL DEFAULT 0;") } catch (_: Exception) {}
 
         // 7. Encrypted Messages Table
         db.execSQL(
@@ -230,7 +245,8 @@ class LithoqDatabase private constructor(
                 is_starred INTEGER NOT NULL DEFAULT 0,
                 is_pinned INTEGER NOT NULL DEFAULT 0,
                 reply_to_id TEXT,
-                expires_at INTEGER NOT NULL DEFAULT 0
+                expires_at INTEGER NOT NULL DEFAULT 0,
+                is_confidential INTEGER NOT NULL DEFAULT 0
             );
             """.trimIndent()
         )
@@ -238,6 +254,7 @@ class LithoqDatabase private constructor(
         try { db.execSQL("ALTER TABLE messages ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0;") } catch (_: Exception) {}
         try { db.execSQL("ALTER TABLE messages ADD COLUMN reply_to_id TEXT;") } catch (_: Exception) {}
         try { db.execSQL("ALTER TABLE messages ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0;") } catch (_: Exception) {}
+        try { db.execSQL("ALTER TABLE messages ADD COLUMN is_confidential INTEGER NOT NULL DEFAULT 0;") } catch (_: Exception) {}
 
         // 8. Blocked Users Table (Hardware Enforced Sovereign Blocklist)
         db.execSQL(
@@ -275,6 +292,7 @@ class LithoqDatabase private constructor(
                 send_messages_role TEXT NOT NULL DEFAULT 'ALL',
                 send_history_role TEXT NOT NULL DEFAULT 'ADMINS',
                 edit_settings_role TEXT NOT NULL DEFAULT 'ADMINS',
+                is_confidential INTEGER NOT NULL DEFAULT 0,
                 updated_at INTEGER NOT NULL
             );
             """.trimIndent()
@@ -359,6 +377,7 @@ class LithoqDatabase private constructor(
         applyAvatarAndTrustSchemaV8(db)
         applyCallLogsSchemaV11(db)
         applyCallWakeupTokensSchemaV12(db)
+        applyConfidentialChatSchemaV13(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -526,6 +545,22 @@ class LithoqDatabase private constructor(
         }
         if (oldVersion < 12) {
             applyCallWakeupTokensSchemaV12(db)
+        }
+        if (oldVersion < 13) {
+            applyConfidentialChatSchemaV13(db)
+        }
+    }
+
+    private fun applyConfidentialChatSchemaV13(db: SQLiteDatabase) {
+        val statements = listOf(
+            "ALTER TABLE conversations ADD COLUMN is_confidential INTEGER NOT NULL DEFAULT 0;",
+            "ALTER TABLE messages ADD COLUMN is_confidential INTEGER NOT NULL DEFAULT 0;",
+            "ALTER TABLE group_policies ADD COLUMN is_confidential INTEGER NOT NULL DEFAULT 0;"
+        )
+        for (sql in statements) {
+            try {
+                db.execSQL(sql)
+            } catch (_: Exception) {}
         }
     }
 

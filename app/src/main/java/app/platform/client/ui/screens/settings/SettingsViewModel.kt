@@ -1,10 +1,19 @@
 package app.platform.client.ui.screens.settings
 
+import android.app.Activity
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.platform.client.core.call.service.BlindCallTokenManager
 import app.platform.client.core.call.service.CallPrivacyPreferencesManager
+import app.platform.client.core.crypto.prekey.PrekeyReplenishmentManager
+import app.platform.client.core.crypto.vault.BackupStoragePreferences
+import app.platform.client.core.crypto.vault.BackupStorageTarget
+import app.platform.client.core.database.engine.LithoqDatabase
+import app.platform.client.core.database.dao.ConversationDao
+import app.platform.client.core.database.dao.MessageDao
 import app.platform.client.core.network.NetworkEnvironmentConfig
 import app.platform.client.core.network.NetworkModule
 import app.platform.client.core.network.api.BackupVaultStatusResponse
@@ -24,10 +33,18 @@ import app.platform.client.core.security.suicide.DuressSecurityManager
 import app.platform.client.core.session.SessionManager
 import app.platform.client.repository.AccountRepository
 import app.platform.client.repository.CallHistoryRepository
+import app.platform.client.repository.ChatBackupConsentRequiredException
+import app.platform.client.repository.ChatBackupDriveAccountMismatchException
+import app.platform.client.repository.ChatBackupLocalFileRequiredException
 import app.platform.client.repository.ChatBackupRepository
+import app.platform.client.repository.ChatBackupUploadOutcome
+import app.platform.client.repository.ChatBackupWebDavCredentialsRequiredException
 import app.platform.client.repository.MessageRepository
+import app.platform.client.repository.backup.GoogleDriveAuthManager
+import app.platform.client.ui.screens.settings.chatBackup.*
 import app.platform.client.ui.screens.settings.notifications.NotificationSettingsUiState
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -52,7 +69,23 @@ class SettingsViewModel(
     private var isObservingNotifications = false
     private var isObservingTransport = false
     private var isObservingCallPrivacy = false
+    private var isObservingPrivacy = false
     private var loadedForAccountId: String? = null
+    private var pendingUploadPin: String? = null
+    private var pendingUploadZeroFriction: Boolean = false
+    private var pendingPinChangeCurrentPin: String? = null
+    private var pendingPinChangeNewPin: String? = null
+    private var pendingPinChangeInProgress: Boolean = false
+    private var activeTransferJob: Job? = null
+
+    override fun onCleared() {
+        super.onCleared()
+        pendingUploadPin = null
+        pendingPinChangeCurrentPin = null
+        pendingPinChangeNewPin = null
+        pendingPinChangeInProgress = false
+        activeTransferJob?.cancel()
+    }
 
     fun resetNavigation() {
         _uiState.update { it.copy(currentDestination = SettingsDestination.HOME) }
@@ -62,6 +95,7 @@ class SettingsViewModel(
         startObservingNotificationState(context)
         startObservingTransportState()
         startObservingCallPrivacyState(context)
+        startObservingPrivacyState(context)
         refreshBlockedUsersCount(context)
         val sessionManager = SessionManager.getInstance(context)
         val accountId = sessionManager.getAccountId().orEmpty()
@@ -95,6 +129,14 @@ class SettingsViewModel(
                 messagingBaseUrl = NetworkModule.messagingBaseUrl,
                 fileBaseUrl = NetworkModule.fileBaseUrl,
                 isCustodySplitArmedLocally = chatBackupRepository.isZeroFrictionCustodyArmed(context),
+                selectedBackupStorageTarget = chatBackupRepository.getSelectedStorageTarget(context),
+                isDriveConnected = chatBackupRepository.isDriveConnected(context),
+                driveMaskedEmailHint = chatBackupRepository.getDriveMaskedEmailHint(context)
+                    ?: it.chatBackupStatus?.maskedDriveEmail,
+                backupAttention = chatBackupRepository.getBackupAttention(context),
+                webDavUrlInput = it.webDavUrlInput.ifBlank { chatBackupRepository.getSavedWebDavConfig(context)?.serverUrl.orEmpty() },
+                webDavUsernameInput = it.webDavUsernameInput.ifBlank { chatBackupRepository.getSavedWebDavConfig(context)?.username.orEmpty() },
+                webDavPasswordInput = it.webDavPasswordInput.ifBlank { chatBackupRepository.getSavedWebDavConfig(context)?.appPassword.orEmpty() },
                 isAppLockEnabled = DuressSecurityManager.isAppLockEnabled(context),
                 isDuressPinConfigured = DuressSecurityManager.hasDuressPinConfiguredLocally(context)
             )
@@ -620,32 +662,713 @@ class SettingsViewModel(
         }
 
     // =========================================================================
-    // Encrypted Chat Backup (6-Digit PIN + Hardware Enclave Split-Shares)
+    // Dedicated Chat Backup Screen & Unified Single 6-Digit PIN Controls
     // =========================================================================
 
-    fun setChatBackupDialogVisible(context: Context, show: Boolean) {
-        if (show) {
+    fun openChatBackupScreen(context: Context) {
+        val accountId = SessionManager.getInstance(context).getAccountId().orEmpty()
+        val savedDav = chatBackupRepository.getSavedWebDavConfig(context)
+        val armed = chatBackupRepository.isZeroFrictionCustodyArmed(context)
+        val scheduleCfg = BackupStoragePreferences.getScheduleConfig(context, accountId)
+        val dateCfg = BackupStoragePreferences.getDateRangeConfig(context, accountId)
+        _uiState.update {
+            it.copy(
+                currentDestination = SettingsDestination.CHAT_BACKUP,
+                chatBackupError = null,
+                showDriveAccountMismatchSwitch = false,
+                showWebDavRestoreInputs = false,
+                isCustodySplitArmedLocally = armed,
+                selectedBackupStorageTarget = chatBackupRepository.getSelectedStorageTarget(context),
+                isDriveConnected = chatBackupRepository.isDriveConnected(context),
+                driveMaskedEmailHint = chatBackupRepository.getDriveMaskedEmailHint(context)
+                    ?: it.chatBackupStatus?.maskedDriveEmail,
+                backupAttention = chatBackupRepository.getBackupAttention(context),
+                webDavUrlInput = savedDav?.serverUrl ?: it.webDavUrlInput,
+                webDavUsernameInput = savedDav?.username ?: it.webDavUsernameInput,
+                webDavPasswordInput = savedDav?.appPassword ?: it.webDavPasswordInput,
+                chatBackup = it.chatBackup.copy(
+                    viewMode = ChatBackupViewMode.HUB,
+                    activeSheet = ChatBackupSheet.NONE,
+                    scheduleOption = BackupScheduleOption.fromWire(scheduleCfg.scheduleOption),
+                    customIntervalInput = scheduleCfg.customIntervalValue.toString(),
+                    customIntervalUnit = CustomScheduleUnit.fromWire(scheduleCfg.customIntervalUnit),
+                    wifiOnly = scheduleCfg.wifiOnly,
+                    dateRangeOption = BackupDateRangeOption.fromWire(dateCfg.rangeOption),
+                    sinceDateText = dateCfg.sinceDate,
+                    localFromDateText = dateCfg.localFromDate,
+                    localToDateText = dateCfg.localToDate,
+                    currentPinInput = "",
+                    newPinInput = "",
+                    confirmNewPinInput = ""
+                )
+            )
+        }
+        refreshLocalBackupEstimate(context)
+        if (!_uiState.value.isDemoMode) {
+            refreshChatBackupStatus(context)
+        }
+    }
+
+    private fun refreshLocalBackupEstimate(context: Context) {
+        val appContext = context.applicationContext
+        val currentState = _uiState.value
+        val cb = currentState.chatBackup
+        if (currentState.isDemoMode) {
             _uiState.update {
                 it.copy(
-                    showChatBackupDialog = true,
-                    chatBackupError = null,
-                    isCustodySplitArmedLocally = chatBackupRepository.isZeroFrictionCustodyArmed(context)
+                    chatBackup = it.chatBackup.copy(
+                        localChatsCount = 4,
+                        localMessagesCount = 42,
+                        estimatedPayloadBytes = 48_000L
+                    )
                 )
             }
-            if (!_uiState.value.isDemoMode) {
-                refreshChatBackupStatus(context)
+            return
+        }
+        val dateCfg = BackupStoragePreferences.BackupDateRangeConfig(
+            rangeOption = cb.dateRangeOption.wireValue,
+            sinceDate = cb.sinceDateText,
+            localFromDate = cb.localFromDateText,
+            localToDate = cb.localToDateText
+        )
+        val (minTs, maxTs) = BackupStoragePreferences.computeTimestampBounds(
+            rangeConfig = dateCfg,
+            target = currentState.selectedBackupStorageTarget
+        )
+        viewModelScope.launch {
+            val stats = withContext(Dispatchers.IO) {
+                runCatching {
+                    val db = LithoqDatabase.getInstance(appContext).openWritableDatabase(appContext)
+                    MessageDao(db).estimateBackupStatsInRange(minTs, maxTs)
+                }.getOrElse { app.platform.client.core.database.dao.BackupMessageStats(0, 0, 0L) }
+            }
+            _uiState.update {
+                it.copy(
+                    chatBackup = it.chatBackup.copy(
+                        localChatsCount = stats.chatCount,
+                        localMessagesCount = stats.messageCount,
+                        estimatedPayloadBytes = stats.estimatedPayloadBytes
+                    )
+                )
+            }
+        }
+    }
+
+    fun setChatBackupViewMode(mode: ChatBackupViewMode) {
+        _uiState.update {
+            it.copy(
+                chatBackupError = null,
+                chatBackup = it.chatBackup.copy(viewMode = mode)
+            )
+        }
+    }
+
+    fun dismissChatBackupSheet() {
+        _uiState.update {
+            it.copy(
+                chatBackupPinInput = "",
+                confirmChatBackupPinInput = "",
+                chatRestorePinInput = "",
+                chatBackupError = null,
+                showDriveAccountMismatchSwitch = false,
+                isChatPinVisible = false,
+                chatBackup = it.chatBackup.copy(
+                    activeSheet = ChatBackupSheet.NONE,
+                    currentPinInput = "",
+                    newPinInput = "",
+                    confirmNewPinInput = ""
+                )
+            )
+        }
+    }
+
+    fun openStoragePickerSheet() {
+        _uiState.update {
+            it.copy(
+                chatBackupError = null,
+                chatBackup = it.chatBackup.copy(activeSheet = ChatBackupSheet.STORAGE_PICKER)
+            )
+        }
+    }
+
+    fun selectLocalBackupTargetDirect(context: Context) {
+        selectBackupStorageTarget(context, BackupStorageTarget.LOCAL_FILE)
+        _uiState.update {
+            it.copy(
+                feedbackMessage = "Storage set to Local .lqb3 file on this phone.",
+                chatBackup = it.chatBackup.copy(activeSheet = ChatBackupSheet.NONE)
+            )
+        }
+    }
+
+    fun onChatBackupUploadTapped(context: Context) {
+        val state = _uiState.value
+        val storageReady = ChatBackupFormatters.isStorageConfiguredForAction(
+            target = state.selectedBackupStorageTarget,
+            isDriveConnected = state.isDriveConnected,
+            webDavUrl = state.webDavUrlInput,
+            webDavUser = state.webDavUsernameInput,
+            webDavPass = state.webDavPasswordInput
+        )
+        if (!storageReady) {
+            _uiState.update {
+                it.copy(
+                    chatBackupError = null,
+                    chatBackup = it.chatBackup.copy(
+                        activeSheet = ChatBackupSheet.NOT_CONNECTED_ERROR,
+                        pendingBlockedAction = PendingBackupAction.UPLOAD
+                    )
+                )
+            }
+            return
+        }
+
+        val hasCloudBackup = ChatBackupFormatters.hasActiveCloudBackup(state.chatBackupStatus)
+        val armed = state.isCustodySplitArmedLocally
+        when {
+            armed -> uploadEncryptedChats(context, useZeroFrictionSplitShare = true)
+            hasCloudBackup -> _uiState.update {
+                it.copy(
+                    chatBackupPinInput = "",
+                    chatBackupError = null,
+                    chatBackup = it.chatBackup.copy(activeSheet = ChatBackupSheet.VERIFY_EXISTING_PIN)
+                )
+            }
+            else -> {
+                val stagedPin = pendingUploadPin?.takeIf { it.matches(Regex("^[0-9]{6}$")) }
+                if (stagedPin != null) {
+                    uploadEncryptedChatsInternal(
+                        context = context,
+                        useZeroFrictionSplitShare = false,
+                        explicitPin = stagedPin,
+                        driveAccessToken = null,
+                        localExportUri = null
+                    )
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            chatBackupPinInput = "",
+                            confirmChatBackupPinInput = "",
+                            chatBackupError = null,
+                            chatBackup = it.chatBackup.copy(
+                                pinOpenedFromSettings = false,
+                                activeSheet = ChatBackupSheet.SET_UNIFIED_PIN
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun onChatBackupRestoreTapped() {
+        val state = _uiState.value
+        val storageReady = ChatBackupFormatters.isStorageConfiguredForAction(
+            target = state.selectedBackupStorageTarget,
+            isDriveConnected = state.isDriveConnected,
+            webDavUrl = state.webDavUrlInput,
+            webDavUser = state.webDavUsernameInput,
+            webDavPass = state.webDavPasswordInput
+        )
+        if (!storageReady) {
+            _uiState.update {
+                it.copy(
+                    chatBackupError = null,
+                    chatBackup = it.chatBackup.copy(
+                        activeSheet = ChatBackupSheet.NOT_CONNECTED_ERROR,
+                        pendingBlockedAction = PendingBackupAction.RESTORE
+                    )
+                )
+            }
+            return
+        }
+        _uiState.update {
+            it.copy(
+                chatRestorePinInput = "",
+                chatBackupError = null,
+                showDriveAccountMismatchSwitch = false,
+                chatBackup = it.chatBackup.copy(activeSheet = ChatBackupSheet.RESTORE_PIN)
+            )
+        }
+    }
+
+    fun onTapUnifiedPinRow() {
+        val state = _uiState.value
+        val isPinActive = state.isCustodySplitArmedLocally ||
+            ChatBackupFormatters.hasActiveCloudBackup(state.chatBackupStatus) ||
+            state.chatBackup.unifiedPinSavedLocally
+        if (isPinActive) {
+            _uiState.update {
+                it.copy(
+                    chatBackupError = null,
+                    chatBackup = it.chatBackup.copy(
+                        activeSheet = ChatBackupSheet.CHANGE_PIN,
+                        currentPinInput = "",
+                        newPinInput = "",
+                        confirmNewPinInput = ""
+                    )
+                )
             }
         } else {
             _uiState.update {
                 it.copy(
-                    showChatBackupDialog = false,
                     chatBackupPinInput = "",
                     confirmChatBackupPinInput = "",
-                    chatRestorePinInput = "",
                     chatBackupError = null,
-                    isChatPinVisible = false
+                    chatBackup = it.chatBackup.copy(
+                        pinOpenedFromSettings = true,
+                        activeSheet = ChatBackupSheet.SET_UNIFIED_PIN
+                    )
                 )
             }
+        }
+    }
+
+    fun openDeleteBackupConfirm() {
+        _uiState.update {
+            it.copy(
+                chatBackupError = null,
+                chatBackup = it.chatBackup.copy(activeSheet = ChatBackupSheet.DELETE_CONFIRM)
+            )
+        }
+    }
+
+    fun saveWebDavConfigFromSettings(context: Context) {
+        val cfg = buildWebDavConfigOrNull(_uiState.value)
+        if (cfg == null || !cfg.serverUrl.startsWith("https://", ignoreCase = true)) {
+            _uiState.update {
+                it.copy(feedbackMessage = "Enter a valid HTTPS WebDAV URL, username, and app password.")
+            }
+            return
+        }
+        val accountId = SessionManager.getInstance(context).getAccountId().orEmpty()
+        if (accountId.isNotBlank()) {
+            BackupStoragePreferences.saveWebDavConfig(context, accountId, cfg)
+            BackupStoragePreferences.saveSelectedTarget(context, accountId, BackupStorageTarget.BYO_WEBDAV)
+        }
+        _uiState.update {
+            it.copy(
+                selectedBackupStorageTarget = BackupStorageTarget.BYO_WEBDAV,
+                chatBackupError = null,
+                feedbackMessage = "WebDAV server saved."
+            )
+        }
+    }
+
+    fun selectBackupSchedule(context: Context, option: BackupScheduleOption) {
+        _uiState.update {
+            it.copy(chatBackup = it.chatBackup.copy(scheduleOption = option))
+        }
+        persistSchedulePreferences(context)
+    }
+
+    fun onCustomIntervalChanged(context: Context, v: String) {
+        _uiState.update {
+            it.copy(chatBackup = it.chatBackup.copy(customIntervalInput = v.filter(Char::isDigit).take(3)))
+        }
+        persistSchedulePreferences(context)
+    }
+
+    fun onCustomUnitChanged(context: Context, unit: CustomScheduleUnit) {
+        _uiState.update {
+            it.copy(chatBackup = it.chatBackup.copy(customIntervalUnit = unit))
+        }
+        persistSchedulePreferences(context)
+    }
+
+    fun toggleBackupWifiOnly(context: Context, enabled: Boolean) {
+        _uiState.update {
+            it.copy(chatBackup = it.chatBackup.copy(wifiOnly = enabled))
+        }
+        persistSchedulePreferences(context)
+    }
+
+    private fun persistSchedulePreferences(context: Context) {
+        val accountId = SessionManager.getInstance(context).getAccountId().orEmpty()
+        val cb = _uiState.value.chatBackup
+        if (accountId.isNotBlank()) {
+            BackupStoragePreferences.saveScheduleConfig(
+                context = context,
+                accountId = accountId,
+                scheduleOption = cb.scheduleOption.wireValue,
+                customIntervalValue = cb.customIntervalInput.toIntOrNull()?.coerceIn(1, 365) ?: 12,
+                customIntervalUnit = cb.customIntervalUnit.wireValue,
+                wifiOnly = cb.wifiOnly
+            )
+            PrekeyReplenishmentManager.rescheduleBackgroundJobs(context)
+        }
+    }
+
+    fun selectBackupDateRange(context: Context, option: BackupDateRangeOption) {
+        _uiState.update {
+            it.copy(chatBackup = it.chatBackup.copy(dateRangeOption = option))
+        }
+        persistDateRangeAndRefreshStats(context)
+    }
+
+    fun onSinceDateChanged(context: Context, v: String) {
+        _uiState.update { it.copy(chatBackup = it.chatBackup.copy(sinceDateText = v)) }
+        persistDateRangeAndRefreshStats(context)
+    }
+
+    fun onLocalFromDateChanged(context: Context, v: String) {
+        _uiState.update { it.copy(chatBackup = it.chatBackup.copy(localFromDateText = v)) }
+        persistDateRangeAndRefreshStats(context)
+    }
+
+    fun onLocalToDateChanged(context: Context, v: String) {
+        _uiState.update { it.copy(chatBackup = it.chatBackup.copy(localToDateText = v)) }
+        persistDateRangeAndRefreshStats(context)
+    }
+
+    private fun persistDateRangeAndRefreshStats(context: Context) {
+        val accountId = SessionManager.getInstance(context).getAccountId().orEmpty()
+        val cb = _uiState.value.chatBackup
+        if (accountId.isNotBlank()) {
+            BackupStoragePreferences.saveDateRangeConfig(
+                context = context,
+                accountId = accountId,
+                rangeOption = cb.dateRangeOption.wireValue,
+                sinceDate = cb.sinceDateText,
+                localFromDate = cb.localFromDateText,
+                localToDate = cb.localToDateText
+            )
+        }
+        refreshLocalBackupEstimate(context)
+    }
+
+    fun onCurrentPinInputChanged(v: String) {
+        _uiState.update {
+            it.copy(
+                chatBackupError = null,
+                chatBackup = it.chatBackup.copy(currentPinInput = v.filter(Char::isDigit).take(6))
+            )
+        }
+    }
+
+    fun onNewPinInputChanged(v: String) {
+        _uiState.update {
+            it.copy(
+                chatBackupError = null,
+                chatBackup = it.chatBackup.copy(newPinInput = v.filter(Char::isDigit).take(6))
+            )
+        }
+    }
+
+    fun onConfirmNewPinInputChanged(v: String) {
+        _uiState.update {
+            it.copy(
+                chatBackupError = null,
+                chatBackup = it.chatBackup.copy(confirmNewPinInput = v.filter(Char::isDigit).take(6))
+            )
+        }
+    }
+
+    fun submitSetUnifiedPin(context: Context) {
+        val state = _uiState.value
+        val pin = state.chatBackupPinInput.trim()
+        val confirm = state.confirmChatBackupPinInput.trim()
+        if (!pin.matches(Regex("^[0-9]{6}$"))) {
+            _uiState.update { it.copy(chatBackupError = "Enter a valid 6-digit Backup PIN.") }
+            return
+        }
+        if (pin != confirm) {
+            _uiState.update { it.copy(chatBackupError = "Both 6-digit PIN fields must match.") }
+            return
+        }
+        if (state.chatBackup.pinOpenedFromSettings) {
+            pendingUploadPin = pin
+            _uiState.update {
+                it.copy(
+                    chatBackupPinInput = "",
+                    confirmChatBackupPinInput = "",
+                    chatBackupError = null,
+                    feedbackMessage = "Unified 6-digit PIN ready — will arm on your first backup upload.",
+                    chatBackup = it.chatBackup.copy(
+                        unifiedPinSavedLocally = true,
+                        activeSheet = ChatBackupSheet.NONE
+                    )
+                )
+            }
+        } else {
+            uploadEncryptedChats(context, useZeroFrictionSplitShare = false)
+        }
+    }
+
+    fun submitVerifyExistingPin(context: Context) {
+        val pin = _uiState.value.chatBackupPinInput.trim()
+        if (!pin.matches(Regex("^[0-9]{6}$"))) {
+            _uiState.update { it.copy(chatBackupError = "Enter your existing 6-digit Backup PIN.") }
+            return
+        }
+        if (_uiState.value.isDemoMode) {
+            _uiState.update {
+                it.copy(
+                    isCustodySplitArmedLocally = true,
+                    chatBackupPinInput = "",
+                    chatBackupError = null,
+                    chatBackup = it.chatBackup.copy(activeSheet = ChatBackupSheet.NONE)
+                )
+            }
+            uploadEncryptedChats(context, useZeroFrictionSplitShare = true)
+            return
+        }
+
+        _uiState.update {
+            it.copy(
+                isUploadingChatBackup = true,
+                chatBackupError = null,
+                chatBackup = it.chatBackup.copy(
+                    activeSheet = ChatBackupSheet.TRANSFER_PROGRESS,
+                    transferDirection = BackupTransferDirection.UPLOAD,
+                    transferPercent = 8,
+                    transferStageLabel = "Verifying existing 6-digit PIN...",
+                    transferBytesCurrent = 0L,
+                    transferBytesTotal = 0L
+                )
+            )
+        }
+        activeTransferJob?.cancel()
+        activeTransferJob = viewModelScope.launch {
+            val verifyRes = chatBackupRepository.verifyExistingPinAndArmCustodyOnly(context, pin)
+            verifyRes.onSuccess { isDuress ->
+                if (isDuress) {
+                    _uiState.update {
+                        it.copy(
+                            isUploadingChatBackup = false,
+                            isCustodySplitArmedLocally = false,
+                            chatBackupPinInput = "",
+                            feedbackMessage = "Decoy chats active.",
+                            chatBackup = it.chatBackup.copy(activeSheet = ChatBackupSheet.NONE)
+                        )
+                    }
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            isUploadingChatBackup = false,
+                            isCustodySplitArmedLocally = true,
+                            chatBackupPinInput = "",
+                            chatBackupError = null,
+                            chatBackup = it.chatBackup.copy(
+                                activeSheet = ChatBackupSheet.NONE,
+                                unifiedPinSavedLocally = true
+                            )
+                        )
+                    }
+                    uploadEncryptedChats(context, useZeroFrictionSplitShare = true)
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isUploadingChatBackup = false,
+                        chatBackupError = err.message ?: "Incorrect 6-digit Backup PIN.",
+                        chatBackup = it.chatBackup.copy(activeSheet = ChatBackupSheet.VERIFY_EXISTING_PIN)
+                    )
+                }
+            }
+        }
+    }
+
+    fun submitChangeUnifiedPin(
+        context: Context,
+        driveAccessToken: String? = null,
+        localExportUri: Uri? = null
+    ) {
+        val state = _uiState.value
+        val cb = state.chatBackup
+        val cur = (pendingPinChangeCurrentPin ?: cb.currentPinInput).trim()
+        val next = (pendingPinChangeNewPin ?: cb.newPinInput).trim()
+        val conf = if (pendingPinChangeInProgress) next else cb.confirmNewPinInput.trim()
+        if (!cur.matches(Regex("^[0-9]{6}$")) || !next.matches(Regex("^[0-9]{6}$"))) {
+            _uiState.update { it.copy(chatBackupError = "Enter valid 6-digit current and new PINs.") }
+            return
+        }
+        if (next != conf) {
+            _uiState.update { it.copy(chatBackupError = "New PIN confirmation does not match.") }
+            return
+        }
+        if (cur == next) {
+            _uiState.update { it.copy(chatBackupError = "Choose a new 6-digit PIN different from your current PIN.") }
+            return
+        }
+
+        val hasCloudBackup = ChatBackupFormatters.hasActiveCloudBackup(state.chatBackupStatus)
+        if (!hasCloudBackup || state.isDemoMode) {
+            pendingUploadPin = next
+            pendingPinChangeCurrentPin = null
+            pendingPinChangeNewPin = null
+            pendingPinChangeInProgress = false
+            _uiState.update {
+                it.copy(
+                    chatBackupError = null,
+                    feedbackMessage = "Unified 6-digit Backup PIN updated.",
+                    chatBackup = cb.copy(
+                        activeSheet = ChatBackupSheet.NONE,
+                        unifiedPinSavedLocally = true,
+                        currentPinInput = "",
+                        newPinInput = "",
+                        confirmNewPinInput = ""
+                    )
+                )
+            }
+            return
+        }
+
+        val webDavCfg = if (state.selectedBackupStorageTarget == BackupStorageTarget.BYO_WEBDAV) {
+            buildWebDavConfigOrNull(state)
+        } else {
+            null
+        }
+        pendingPinChangeCurrentPin = cur
+        pendingPinChangeNewPin = next
+        pendingPinChangeInProgress = true
+
+        _uiState.update {
+            it.copy(
+                isUploadingChatBackup = true,
+                chatBackupError = null,
+                chatBackup = cb.copy(
+                    activeSheet = ChatBackupSheet.TRANSFER_PROGRESS,
+                    transferDirection = BackupTransferDirection.UPLOAD,
+                    transferPercent = 4,
+                    transferStageLabel = "Verifying current PIN...",
+                    transferBytesCurrent = 0L,
+                    transferBytesTotal = cb.estimatedPayloadBytes
+                )
+            )
+        }
+        activeTransferJob?.cancel()
+        activeTransferJob = viewModelScope.launch {
+            val outcome = chatBackupRepository.changeBackupPinWithVerification(
+                context = context,
+                currentPin6 = cur,
+                newPin6 = next,
+                hasCloudBackup = true,
+                targetProvider = state.selectedBackupStorageTarget,
+                driveAccessToken = driveAccessToken,
+                localExportUri = localExportUri,
+                webDavOverride = webDavCfg,
+                onProgress = { stage, curBytes, totBytes, pct ->
+                    _uiState.update {
+                        it.copy(
+                            chatBackup = it.chatBackup.copy(
+                                transferStageLabel = stage,
+                                transferBytesCurrent = curBytes,
+                                transferBytesTotal = totBytes,
+                                transferPercent = pct
+                            )
+                        )
+                    }
+                }
+            )
+            when (outcome) {
+                is ChatBackupUploadOutcome.Success -> {
+                    pendingPinChangeCurrentPin = null
+                    pendingPinChangeNewPin = null
+                    pendingPinChangeInProgress = false
+                    _uiState.update {
+                        it.copy(
+                            isUploadingChatBackup = false,
+                            chatBackupStatus = outcome.status,
+                            isCustodySplitArmedLocally = chatBackupRepository.isZeroFrictionCustodyArmed(context),
+                            isDriveConnected = chatBackupRepository.isDriveConnected(context),
+                            driveMaskedEmailHint = chatBackupRepository.getDriveMaskedEmailHint(context)
+                                ?: outcome.status.maskedDriveEmail,
+                            backupAttention = chatBackupRepository.getBackupAttention(context),
+                            chatBackupError = null,
+                            feedbackMessage = "Unified 6-digit Backup PIN updated cleanly.",
+                            chatBackup = it.chatBackup.copy(
+                                activeSheet = ChatBackupSheet.NONE,
+                                unifiedPinSavedLocally = true,
+                                currentPinInput = "",
+                                newPinInput = "",
+                                confirmNewPinInput = ""
+                            )
+                        )
+                    }
+                }
+                is ChatBackupUploadOutcome.DriveConsentRequired -> {
+                    _uiState.update {
+                        it.copy(
+                            isUploadingChatBackup = false,
+                            pendingDriveUploadAfterConsent = true,
+                            pendingDriveConsentIntent = outcome.pendingIntent,
+                            chatBackup = it.chatBackup.copy(activeSheet = ChatBackupSheet.NONE)
+                        )
+                    }
+                }
+                is ChatBackupUploadOutcome.LocalFileDestinationRequired -> {
+                    _uiState.update {
+                        it.copy(
+                            isUploadingChatBackup = false,
+                            pendingLocalExportFilename = outcome.suggestedFilename,
+                            chatBackup = it.chatBackup.copy(activeSheet = ChatBackupSheet.NONE)
+                        )
+                    }
+                }
+                is ChatBackupUploadOutcome.WebDavConfigRequired -> {
+                    pendingPinChangeCurrentPin = null
+                    pendingPinChangeNewPin = null
+                    pendingPinChangeInProgress = false
+                    val msg = outcome.reason ?: "Enter HTTPS WebDAV credentials first."
+                    _uiState.update {
+                        it.copy(
+                            isUploadingChatBackup = false,
+                            chatBackupError = msg,
+                            feedbackMessage = msg,
+                            chatBackup = it.chatBackup.copy(
+                                activeSheet = ChatBackupSheet.NONE,
+                                viewMode = ChatBackupViewMode.SETTINGS
+                            )
+                        )
+                    }
+                }
+                is ChatBackupUploadOutcome.Failure -> {
+                    pendingPinChangeCurrentPin = null
+                    pendingPinChangeNewPin = null
+                    pendingPinChangeInProgress = false
+                    _uiState.update {
+                        it.copy(
+                            isUploadingChatBackup = false,
+                            chatBackupError = outcome.message,
+                            chatBackup = it.chatBackup.copy(activeSheet = ChatBackupSheet.CHANGE_PIN)
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun cancelActiveBackupTransfer() {
+        activeTransferJob?.cancel()
+        activeTransferJob = null
+        pendingUploadPin = null
+        pendingPinChangeCurrentPin = null
+        pendingPinChangeNewPin = null
+        pendingPinChangeInProgress = false
+        _uiState.update {
+            it.copy(
+                isUploadingChatBackup = false,
+                isDownloadingChatBackup = false,
+                pendingDriveUploadAfterConsent = false,
+                pendingDriveRestoreAfterConsent = false,
+                feedbackMessage = "Backup transfer cancelled.",
+                chatBackup = it.chatBackup.copy(
+                    activeSheet = ChatBackupSheet.NONE,
+                    transferPercent = 0,
+                    transferBytesCurrent = 0L,
+                    transferBytesTotal = 0L
+                )
+            )
+        }
+    }
+
+    fun setChatBackupDialogVisible(context: Context, show: Boolean) {
+        if (show) {
+            openChatBackupScreen(context)
+        } else {
+            dismissChatBackupSheet()
+            _uiState.update { it.copy(showChatBackupDialog = false) }
         }
     }
 
@@ -670,9 +1393,11 @@ class SettingsViewModel(
         viewModelScope.launch {
             val res = chatBackupRepository.getChatBackupStatus(context)
             if (res is NetworkResult.Success) {
+                val localHint = chatBackupRepository.getDriveMaskedEmailHint(context)
                 _uiState.update {
                     it.copy(
                         chatBackupStatus = res.data,
+                        driveMaskedEmailHint = localHint ?: res.data.maskedDriveEmail ?: it.driveMaskedEmailHint,
                         isCustodySplitArmedLocally = chatBackupRepository.isZeroFrictionCustodyArmed(context),
                         isDuressPinConfigured = res.data.duressConfigured || DuressSecurityManager.hasDuressPinConfiguredLocally(context)
                     )
@@ -681,12 +1406,257 @@ class SettingsViewModel(
         }
     }
 
+    fun selectBackupStorageTarget(context: Context, target: BackupStorageTarget) {
+        val accountId = SessionManager.getInstance(context).getAccountId().orEmpty()
+        if (accountId.isNotBlank()) {
+            BackupStoragePreferences.saveSelectedTarget(context, accountId, target)
+            PrekeyReplenishmentManager.rescheduleBackgroundJobs(context)
+        }
+        _uiState.update {
+            it.copy(
+                selectedBackupStorageTarget = target,
+                chatBackupError = null
+            )
+        }
+        refreshLocalBackupEstimate(context)
+    }
+
+    fun onWebDavUrlChanged(v: String) {
+        _uiState.update { it.copy(webDavUrlInput = v, chatBackupError = null) }
+    }
+
+    fun onWebDavUsernameChanged(v: String) {
+        _uiState.update { it.copy(webDavUsernameInput = v, chatBackupError = null) }
+    }
+
+    fun onWebDavPasswordChanged(v: String) {
+        _uiState.update { it.copy(webDavPasswordInput = v, chatBackupError = null) }
+    }
+
+    private fun buildWebDavConfigOrNull(state: SettingsUiState): BackupStoragePreferences.WebDavConfig? {
+        val url = state.webDavUrlInput.trim()
+        val user = state.webDavUsernameInput.trim()
+        val pass = state.webDavPasswordInput
+        if (url.isEmpty() || user.isEmpty() || pass.isEmpty()) return null
+        return BackupStoragePreferences.WebDavConfig(serverUrl = url, username = user, appPassword = pass)
+    }
+
+    fun connectGoogleDrive(context: Context, switchAccount: Boolean = false) {
+        val state = _uiState.value
+        if (state.isConnectingGoogleDrive || state.isDemoMode) return
+        val resumeRestore = switchAccount && state.chatRestorePinInput.length == 6
+        _uiState.update { it.copy(isConnectingGoogleDrive = true, chatBackupError = null) }
+        viewModelScope.launch {
+            when (val auth = GoogleDriveAuthManager.authorizeDriveAppData(context, forceAccountPicker = switchAccount)) {
+                is GoogleDriveAuthManager.DriveAuthOutcome.Authorized -> {
+                    val accountId = SessionManager.getInstance(context).getAccountId().orEmpty()
+                    if (accountId.isNotBlank()) {
+                        BackupStoragePreferences.markDriveConnected(context, accountId, true)
+                        BackupStoragePreferences.clearBackupAttention(context)
+                    }
+                    val maskedHint = chatBackupRepository.refreshDriveMaskedEmailHint(context, auth.accessToken)
+                    _uiState.update {
+                        it.copy(
+                            isConnectingGoogleDrive = false,
+                            isDriveConnected = true,
+                            driveMaskedEmailHint = maskedHint ?: it.driveMaskedEmailHint,
+                            backupAttention = null,
+                            showDriveAccountMismatchSwitch = false,
+                            selectedBackupStorageTarget = BackupStorageTarget.GOOGLE_DRIVE_APPDATA,
+                            feedbackMessage = "Google Drive App Folder connected.",
+                            chatBackup = if (it.chatBackup.activeSheet == ChatBackupSheet.STORAGE_PICKER) {
+                                it.chatBackup.copy(activeSheet = ChatBackupSheet.NONE)
+                            } else {
+                                it.chatBackup
+                            }
+                        )
+                    }
+                    if (resumeRestore) {
+                        downloadAndDecryptChats(context, driveAccessToken = auth.accessToken)
+                    }
+                }
+                is GoogleDriveAuthManager.DriveAuthOutcome.ResolutionRequired -> {
+                    _uiState.update {
+                        it.copy(
+                            isConnectingGoogleDrive = false,
+                            pendingDriveRestoreAfterConsent = resumeRestore || it.pendingDriveRestoreAfterConsent,
+                            pendingDriveConsentIntent = auth.pendingIntent
+                        )
+                    }
+                }
+                is GoogleDriveAuthManager.DriveAuthOutcome.Unavailable -> {
+                    _uiState.update {
+                        it.copy(
+                            isConnectingGoogleDrive = false,
+                            chatBackupError = auth.reason
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun disconnectGoogleDrive(context: Context) {
+        if (_uiState.value.isDemoMode) return
+        viewModelScope.launch {
+            chatBackupRepository.disconnectGoogleDrive(context)
+            _uiState.update {
+                it.copy(
+                    isDriveConnected = false,
+                    driveMaskedEmailHint = null,
+                    backupAttention = chatBackupRepository.getBackupAttention(context),
+                    feedbackMessage = "Google Drive disconnected from this phone."
+                )
+            }
+        }
+    }
+
+    fun consumePendingDriveConsent() {
+        _uiState.update { it.copy(pendingDriveConsentIntent = null) }
+    }
+
+    fun consumePendingLocalExport() {
+        _uiState.update { it.copy(pendingLocalExportFilename = null) }
+    }
+
+    fun consumePendingLocalRestorePicker() {
+        _uiState.update { it.copy(pendingLocalRestorePicker = false) }
+    }
+
+    fun onGoogleDriveConsentActivityResult(context: Context, resultCode: Int, data: Intent?) {
+        val resumeUpload = _uiState.value.pendingDriveUploadAfterConsent
+        val resumeRestore = _uiState.value.pendingDriveRestoreAfterConsent
+        _uiState.update {
+            it.copy(
+                pendingDriveConsentIntent = null,
+                pendingDriveUploadAfterConsent = false,
+                pendingDriveRestoreAfterConsent = false
+            )
+        }
+        if (resultCode != Activity.RESULT_OK || data == null) {
+            pendingUploadPin = null
+            _uiState.update {
+                it.copy(
+                    isUploadingChatBackup = false,
+                    isDownloadingChatBackup = false,
+                    chatBackupError = "Google Drive authorization cancelled."
+                )
+            }
+            return
+        }
+        viewModelScope.launch {
+            GoogleDriveAuthManager.parseResolutionResult(context, data).fold(
+                onSuccess = { token ->
+                    when {
+                        resumeUpload && pendingPinChangeInProgress -> submitChangeUnifiedPin(context, driveAccessToken = token)
+                        resumeUpload -> uploadEncryptedChatsInternal(
+                            context = context,
+                            useZeroFrictionSplitShare = pendingUploadZeroFriction,
+                            explicitPin = pendingUploadPin,
+                            driveAccessToken = token,
+                            localExportUri = null
+                        )
+                        resumeRestore -> downloadAndDecryptChats(context, driveAccessToken = token)
+                        else -> {
+                            val accountId = SessionManager.getInstance(context).getAccountId().orEmpty()
+                            if (accountId.isNotBlank()) {
+                                BackupStoragePreferences.markDriveConnected(context, accountId, true)
+                                BackupStoragePreferences.saveSelectedTarget(context, accountId, BackupStorageTarget.GOOGLE_DRIVE_APPDATA)
+                                BackupStoragePreferences.clearBackupAttention(context)
+                            }
+                            val maskedHint = chatBackupRepository.refreshDriveMaskedEmailHint(context, token)
+                            _uiState.update {
+                                it.copy(
+                                    isDriveConnected = true,
+                                    driveMaskedEmailHint = maskedHint ?: it.driveMaskedEmailHint,
+                                    backupAttention = null,
+                                    selectedBackupStorageTarget = BackupStorageTarget.GOOGLE_DRIVE_APPDATA,
+                                    feedbackMessage = "Google Drive App Folder connected.",
+                                    chatBackup = if (it.chatBackup.activeSheet == ChatBackupSheet.STORAGE_PICKER) {
+                                        it.chatBackup.copy(activeSheet = ChatBackupSheet.NONE)
+                                    } else {
+                                        it.chatBackup
+                                    }
+                                )
+                            }
+                        }
+                    }
+                },
+                onFailure = { err ->
+                    pendingUploadPin = null
+                    _uiState.update {
+                        it.copy(
+                            isUploadingChatBackup = false,
+                            isDownloadingChatBackup = false,
+                            chatBackupError = err.message ?: "Google Drive authorization failed."
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun onLocalExportUriSelected(context: Context, uri: Uri?) {
+        _uiState.update { it.copy(pendingLocalExportFilename = null) }
+        if (uri == null) {
+            pendingUploadPin = null
+            pendingPinChangeCurrentPin = null
+            pendingPinChangeNewPin = null
+            pendingPinChangeInProgress = false
+            _uiState.update { it.copy(isUploadingChatBackup = false) }
+            return
+        }
+        if (pendingPinChangeInProgress) {
+            submitChangeUnifiedPin(context, localExportUri = uri)
+            return
+        }
+        uploadEncryptedChatsInternal(
+            context = context,
+            useZeroFrictionSplitShare = pendingUploadZeroFriction,
+            explicitPin = pendingUploadPin,
+            driveAccessToken = null,
+            localExportUri = uri
+        )
+    }
+
+    fun onLocalRestoreUriSelected(context: Context, uri: Uri?) {
+        _uiState.update { it.copy(pendingLocalRestorePicker = false) }
+        if (uri == null) {
+            _uiState.update {
+                it.copy(
+                    isDownloadingChatBackup = false,
+                    chatBackup = it.chatBackup.copy(activeSheet = ChatBackupSheet.NONE)
+                )
+            }
+            return
+        }
+        downloadAndDecryptChats(context, localFileUri = uri)
+    }
+
     fun uploadEncryptedChats(context: Context, useZeroFrictionSplitShare: Boolean) {
+        uploadEncryptedChatsInternal(
+            context = context,
+            useZeroFrictionSplitShare = useZeroFrictionSplitShare,
+            explicitPin = null,
+            driveAccessToken = null,
+            localExportUri = null
+        )
+    }
+
+    private fun uploadEncryptedChatsInternal(
+        context: Context,
+        useZeroFrictionSplitShare: Boolean,
+        explicitPin: String?,
+        driveAccessToken: String?,
+        localExportUri: Uri?
+    ) {
         val state = _uiState.value
         if (state.isUploadingChatBackup || state.isDownloadingChatBackup) return
 
         val pinToUse: String? = if (useZeroFrictionSplitShare && state.isCustodySplitArmedLocally) {
             null
+        } else if (explicitPin != null) {
+            explicitPin
         } else {
             val p = state.chatBackupPinInput.trim()
             val c = state.confirmChatBackupPinInput.trim()
@@ -708,33 +1678,129 @@ class SettingsViewModel(
                     chatBackupStatus = ChatBackupStatusResponse(configured = true, conversationCount = 2, messageCount = 12, sizeBytes = 2048),
                     chatBackupPinInput = "",
                     confirmChatBackupPinInput = "",
-                    feedbackMessage = "Encrypted chats backed up via Split-Share Custody (demo)."
+                    feedbackMessage = "Encrypted chats backed up via Split-Share Custody (demo).",
+                    chatBackup = it.chatBackup.copy(
+                        activeSheet = ChatBackupSheet.NONE,
+                        viewMode = ChatBackupViewMode.HUB,
+                        unifiedPinSavedLocally = true
+                    )
                 )
             }
             return
         }
 
-        _uiState.update { it.copy(isUploadingChatBackup = true, chatBackupError = null) }
-        viewModelScope.launch {
-            when (val res = chatBackupRepository.armCustodyAndUploadEncryptedChats(context, pinToUse)) {
-                is NetworkResult.Success -> {
+        pendingUploadPin = pinToUse
+        pendingUploadZeroFriction = useZeroFrictionSplitShare
+        val webDavCfg = if (state.selectedBackupStorageTarget == BackupStorageTarget.BYO_WEBDAV) {
+            buildWebDavConfigOrNull(state)
+        } else {
+            null
+        }
+        _uiState.update {
+            it.copy(
+                isUploadingChatBackup = true,
+                chatBackupError = null,
+                chatBackup = it.chatBackup.copy(
+                    activeSheet = ChatBackupSheet.TRANSFER_PROGRESS,
+                    transferDirection = BackupTransferDirection.UPLOAD,
+                    transferPercent = 0,
+                    transferStageLabel = "Encrypting & uploading chats...",
+                    transferBytesCurrent = 0L,
+                    transferBytesTotal = it.chatBackup.estimatedPayloadBytes
+                )
+            )
+        }
+        activeTransferJob?.cancel()
+        activeTransferJob = viewModelScope.launch {
+            when (
+                val outcome = chatBackupRepository.armCustodyAndUploadEncryptedChatsWithTarget(
+                    context = context,
+                    pin6 = pinToUse,
+                    targetProvider = state.selectedBackupStorageTarget,
+                    driveAccessToken = driveAccessToken,
+                    localExportUri = localExportUri,
+                    webDavOverride = webDavCfg,
+                    onProgress = { stage, curBytes, totBytes, pct ->
+                        _uiState.update {
+                            it.copy(
+                                chatBackup = it.chatBackup.copy(
+                                    transferStageLabel = stage,
+                                    transferBytesCurrent = curBytes,
+                                    transferBytesTotal = totBytes,
+                                    transferPercent = pct
+                                )
+                            )
+                        }
+                    }
+                )
+            ) {
+                is ChatBackupUploadOutcome.Success -> {
+                    pendingUploadPin = null
                     _uiState.update {
                         it.copy(
                             isUploadingChatBackup = false,
-                            chatBackupStatus = res.data,
+                            chatBackupStatus = outcome.status,
                             isCustodySplitArmedLocally = chatBackupRepository.isZeroFrictionCustodyArmed(context),
+                            isDriveConnected = chatBackupRepository.isDriveConnected(context),
+                            driveMaskedEmailHint = chatBackupRepository.getDriveMaskedEmailHint(context)
+                                ?: outcome.status.maskedDriveEmail,
+                            backupAttention = chatBackupRepository.getBackupAttention(context),
                             chatBackupPinInput = "",
                             confirmChatBackupPinInput = "",
                             chatBackupError = null,
-                            feedbackMessage = "Encrypted backup uploaded (${res.data.conversationCount} chats, ${res.data.messageCount} msgs)."
+                            feedbackMessage = "Encrypted backup saved (${outcome.status.conversationCount} chats, ${outcome.status.messageCount} msgs).",
+                            chatBackup = it.chatBackup.copy(
+                                activeSheet = ChatBackupSheet.NONE,
+                                viewMode = ChatBackupViewMode.HUB,
+                                unifiedPinSavedLocally = true
+                            )
                         )
                     }
                 }
-                is NetworkResult.Failure -> {
+                is ChatBackupUploadOutcome.DriveConsentRequired -> {
                     _uiState.update {
                         it.copy(
                             isUploadingChatBackup = false,
-                            chatBackupError = res.message
+                            pendingDriveUploadAfterConsent = true,
+                            pendingDriveConsentIntent = outcome.pendingIntent,
+                            chatBackup = it.chatBackup.copy(activeSheet = ChatBackupSheet.NONE)
+                        )
+                    }
+                }
+                is ChatBackupUploadOutcome.LocalFileDestinationRequired -> {
+                    _uiState.update {
+                        it.copy(
+                            isUploadingChatBackup = false,
+                            pendingLocalExportFilename = outcome.suggestedFilename,
+                            chatBackup = it.chatBackup.copy(activeSheet = ChatBackupSheet.NONE)
+                        )
+                    }
+                }
+                is ChatBackupUploadOutcome.WebDavConfigRequired -> {
+                    pendingUploadPin = null
+                    val msg = outcome.reason ?: "Enter HTTPS WebDAV URL, username, and app password in Backup Settings."
+                    _uiState.update {
+                        it.copy(
+                            isUploadingChatBackup = false,
+                            backupAttention = chatBackupRepository.getBackupAttention(context),
+                            chatBackupError = msg,
+                            feedbackMessage = msg,
+                            chatBackup = it.chatBackup.copy(
+                                activeSheet = ChatBackupSheet.NONE,
+                                viewMode = ChatBackupViewMode.SETTINGS
+                            )
+                        )
+                    }
+                }
+                is ChatBackupUploadOutcome.Failure -> {
+                    pendingUploadPin = null
+                    _uiState.update {
+                        it.copy(
+                            isUploadingChatBackup = false,
+                            backupAttention = chatBackupRepository.getBackupAttention(context),
+                            chatBackupError = outcome.message,
+                            feedbackMessage = outcome.message,
+                            chatBackup = it.chatBackup.copy(activeSheet = ChatBackupSheet.NONE)
                         )
                     }
                 }
@@ -742,7 +1808,11 @@ class SettingsViewModel(
         }
     }
 
-    fun downloadAndDecryptChats(context: Context) {
+    fun downloadAndDecryptChats(
+        context: Context,
+        driveAccessToken: String? = null,
+        localFileUri: Uri? = null
+    ) {
         val state = _uiState.value
         if (state.isDownloadingChatBackup || state.isUploadingChatBackup) return
 
@@ -757,31 +1827,128 @@ class SettingsViewModel(
                 it.copy(
                     chatRestorePinInput = "",
                     showChatBackupDialog = false,
-                    feedbackMessage = "Decrypted demo chats restored."
+                    feedbackMessage = "Decrypted demo chats restored.",
+                    chatBackup = it.chatBackup.copy(activeSheet = ChatBackupSheet.NONE)
                 )
             }
             return
         }
 
-        _uiState.update { it.copy(isDownloadingChatBackup = true, chatBackupError = null) }
-        viewModelScope.launch {
-            val result = chatBackupRepository.downloadAndDecryptChatsWithPin(context, pin)
+        val webDavCfg = buildWebDavConfigOrNull(state)
+        _uiState.update {
+            it.copy(
+                isDownloadingChatBackup = true,
+                chatBackupError = null,
+                showDriveAccountMismatchSwitch = false,
+                chatBackup = it.chatBackup.copy(
+                    activeSheet = ChatBackupSheet.TRANSFER_PROGRESS,
+                    transferDirection = BackupTransferDirection.RESTORE,
+                    transferPercent = 0,
+                    transferStageLabel = "Downloading & verifying backup...",
+                    transferBytesCurrent = 0L,
+                    transferBytesTotal = it.chatBackupStatus?.sizeBytes ?: 0L
+                )
+            )
+        }
+        activeTransferJob?.cancel()
+        activeTransferJob = viewModelScope.launch {
+            val result = chatBackupRepository.downloadAndDecryptChatsWithPin(
+                context = context,
+                pin6 = pin,
+                driveAccessToken = driveAccessToken,
+                localFileUri = localFileUri,
+                webDavOverride = webDavCfg,
+                onProgress = { stage, curBytes, totBytes, pct ->
+                    _uiState.update {
+                        it.copy(
+                            chatBackup = it.chatBackup.copy(
+                                transferStageLabel = stage,
+                                transferBytesCurrent = curBytes,
+                                transferBytesTotal = totBytes,
+                                transferPercent = pct
+                            )
+                        )
+                    }
+                }
+            )
             result.onSuccess { outcome ->
                 _uiState.update {
                     it.copy(
                         isDownloadingChatBackup = false,
                         chatRestorePinInput = "",
                         showChatBackupDialog = false,
+                        showDriveAccountMismatchSwitch = false,
+                        showWebDavRestoreInputs = false,
                         isCustodySplitArmedLocally = chatBackupRepository.isZeroFrictionCustodyArmed(context),
-                        feedbackMessage = outcome.message
+                        isDriveConnected = chatBackupRepository.isDriveConnected(context),
+                        driveMaskedEmailHint = chatBackupRepository.getDriveMaskedEmailHint(context)
+                            ?: it.chatBackupStatus?.maskedDriveEmail,
+                        backupAttention = chatBackupRepository.getBackupAttention(context),
+                        feedbackMessage = outcome.message,
+                        chatBackup = it.chatBackup.copy(
+                            activeSheet = ChatBackupSheet.NONE,
+                            viewMode = ChatBackupViewMode.HUB,
+                            unifiedPinSavedLocally = true
+                        )
                     )
                 }
+                refreshLocalBackupEstimate(context)
             }.onFailure { err ->
-                _uiState.update {
-                    it.copy(
-                        isDownloadingChatBackup = false,
-                        chatBackupError = err.message ?: "Failed to decrypt chats with that 6-digit PIN."
-                    )
+                when (err) {
+                    is ChatBackupConsentRequiredException -> {
+                        _uiState.update {
+                            it.copy(
+                                isDownloadingChatBackup = false,
+                                pendingDriveRestoreAfterConsent = true,
+                                pendingDriveConsentIntent = err.pendingIntent,
+                                chatBackup = it.chatBackup.copy(activeSheet = ChatBackupSheet.NONE)
+                            )
+                        }
+                    }
+                    is ChatBackupDriveAccountMismatchException -> {
+                        _uiState.update {
+                            it.copy(
+                                isDownloadingChatBackup = false,
+                                showDriveAccountMismatchSwitch = true,
+                                chatBackupError = err.message,
+                                chatBackup = it.chatBackup.copy(activeSheet = ChatBackupSheet.RESTORE_PIN)
+                            )
+                        }
+                    }
+                    is ChatBackupLocalFileRequiredException -> {
+                        _uiState.update {
+                            it.copy(
+                                isDownloadingChatBackup = false,
+                                pendingLocalRestorePicker = true,
+                                chatBackup = it.chatBackup.copy(activeSheet = ChatBackupSheet.NONE)
+                            )
+                        }
+                    }
+                    is ChatBackupWebDavCredentialsRequiredException -> {
+                        _uiState.update {
+                            it.copy(
+                                isDownloadingChatBackup = false,
+                                showWebDavRestoreInputs = true,
+                                selectedBackupStorageTarget = BackupStorageTarget.BYO_WEBDAV,
+                                chatBackupError = err.message,
+                                feedbackMessage = err.message,
+                                chatBackup = it.chatBackup.copy(
+                                    activeSheet = ChatBackupSheet.NONE,
+                                    viewMode = ChatBackupViewMode.SETTINGS
+                                )
+                            )
+                        }
+                    }
+                    else -> {
+                        val msg = err.message ?: "Failed to decrypt chats with that 6-digit PIN."
+                        _uiState.update {
+                            it.copy(
+                                isDownloadingChatBackup = false,
+                                chatBackupError = msg,
+                                chatBackup = it.chatBackup.copy(activeSheet = ChatBackupSheet.RESTORE_PIN)
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -798,7 +1965,12 @@ class SettingsViewModel(
                             isShreddingChatBackup = false,
                             isCustodySplitArmedLocally = false,
                             chatBackupStatus = it.chatBackupStatus?.copy(configured = false, shredded = true),
-                            feedbackMessage = res.data.message ?: "Cloud chat backup shredded."
+                            feedbackMessage = res.data.message ?: "Cloud chat backup shredded.",
+                            chatBackup = it.chatBackup.copy(
+                                activeSheet = ChatBackupSheet.NONE,
+                                viewMode = ChatBackupViewMode.HUB,
+                                unifiedPinSavedLocally = false
+                            )
                         )
                     }
                 }
@@ -1422,6 +2594,149 @@ class SettingsViewModel(
                     syncedCallTokenPeersCount = syncedCount,
                     feedbackMessage = message
                 )
+            }
+        }
+    }
+
+    private fun startObservingPrivacyState(context: Context) {
+        if (isObservingPrivacy) return
+        isObservingPrivacy = true
+        val appCtx = context.applicationContext
+        viewModelScope.launch {
+            SessionManager.getInstance(appCtx).privacyDiscoveryFlow.collect { snap ->
+                _uiState.update {
+                    it.copy(
+                        phoneDiscoveryEnabled = snap.phoneDiscoveryEnabled,
+                        chatPinSet = snap.chatPinSet,
+                        chatPinRequired = snap.chatPinRequired
+                    )
+                }
+            }
+        }
+    }
+
+    fun setPrivacyDiscoverySheetVisible(show: Boolean) {
+        _uiState.update { it.copy(showPrivacyDiscoverySheet = show) }
+    }
+
+    fun setChatPinSetupSheetVisible(show: Boolean) {
+        _uiState.update { it.copy(showChatPinSetupSheet = show, chatPinError = null) }
+    }
+
+    fun togglePhoneDiscovery(context: Context, enabled: Boolean) {
+        updateDiscoveryPrivacy(context, phoneDiscoveryEnabled = enabled, chatPinRequired = null)
+    }
+
+    fun toggleChatPinRequired(context: Context, required: Boolean) {
+        updateDiscoveryPrivacy(context, phoneDiscoveryEnabled = null, chatPinRequired = required)
+    }
+
+    private fun updateDiscoveryPrivacy(
+        context: Context,
+        phoneDiscoveryEnabled: Boolean?,
+        chatPinRequired: Boolean?
+    ) {
+        val state = _uiState.value
+        if (state.isSavingPrivacyDiscovery) return
+
+        if (state.isDemoMode) {
+            val snap = SessionManager.getInstance(context).getPrivacyDiscoverySnapshot()
+            SessionManager.getInstance(context).savePrivacyDiscovery(
+                phoneDiscoveryEnabled = phoneDiscoveryEnabled ?: snap.phoneDiscoveryEnabled,
+                chatPinSet = snap.chatPinSet,
+                chatPinRequired = chatPinRequired ?: snap.chatPinRequired,
+                qrInviteToken = snap.qrInviteToken,
+                qrAutoExpireHours = snap.qrAutoExpireHours,
+                qrExpiresAt = snap.qrExpiresAt
+            )
+            return
+        }
+
+        _uiState.update { it.copy(isSavingPrivacyDiscovery = true) }
+        viewModelScope.launch {
+            when (
+                val res = accountRepository.updatePrivacyDiscovery(
+                    context = context,
+                    phoneDiscoveryEnabled = phoneDiscoveryEnabled,
+                    chatPinRequired = chatPinRequired
+                )
+            ) {
+                is NetworkResult.Success -> {
+                    _uiState.update {
+                        it.copy(
+                            isSavingPrivacyDiscovery = false,
+                            feedbackMessage = "Privacy setting updated"
+                        )
+                    }
+                }
+                is NetworkResult.Failure -> {
+                    _uiState.update {
+                        it.copy(
+                            isSavingPrivacyDiscovery = false,
+                            feedbackMessage = res.message
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun submitChatPin(context: Context, oldPin: String?, newPin: String) {
+        val state = _uiState.value
+        if (state.isSavingChatPin) return
+        val cleanNew = newPin.trim()
+
+        if (state.isDemoMode) {
+            val snap = SessionManager.getInstance(context).getPrivacyDiscoverySnapshot()
+            SessionManager.getInstance(context).savePrivacyDiscovery(
+                phoneDiscoveryEnabled = snap.phoneDiscoveryEnabled,
+                chatPinSet = true,
+                chatPinRequired = snap.chatPinRequired,
+                qrInviteToken = snap.qrInviteToken ?: "DEMO-QR-INVITE",
+                qrAutoExpireHours = snap.qrAutoExpireHours,
+                qrExpiresAt = snap.qrExpiresAt,
+                localChatPinPreview = cleanNew
+            )
+            _uiState.update {
+                it.copy(
+                    showChatPinSetupSheet = false,
+                    chatPinError = null,
+                    feedbackMessage = if (snap.chatPinSet) "Chat PIN updated" else "Chat PIN saved"
+                )
+            }
+            return
+        }
+
+        _uiState.update { it.copy(isSavingChatPin = true, chatPinError = null) }
+        viewModelScope.launch {
+            val wasSet = state.chatPinSet
+            when (val res = accountRepository.setOrChangeChatPin(context, oldPin, cleanNew)) {
+                is NetworkResult.Success -> {
+                    _uiState.update {
+                        it.copy(
+                            isSavingChatPin = false,
+                            showChatPinSetupSheet = false,
+                            chatPinError = null,
+                            feedbackMessage = if (wasSet) "Chat PIN updated" else "Chat PIN saved"
+                        )
+                    }
+                }
+                is NetworkResult.Failure -> {
+                    val wrongOldPin = res.message.contains("Current Chat PIN", ignoreCase = true) ||
+                        res.message.contains("incorrect", ignoreCase = true) ||
+                        res is NetworkResult.Failure.RateLimited
+                    _uiState.update {
+                        it.copy(
+                            isSavingChatPin = false,
+                            chatPinError = res.message,
+                            chatPinResetToStep1Signal = if (wrongOldPin) {
+                                it.chatPinResetToStep1Signal + 1
+                            } else {
+                                it.chatPinResetToStep1Signal
+                            }
+                        )
+                    }
+                }
             }
         }
     }

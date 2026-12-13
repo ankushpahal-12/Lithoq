@@ -13,6 +13,7 @@ import app.platform.client.core.crypto.pow.HashcashSolver
 import app.platform.client.core.crypto.pqc.MlKemEngine
 import app.platform.client.core.crypto.prekey.PrekeyBundleGenerator
 import app.platform.client.core.crypto.transparency.ContinuityAndGossipCodec
+import app.platform.client.core.crypto.vault.HardwareSplitShareCustodyManager
 import app.platform.client.core.database.dao.AccountDao
 import app.platform.client.core.database.dao.AccountRecord
 import app.platform.client.core.database.dao.IdentityKeyDao
@@ -418,6 +419,7 @@ class RegistrationRepository(
         var ikKyberPriv: ByteArray? = null
         var ikMldsaPriv: ByteArray? = null
         var mlDsaPriv: ByteArray? = null
+        var pqBackupPriv: ByteArray? = null
 
         try {
             val sessionManager = SessionManager.getInstance(context)
@@ -431,6 +433,7 @@ class RegistrationRepository(
             val sovereignKeys = SovereignKeyDeriver.deriveAll(seed)
             mlDsaPriv = sovereignKeys.mlDsaMasterKeyPair.privateKey
             ikCurvePriv = sovereignKeys.curve25519IdentityKeyPair.privateKey
+            pqBackupPriv = sovereignKeys.backupMlKemKeyPair?.privateKey
 
             // 3. Post-Quantum ML-KEM-1024 Identity Key Generation
             val kyberIdentityKeyPair = MlKemEngine.generateKeyPair()
@@ -617,6 +620,13 @@ class RegistrationRepository(
                     isPanicLocked = false
                 )
             )
+            sovereignKeys.backupMlKemKeyPair?.let { kp ->
+                try {
+                    HardwareSplitShareCustodyManager.sealPqBackupIdentity(context, session.accountId, kp)
+                } catch (e: Exception) {
+                    Log.w("RegistrationRepository", "Deferred PQ backup key enclave seal: ${e.message}")
+                }
+            }
 
             // Save Long-term Identity Keys
             val identityDao = IdentityKeyDao(db)
@@ -731,6 +741,7 @@ class RegistrationRepository(
             ikKyberPriv?.let { SecureZeroizer.wipe(it) }
             ikMldsaPriv?.let { SecureZeroizer.wipe(it) }
             mlDsaPriv?.let { SecureZeroizer.wipe(it) }
+            pqBackupPriv?.let { SecureZeroizer.wipe(it) }
         }
     }
 }

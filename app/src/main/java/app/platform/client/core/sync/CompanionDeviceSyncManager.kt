@@ -137,7 +137,8 @@ object CompanionDeviceSyncManager {
         val isMuted: Boolean,
         val safetyNumber: String,
         val isVerified: Boolean,
-        val disappearingSeconds: Long = 0L
+        val disappearingSeconds: Long = 0L,
+        val isConfidential: Boolean = false
     )
 
     @Serializable
@@ -157,7 +158,8 @@ object CompanionDeviceSyncManager {
         val senderDisplayName: String? = null,
         val messageType: String = "TEXT",
         val expiresAt: Long = 0L,
-        val senderUsername: String? = null
+        val senderUsername: String? = null,
+        val isConfidential: Boolean = false
     )
 
     @Serializable
@@ -495,7 +497,8 @@ object CompanionDeviceSyncManager {
                         isMuted = it.isMuted,
                         safetyNumber = it.safetyNumber,
                         isVerified = it.isVerified,
-                        disappearingSeconds = it.disappearingSeconds
+                        disappearingSeconds = it.disappearingSeconds,
+                        isConfidential = it.isConfidential
                     )
                 }
                 val messages = MessageDao(db).getAllMessagesForBackup().takeLast(350).map {
@@ -515,7 +518,8 @@ object CompanionDeviceSyncManager {
                         senderDisplayName = it.senderDisplayName,
                         messageType = it.messageType,
                         expiresAt = it.expiresAt,
-                        senderUsername = it.senderUsername
+                        senderUsername = it.senderUsername,
+                        isConfidential = it.isConfidential
                     )
                 }
 
@@ -746,7 +750,8 @@ object CompanionDeviceSyncManager {
                                                     isMuted = c.isMuted,
                                                     safetyNumber = c.safetyNumber,
                                                     isVerified = c.isVerified,
-                                                    disappearingSeconds = c.disappearingSeconds
+                                                    disappearingSeconds = c.disappearingSeconds,
+                                                    isConfidential = c.isConfidential
                                                 )
                                             )
                                             mergedConversations++
@@ -771,7 +776,8 @@ object CompanionDeviceSyncManager {
                                                     senderDisplayName = m.senderDisplayName,
                                                     messageType = m.messageType,
                                                     expiresAt = m.expiresAt,
-                                                    senderUsername = m.senderUsername
+                                                    senderUsername = m.senderUsername,
+                                                    isConfidential = m.isConfidential
                                                 )
                                             )
                                             mergedMessages++

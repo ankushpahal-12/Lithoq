@@ -5,6 +5,7 @@ import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import app.platform.client.ui.theme.LithoqMotion
@@ -22,6 +23,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -30,12 +32,18 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
+import app.platform.client.core.crypto.vault.BackupStoragePreferences
 import app.platform.client.core.diagnostics.GlobalFaultHandler
 import app.platform.client.core.network.NetworkEnvironmentConfig
 import app.platform.client.core.notifications.SovereignNotificationChannels
 import app.platform.client.core.security.sim.SimBindingManager
+import app.platform.client.ui.screens.chat.components.ChatPinSetupBottomSheet
+import app.platform.client.ui.screens.chat.components.PrivacyDiscoveryBottomSheet
 import app.platform.client.ui.screens.components.DebugServerEndpointDialog
 import app.platform.client.ui.screens.components.EmergencyPanicLockDialog
+import app.platform.client.ui.screens.settings.chatBackup.ChatBackupCallbacks
+import app.platform.client.ui.screens.settings.chatBackup.ChatBackupScreen
+import app.platform.client.ui.screens.settings.chatBackup.ChatBackupViewMode
 import app.platform.client.ui.screens.settings.components.*
 import app.platform.client.ui.screens.settings.notifications.NotificationSettingsDialog
 
@@ -107,6 +115,42 @@ fun SettingsScreen(
         viewModel.refreshSimBindingStatus(context)
     }
 
+    val driveConsentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        viewModel.onGoogleDriveConsentActivityResult(context, result.resultCode, result.data)
+    }
+
+    val localExportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        viewModel.onLocalExportUriSelected(context, uri)
+    }
+
+    val localRestoreLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        viewModel.onLocalRestoreUriSelected(context, uri)
+    }
+
+    LaunchedEffect(uiState.pendingDriveConsentIntent) {
+        val pending = uiState.pendingDriveConsentIntent ?: return@LaunchedEffect
+        viewModel.consumePendingDriveConsent()
+        driveConsentLauncher.launch(IntentSenderRequest.Builder(pending.intentSender).build())
+    }
+
+    LaunchedEffect(uiState.pendingLocalExportFilename) {
+        val filename = uiState.pendingLocalExportFilename ?: return@LaunchedEffect
+        viewModel.consumePendingLocalExport()
+        localExportLauncher.launch(filename)
+    }
+
+    LaunchedEffect(uiState.pendingLocalRestorePicker) {
+        if (!uiState.pendingLocalRestorePicker) return@LaunchedEffect
+        viewModel.consumePendingLocalRestorePicker()
+        localRestoreLauncher.launch(arrayOf("*/*"))
+    }
+
     LaunchedEffect(uiState.feedbackMessage) {
         uiState.feedbackMessage?.let { msg ->
             Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
@@ -130,10 +174,15 @@ fun SettingsScreen(
             }
             uiState.showFaultDiagnosticsSheet -> viewModel.setFaultDiagnosticsSheetVisible(false)
             uiState.showScreenCaptureSheet -> viewModel.setScreenCaptureSheetVisible(false)
+            uiState.showChatPinSetupSheet -> viewModel.setChatPinSetupSheetVisible(false)
+            uiState.showPrivacyDiscoverySheet -> viewModel.setPrivacyDiscoverySheetVisible(false)
             uiState.showLogoutConfirmDialog -> viewModel.setLogoutConfirmDialogVisible(false)
             uiState.showDeactivateDialog -> if (!uiState.isDeactivating) viewModel.setDeactivateDialogVisible(false)
             uiState.showPanicLockDialog -> viewModel.setPanicLockDialogVisible(false)
             uiState.showDirectP2PConfirmSheet -> viewModel.setDirectP2PConfirmSheetVisible(false)
+            uiState.currentDestination == SettingsDestination.CHAT_BACKUP -> {
+                if (!isChatBackupBusy) viewModel.navigateTo(SettingsDestination.ENCRYPTION_KEYS)
+            }
             uiState.currentDestination != SettingsDestination.HOME -> viewModel.navigateTo(SettingsDestination.HOME)
             else -> onBackClick()
         }
@@ -171,6 +220,7 @@ fun SettingsScreen(
                         viewModel.navigateTo(SettingsDestination.CALL_PRIVACY)
                     },
                     onOpenBlockedContacts = { viewModel.navigateTo(SettingsDestination.BLOCKED_CONTACTS) },
+                    onOpenPrivacyDiscovery = { viewModel.setPrivacyDiscoverySheetVisible(true) },
                     onOpenTransportAudit = { viewModel.setEnvironmentDialogVisible(true, context) },
                     onOpenSimBinding = { viewModel.setSimBindingDialogVisible(context, true) },
                     onOpenNotifications = { viewModel.setNotificationDialogVisible(context, true) },
@@ -190,8 +240,57 @@ fun SettingsScreen(
                     uiState = uiState,
                     onBackClick = { viewModel.navigateTo(SettingsDestination.HOME) },
                     onOpenBackupVault = { viewModel.setBackupVaultDialogVisible(context, true) },
-                    onOpenChatBackup = { viewModel.setChatBackupDialogVisible(context, true) },
+                    onOpenChatBackup = { viewModel.openChatBackupScreen(context) },
                     onOpenDuressPin = { viewModel.setDuressDialogVisible(true) }
+                )
+            }
+
+            SettingsDestination.CHAT_BACKUP -> {
+                val chatBackupCallbacks = remember(viewModel, context) {
+                    ChatBackupCallbacks(
+                        onOpenSettings = { viewModel.setChatBackupViewMode(ChatBackupViewMode.SETTINGS) },
+                        onBackToHub = { viewModel.setChatBackupViewMode(ChatBackupViewMode.HUB) },
+                        onTapUpload = { viewModel.onChatBackupUploadTapped(context) },
+                        onTapRestore = { viewModel.onChatBackupRestoreTapped() },
+                        onOpenStoragePicker = { viewModel.openStoragePickerSheet() },
+                        onDismissSheet = { viewModel.dismissChatBackupSheet() },
+                        onSelectTarget = { viewModel.selectBackupStorageTarget(context, it) },
+                        onConnectGoogleDrive = { switch -> viewModel.connectGoogleDrive(context, switchAccount = switch) },
+                        onDisconnectGoogleDrive = { viewModel.disconnectGoogleDrive(context) },
+                        onWebDavUrlChanged = { viewModel.onWebDavUrlChanged(it) },
+                        onWebDavUsernameChanged = { viewModel.onWebDavUsernameChanged(it) },
+                        onWebDavPasswordChanged = { viewModel.onWebDavPasswordChanged(it) },
+                        onSaveWebDavConfig = { viewModel.saveWebDavConfigFromSettings(context) },
+                        onSelectLocalTargetDirect = { viewModel.selectLocalBackupTargetDirect(context) },
+                        onSelectSchedule = { viewModel.selectBackupSchedule(context, it) },
+                        onCustomIntervalChanged = { viewModel.onCustomIntervalChanged(context, it) },
+                        onCustomUnitChanged = { viewModel.onCustomUnitChanged(context, it) },
+                        onToggleWifiOnly = { viewModel.toggleBackupWifiOnly(context, it) },
+                        onSelectDateRange = { viewModel.selectBackupDateRange(context, it) },
+                        onSinceDateChanged = { viewModel.onSinceDateChanged(context, it) },
+                        onLocalFromDateChanged = { viewModel.onLocalFromDateChanged(context, it) },
+                        onLocalToDateChanged = { viewModel.onLocalToDateChanged(context, it) },
+                        onTapUnifiedPinRow = { viewModel.onTapUnifiedPinRow() },
+                        onOpenDeleteConfirm = { viewModel.openDeleteBackupConfirm() },
+                        onPinInputChanged = { viewModel.onChatBackupPinChanged(it) },
+                        onConfirmPinInputChanged = { viewModel.onConfirmChatBackupPinChanged(it) },
+                        onRestorePinInputChanged = { viewModel.onChatRestorePinChanged(it) },
+                        onCurrentPinInputChanged = { viewModel.onCurrentPinInputChanged(it) },
+                        onNewPinInputChanged = { viewModel.onNewPinInputChanged(it) },
+                        onConfirmNewPinInputChanged = { viewModel.onConfirmNewPinInputChanged(it) },
+                        onTogglePinVisibility = { viewModel.toggleChatPinVisible() },
+                        onSubmitSetUnifiedPin = { viewModel.submitSetUnifiedPin(context) },
+                        onSubmitVerifyExistingPin = { viewModel.submitVerifyExistingPin(context) },
+                        onSubmitRestorePin = { viewModel.downloadAndDecryptChats(context) },
+                        onSubmitChangePin = { viewModel.submitChangeUnifiedPin(context) },
+                        onCancelTransfer = { viewModel.cancelActiveBackupTransfer() },
+                        onConfirmDeleteCloudBackup = { viewModel.shredCloudChatBackup(context) }
+                    )
+                }
+                ChatBackupScreen(
+                    uiState = uiState,
+                    callbacks = chatBackupCallbacks,
+                    onBackToEncryption = { viewModel.navigateTo(SettingsDestination.ENCRYPTION_KEYS) }
                 )
             }
 
@@ -266,12 +365,6 @@ fun SettingsScreen(
     }
 
     BackupVaultBottomSheet(
-        context = context,
-        uiState = uiState,
-        viewModel = viewModel
-    )
-
-    ChatBackupBottomSheet(
         context = context,
         uiState = uiState,
         viewModel = viewModel
@@ -361,6 +454,31 @@ fun SettingsScreen(
         onDismiss = { viewModel.setDirectP2PConfirmSheetVisible(false) },
         onConfirmAllowDirectP2P = { viewModel.setRelayOnlyIpPrivacy(context, false) }
     )
+
+    PrivacyDiscoveryBottomSheet(
+        isOpen = uiState.showPrivacyDiscoverySheet,
+        phoneDiscoveryEnabled = uiState.phoneDiscoveryEnabled,
+        chatPinSet = uiState.chatPinSet,
+        chatPinRequired = uiState.chatPinRequired,
+        isUpdating = uiState.isSavingPrivacyDiscovery,
+        onDismiss = { viewModel.setPrivacyDiscoverySheetVisible(false) },
+        onTogglePhoneDiscovery = { viewModel.togglePhoneDiscovery(context, it) },
+        onToggleChatPinRequired = { viewModel.toggleChatPinRequired(context, it) },
+        onOpenSetOrChangeChatPin = {
+            viewModel.setPrivacyDiscoverySheetVisible(false)
+            viewModel.setChatPinSetupSheetVisible(true)
+        }
+    )
+
+    ChatPinSetupBottomSheet(
+        isOpen = uiState.showChatPinSetupSheet,
+        isAlreadySet = uiState.chatPinSet,
+        isSaving = uiState.isSavingChatPin,
+        errorMessage = uiState.chatPinError,
+        resetToStep1Signal = uiState.chatPinResetToStep1Signal,
+        onDismiss = { viewModel.setChatPinSetupSheetVisible(false) },
+        onSubmit = { oldPin, newPin -> viewModel.submitChatPin(context, oldPin, newPin) }
+    )
 }
 
 @Composable
@@ -390,6 +508,7 @@ private fun SettingsHomeContent(
     faultCount: Int,
     onOpenFaultDiagnostics: () -> Unit,
     onOpenBlockedContacts: () -> Unit,
+    onOpenPrivacyDiscovery: () -> Unit = {},
     onOpenPanicLock: () -> Unit,
     onOpenLogoutConfirm: () -> Unit,
     onOpenDeactivate: () -> Unit
@@ -397,6 +516,7 @@ private fun SettingsHomeContent(
     val vaultArmed = uiState.backupVaultStatus?.let { it.configured && !it.shredded } == true
     val chatArmed = uiState.isCustodySplitArmedLocally || (uiState.chatBackupStatus?.let { it.configured && !it.shredded } == true)
     val anyKeyShredded = uiState.backupVaultStatus?.shredded == true || uiState.chatBackupStatus?.shredded == true
+    val hasBackupAttention = uiState.backupAttention != null
 
     Column(
         modifier = Modifier
@@ -428,27 +548,32 @@ private fun SettingsHomeContent(
                     title = "Encryption",
                     badgeText = when {
                         anyKeyShredded -> "Alert"
+                        hasBackupAttention -> if (uiState.backupAttention?.code == BackupStoragePreferences.CODE_DRIVE_QUOTA_EXCEEDED) "Drive Full" else "Needs Action"
                         vaultArmed && chatArmed -> "Protected"
                         vaultArmed || chatArmed -> "Partial"
                         else -> "Setup"
                     },
                     badgeContainerColor = when {
                         anyKeyShredded -> crimsonBg
+                        hasBackupAttention -> amberBg
                         vaultArmed || chatArmed -> emeraldBg
                         else -> tealSoft
                     },
                     badgeTextColor = when {
                         anyKeyShredded -> crimsonRed
+                        hasBackupAttention -> amberWarning
                         vaultArmed || chatArmed -> emeraldActive
                         else -> primaryTeal
                     },
                     iconTint = when {
                         anyKeyShredded -> crimsonRed
+                        hasBackupAttention -> amberWarning
                         vaultArmed || chatArmed -> emeraldActive
                         else -> primaryTeal
                     },
                     iconBgColor = when {
                         anyKeyShredded -> crimsonBg
+                        hasBackupAttention -> amberBg
                         vaultArmed || chatArmed -> emeraldBg
                         else -> tealSoft
                     },
@@ -504,6 +629,22 @@ private fun SettingsHomeContent(
 
             // 3. TRANSPORT & PRIVACY
             SettingsCategoryCard(title = "PRIVACY & SECURITY", borderColor = borderLight) {
+                val discoveryBadge = when {
+                    !uiState.chatPinSet -> "Set PIN"
+                    uiState.phoneDiscoveryEnabled -> "Phone On"
+                    uiState.chatPinRequired -> "PIN Lock"
+                    else -> "Open"
+                }
+                SettingsRowItem(
+                    icon = Icons.Default.AlternateEmail,
+                    title = "Privacy & discovery",
+                    badgeText = discoveryBadge,
+                    badgeContainerColor = if (!uiState.chatPinSet) amberBg else tealSoft,
+                    badgeTextColor = if (!uiState.chatPinSet) amberWarning else primaryTeal,
+                    iconTint = if (!uiState.chatPinSet) amberWarning else primaryTeal,
+                    iconBgColor = if (!uiState.chatPinSet) amberBg else tealSoft,
+                    onClick = onOpenPrivacyDiscovery
+                )
                 val relayOnly = uiState.callPrivacy.relayOnlyIpPrivacy
                 val blindCallEnabled = uiState.callPrivacy.preferBlindCallTokens
                 SettingsRowItem(

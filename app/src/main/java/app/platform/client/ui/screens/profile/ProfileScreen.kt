@@ -59,7 +59,8 @@ import app.platform.client.ui.theme.responsiveMaxWidth
 fun ProfileScreen(
     viewModel: ProfileViewModel = viewModel(),
     onNavigateToSettings: () -> Unit = {},
-    onLogoutClick: () -> Unit = {}
+    onLogoutClick: () -> Unit = {},
+    onOpenScanQr: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
@@ -95,6 +96,7 @@ fun ProfileScreen(
 
     LaunchedEffect(Unit) {
         viewModel.loadProfile(context)
+        viewModel.observePrivacyState(context)
     }
 
     LaunchedEffect(uiState.feedbackMessage) {
@@ -483,6 +485,82 @@ fun ProfileScreen(
                                 viewModel.removeAndShredUserAvatar(context)
                             }
                         }
+                    )
+                }
+            }
+
+            HorizontalDivider(color = dividerSubtle)
+
+            // ── Section: Privacy & Discovery (@username Chat PIN + Phone Opt-In) ──
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 16.dp, bottom = 6.dp)
+            ) {
+                ProfileSectionHeader(
+                    title = "PRIVACY & DISCOVERY",
+                    modifier = Modifier.padding(horizontal = metrics.screenPaddingH, vertical = 4.dp)
+                )
+
+                ProfileActionRow(
+                    icon = if (uiState.chatPinSet) Icons.Default.Lock else Icons.Default.LockOpen,
+                    title = if (uiState.chatPinSet) "Change Chat PIN" else "Set a 4-digit Chat PIN",
+                    subtitle = when {
+                        !uiState.chatPinSet -> "Required so people can chat via @username or QR"
+                        uiState.chatPinRequired -> "4-digit PIN required for @username & QR requests"
+                        else -> "PIN saved • currently open to @username requests"
+                    },
+                    iconTint = if (uiState.chatPinSet) emeraldActive else primaryTeal,
+                    titleColor = if (!uiState.chatPinSet) primaryTeal else textPrimary,
+                    horizontalPadding = metrics.screenPaddingH,
+                    onClick = { viewModel.openChatPinSheet() }
+                )
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            if (!uiState.isUpdatingDiscovery) {
+                                viewModel.togglePhoneDiscovery(context, !uiState.phoneDiscoveryEnabled)
+                            }
+                        }
+                        .padding(horizontal = metrics.screenPaddingH, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.PersonSearch,
+                            contentDescription = null,
+                            tint = textSecondary,
+                            modifier = Modifier.size(21.dp)
+                        )
+                        Spacer(modifier = Modifier.width(16.dp))
+                        Column {
+                            Text(
+                                text = "Find me by phone number",
+                                color = textPrimary,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = if (uiState.phoneDiscoveryEnabled) {
+                                    "Contacts with your number can discover you"
+                                } else {
+                                    "Off — your mobile number stays completely hidden"
+                                },
+                                color = textSecondary,
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
+                    Switch(
+                        checked = uiState.phoneDiscoveryEnabled,
+                        enabled = !uiState.isUpdatingDiscovery,
+                        onCheckedChange = { viewModel.togglePhoneDiscovery(context, it) }
                     )
                 }
             }
@@ -1305,27 +1383,60 @@ fun ProfileScreen(
     // =========================================================================
     // 4. MY QR CODE SHEET
     // =========================================================================
-    val qrPayload = "lithoq://identity?id=${uiState.accountId}&u=${uiState.username.removePrefix("@")}"
+    val qrToken = uiState.qrInviteToken?.takeIf { it.isNotBlank() }
+    val qrPayload = qrToken?.let { "LQQR1:$it" } ?: "LQQR1:PENDING:${uiState.accountId}"
+    var revealMyChatPin by remember(uiState.showQrSheet) { mutableStateOf(false) }
+
     SettingsBottomSheet(
         isOpen = uiState.showQrSheet,
         onDismiss = { viewModel.setQrSheetVisible(false) },
         title = "My QR code",
         subtitle = uiState.username,
-        icon = Icons.Default.QrCode2
+        icon = Icons.Default.QrCode2,
+        isDismissBlocked = uiState.isResettingQr
     ) {
         Column(
             modifier = Modifier.fillMaxWidth(),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            QrCodeCanvas(
-                payload = qrPayload,
-                modifier = Modifier
-                    .padding(6.dp)
-                    .size(180.dp),
-                darkColor = textPrimary,
-                lightColor = Color.White
-            )
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = Color.White,
+                border = BorderStroke(1.dp, Color(0xFFE2E8F0)),
+                modifier = Modifier.padding(top = 4.dp)
+            ) {
+                Box(
+                    modifier = Modifier.padding(16.dp),
+                    contentAlignment = Alignment.TopEnd
+                ) {
+                    QrCodeCanvas(
+                        payload = qrPayload,
+                        modifier = Modifier
+                            .padding(6.dp)
+                            .size(180.dp),
+                        darkColor = textPrimary,
+                        lightColor = Color.White
+                    )
+                    if (qrToken != null) {
+                        IconButton(
+                            onClick = {
+                                clipboardManager.setText(AnnotatedString(qrPayload))
+                                Toast.makeText(context, "QR invite copied", Toast.LENGTH_SHORT).show()
+                            },
+                            modifier = Modifier.size(30.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.ContentCopy,
+                                contentDescription = "Copy QR invite",
+                                tint = textSecondary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
             Text(
                 text = uiState.displayName.ifBlank { uiState.username },
                 color = textPrimary,
@@ -1333,35 +1444,169 @@ fun ProfileScreen(
                 fontWeight = FontWeight.Bold
             )
             Text(
-                text = "${uiState.username} • ${uiState.accountId}",
+                text = "Scan this code to chat via ${uiState.username} without sharing phone numbers",
                 color = textSecondary,
-                fontSize = 12.sp,
-                fontFamily = FontFamily.Monospace,
+                fontSize = 12.5.sp,
                 textAlign = TextAlign.Center
             )
-        }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            OutlinedButton(
-                onClick = { viewModel.setQrSheetVisible(false) },
-                modifier = Modifier.weight(1f).height(46.dp),
-                shape = RoundedCornerShape(12.dp)
+
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = if (!uiState.chatPinSet) tealSoft else surfaceMuted,
+                modifier = Modifier.fillMaxWidth()
             ) {
-                Text("Close", color = textSecondary, fontWeight = FontWeight.SemiBold)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = if (uiState.chatPinSet) Icons.Default.Lock else Icons.Default.LockOpen,
+                            contentDescription = null,
+                            tint = if (uiState.chatPinSet) emeraldActive else primaryTeal,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column {
+                            val pinPreview = uiState.localChatPinPreview
+                            Text(
+                                text = when {
+                                    !uiState.chatPinSet -> "No Chat PIN set yet"
+                                    !uiState.chatPinRequired -> "Chat PIN not required"
+                                    revealMyChatPin && !pinPreview.isNullOrBlank() -> "Chat PIN: $pinPreview"
+                                    else -> "Chat PIN: ••••"
+                                },
+                                color = textPrimary,
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = when {
+                                    !uiState.chatPinSet -> "Set a 4-digit PIN to accept QR & @username chats"
+                                    pinPreview.isNullOrBlank() && uiState.chatPinRequired -> "Active for incoming requests"
+                                    else -> "Required for new QR & @username requests"
+                                },
+                                color = textSecondary,
+                                fontSize = 11.5.sp
+                            )
+                        }
+                    }
+
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (uiState.chatPinSet && uiState.chatPinRequired && !uiState.localChatPinPreview.isNullOrBlank()) {
+                            IconButton(
+                                onClick = { revealMyChatPin = !revealMyChatPin },
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (revealMyChatPin) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                    contentDescription = if (revealMyChatPin) "Hide PIN" else "Show PIN",
+                                    tint = textSecondary,
+                                    modifier = Modifier.size(17.dp)
+                                )
+                            }
+                        }
+                        TextButton(
+                            onClick = { viewModel.openChatPinSheet() },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = if (uiState.chatPinSet) "Change" else "Set PIN",
+                                color = primaryTeal,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
             }
-            Button(
-                onClick = {
-                    clipboardManager.setText(AnnotatedString(uiState.accountId))
-                    Toast.makeText(context, "Account ID copied", Toast.LENGTH_SHORT).show()
-                    viewModel.setQrSheetVisible(false)
-                },
-                modifier = Modifier.weight(1.3f).height(46.dp),
-                shape = RoundedCornerShape(12.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = primaryTeal)
+
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Text("Copy Account ID", color = Color.White, fontWeight = FontWeight.Bold)
+                Text(
+                    text = "Auto-reset QR code",
+                    color = textSecondary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    val schedules = listOf(0 to "Until reset", 24 to "24 hours", 168 to "7 days")
+                    schedules.forEach { (hours, label) ->
+                        val selected = uiState.qrAutoExpireHours == hours
+                        Surface(
+                            onClick = {
+                                if (!uiState.isResettingQr && !selected) {
+                                    viewModel.resetQrInvite(context, resetToken = false, autoExpireHours = hours)
+                                }
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (selected) tealSoft else surfaceMuted,
+                            border = if (selected) BorderStroke(1.dp, primaryTeal) else null,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(
+                                text = label,
+                                color = if (selected) primaryTeal else textSecondary,
+                                fontSize = 12.sp,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.padding(vertical = 8.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        viewModel.setQrSheetVisible(false)
+                        onOpenScanQr()
+                    },
+                    enabled = !uiState.isResettingQr,
+                    modifier = Modifier.weight(1f).height(46.dp),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.QrCodeScanner,
+                        contentDescription = null,
+                        tint = primaryTeal,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Scan QR", color = primaryTeal, fontWeight = FontWeight.SemiBold)
+                }
+                Button(
+                    onClick = { viewModel.resetQrInvite(context, resetToken = true) },
+                    enabled = !uiState.isResettingQr,
+                    modifier = Modifier.weight(1.25f).height(46.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = primaryTeal)
+                ) {
+                    if (uiState.isResettingQr) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            color = Color.White,
+                            strokeWidth = 2.dp
+                        )
+                    } else {
+                        Text("Reset QR code", color = Color.White, fontWeight = FontWeight.Bold)
+                    }
+                }
             }
         }
     }
@@ -1431,6 +1676,16 @@ fun ProfileScreen(
         onConfirmUpload = { viewModel.confirmAvatarUpload(context) },
         privacyShieldToggle = uiState.privacyShieldMode,
         onTogglePrivacyShield = { viewModel.togglePrivacyShield(context, it) }
+    )
+
+    app.platform.client.ui.screens.chat.components.ChatPinSetupBottomSheet(
+        isOpen = uiState.showChatPinSheet,
+        isAlreadySet = uiState.chatPinSet,
+        isSaving = uiState.isSavingChatPin,
+        errorMessage = uiState.chatPinError,
+        resetToStep1Signal = uiState.chatPinResetToStep1Signal,
+        onDismiss = { viewModel.dismissChatPinSheet() },
+        onSubmit = { oldPin, newPin -> viewModel.submitChatPin(context, oldPin, newPin) }
     )
 
     FileTransferErrorBottomSheet(

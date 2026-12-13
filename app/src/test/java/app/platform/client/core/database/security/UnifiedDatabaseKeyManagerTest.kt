@@ -1,6 +1,8 @@
 package app.platform.client.core.database.security
 
 import android.content.Context
+import app.platform.client.core.security.tamper.KernelProcInspector
+import app.platform.client.core.security.tamper.TamperDetector
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -29,6 +31,8 @@ class UnifiedDatabaseKeyManagerTest {
     @After
     fun tearDown() {
         UnifiedDatabaseKeyManager.backendOverride = null
+        KernelProcInspector.backendOverrideForTests = null
+        TamperDetector.isDebugBypassEnabled = false
         tempDir.deleteRecursively()
     }
 
@@ -163,6 +167,65 @@ class UnifiedDatabaseKeyManagerTest {
         )
         assertEquals(32, recoveredPassphrase.size)
         assertTrue(vaultFile.exists())
+    }
+
+    @Test
+    fun databaseMountAndPassphraseUnwrap_rejectFridaAndTracerPidBeforeKeyGeneration() {
+        val fakeBackend = InMemoryRandomizedKeyBackend(tempDir)
+        UnifiedDatabaseKeyManager.backendOverride = fakeBackend
+
+        val cleanProcBackend = object : KernelProcInspector.ProcBackend {
+            override fun readText(path: String, maxBytes: Int): String? = when (path) {
+                "/proc/self/status" -> "Name:\tlithoq\nPid:\t1234\nPPid:\t1\nTracerPid:\t0\n"
+                "/proc/self/maps" -> "7000-8000 r-xp 00000000 00:00 0 /data/app/app.platform.client/base.odex\n"
+                "/proc/self/mounts" -> "/dev/block/dm-0 / ext4 ro 0 0\n"
+                "/proc/net/tcp" -> "  sl  local_address rem_address   st\n"
+                else -> null
+            }
+
+            override fun listEntries(dirPath: String): List<String> = when (dirPath) {
+                "/proc/self/task" -> listOf("1234")
+                "/proc/self/fd" -> emptyList()
+                else -> emptyList()
+            }
+
+            override fun readLink(path: String): String? = null
+            override fun accessExists(path: String): Boolean = false
+        }
+
+        val hookedFridaProcBackend = object : KernelProcInspector.ProcBackend by cleanProcBackend {
+            override fun readText(path: String, maxBytes: Int): String? = when (path) {
+                "/proc/self/status" -> "Name:\tlithoq\nPid:\t1234\nPPid:\t1\nTracerPid:\t4412\n"
+                "/proc/self/maps" -> "7000-8000 r-xp 00000000 00:00 0 /data/local/tmp/frida-agent-64.so\n"
+                else -> cleanProcBackend.readText(path, maxBytes)
+            }
+        }
+
+        // Clean runtime passes DB mount guard and generates DB vault key cleanly
+        KernelProcInspector.backendOverrideForTests = cleanProcBackend
+        TamperDetector.assertPristineForDatabaseMount(isDebuggableApp = false)
+        val cleanPassphrase = UnifiedDatabaseKeyManager.getOrCreatePassphraseFromDir(
+            filesDir = tempDir,
+            isDebuggable = false,
+            isDeviceSecure = true
+        )
+        assertEquals(32, cleanPassphrase.size)
+        assertEquals(1, fakeBackend.keyGenerationCount)
+
+        // Attaching Frida / ptrace must block both DB mount guard and subsequent key unwrap
+        KernelProcInspector.backendOverrideForTests = hookedFridaProcBackend
+        assertThrows(SecurityException::class.java) {
+            TamperDetector.assertPristineForDatabaseMount(isDebuggableApp = false)
+        }
+        val ex = assertThrows(SecurityException::class.java) {
+            UnifiedDatabaseKeyManager.getOrCreatePassphraseFromDir(
+                filesDir = tempDir,
+                isDebuggable = false,
+                isDeviceSecure = true
+            )
+        }
+        assertTrue(ex.message?.contains("Integrity violation detected") == true)
+        assertEquals(1, fakeBackend.keyGenerationCount)
     }
 
     private class InMemoryRandomizedKeyBackend(

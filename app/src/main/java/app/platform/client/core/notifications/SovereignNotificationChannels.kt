@@ -357,7 +357,8 @@ object SovereignNotificationChannels {
         conversationTitle: String,
         messageText: String,
         isGroup: Boolean,
-        timestampMs: Long = System.currentTimeMillis()
+        timestampMs: Long = System.currentTimeMillis(),
+        forceHidePreview: Boolean = false
     ): Boolean {
         val appContext = context.applicationContext
         val prefs = NotificationPreferencesManager.getPreferences(appContext)
@@ -381,7 +382,7 @@ object SovereignNotificationChannels {
         ensureChannels(appContext)
 
         val hideSenderAndContent = prefs.blindWakeupPreviewOnly
-        val snapchatHideContent = !hideSenderAndContent && (prefs.hideMessageContent || chatCfg.hideMessageContent)
+        val snapchatHideContent = !hideSenderAndContent && (prefs.hideMessageContent || chatCfg.hideMessageContent || forceHidePreview)
 
         val friendlyBody = when {
             app.platform.client.core.network.api.SovereignChunkCrypto.isBurnedViewOnceText(messageText) ->

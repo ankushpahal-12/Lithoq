@@ -2,6 +2,7 @@ package app.platform.client.core.network.factory
 
 import app.platform.client.core.network.interceptor.AntiForensicCacheInterceptor
 import app.platform.client.core.network.interceptor.TrafficAnalysisPaddingInterceptor
+import app.platform.client.core.network.security.HybridPqcTlsConfigurator
 import app.platform.client.core.network.security.SovereignTlsValidator
 import okhttp3.Authenticator
 import okhttp3.CertificatePinner
@@ -70,8 +71,9 @@ object HttpClientFactory {
         }
 
         val builder = OkHttpClient.Builder()
-            // 1. Enforce strict TLS 1.3 / 1.2 protocols (plus debug-only cleartext if enabled)
+            // 1. Enforce strict TLS 1.3 / 1.2 protocols + Hybrid PQC TLS (X25519MLKEM768) preference
             .connectionSpecs(specs)
+            .also { HybridPqcTlsConfigurator.applyToBuilder(it) }
 
             // 2. Anti-Forensic: Strictly eliminate HTTP disk caching
             .cache(null)

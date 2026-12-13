@@ -46,6 +46,7 @@ fun MessageFunctionModal(
     onPinToggle: (ChatMessage) -> Unit,
     onInfo: (ChatMessage) -> Unit,
     onDeleteClick: (ChatMessage) -> Unit,
+    isConfidentialChat: Boolean = false,
     primaryTeal: Color = Color(0xFF1E758C),
     cardWhite: Color = Color(0xFFFFFFFF),
     textPrimary: Color = Color(0xFF111B21),
@@ -184,9 +185,12 @@ fun MessageFunctionModal(
 
             Spacer(modifier = Modifier.height(20.dp))
 
-            // Action Grid: Row 1 (Reply, Forward, Copy, Star) — Forward/Copy/Star/Pin disabled for View-Once
+            // Action Grid: Row 1 — Reply & Star stay allowed inside Confidential chat; Copy & Forward hidden when locked
             val isViewOnce = app.platform.client.core.network.api.SovereignChunkCrypto
                 .isViewOnceDescriptor(message.text)
+            val isConfidentialLocked = isConfidentialChat || message.isConfidential
+            val allowCopyAndForward = !isViewOnce && !isConfidentialLocked
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween
@@ -201,7 +205,7 @@ fun MessageFunctionModal(
                     }
                 )
 
-                if (!isViewOnce) {
+                if (allowCopyAndForward) {
                     MessageActionButton(
                         icon = Icons.AutoMirrored.Filled.Forward,
                         label = "Forward",
@@ -232,6 +236,36 @@ fun MessageFunctionModal(
                             onStarToggle(message)
                         }
                     )
+                } else if (isConfidentialLocked && !isViewOnce) {
+                    MessageActionButton(
+                        icon = if (message.isStarred) Icons.Default.Star else Icons.Default.StarBorder,
+                        label = if (message.isStarred) "Unstar" else "Star",
+                        iconTint = if (message.isStarred) Color(0xFFEAB308) else Color(0xFF334155),
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            onDismiss()
+                            onStarToggle(message)
+                        }
+                    )
+                    MessageActionButton(
+                        icon = Icons.Default.PushPin,
+                        label = if (message.isPinned) "Unpin" else "Pin",
+                        iconTint = if (message.isPinned) primaryTeal else Color(0xFF334155),
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            onDismiss()
+                            onPinToggle(message)
+                        }
+                    )
+                    MessageActionButton(
+                        icon = Icons.Default.Info,
+                        label = "Info",
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            onDismiss()
+                            onInfo(message)
+                        }
+                    )
                 } else {
                     MessageActionButton(
                         icon = Icons.Default.Info,
@@ -253,10 +287,11 @@ fun MessageFunctionModal(
                             onDeleteClick(message)
                         }
                     )
+                    Spacer(modifier = Modifier.weight(1f))
                 }
             }
 
-            if (!isViewOnce) {
+            if (allowCopyAndForward) {
                 Spacer(modifier = Modifier.height(16.dp))
 
                 // Action Grid: Row 2 (Pin, Info, Delete)
@@ -297,8 +332,46 @@ fun MessageFunctionModal(
                         }
                     )
 
-                    // Empty 4th spacer column to keep grid aligned with Row 1
                     Spacer(modifier = Modifier.weight(1f))
+                }
+            } else if (isConfidentialLocked && !isViewOnce) {
+                Spacer(modifier = Modifier.height(16.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.Start
+                ) {
+                    MessageActionButton(
+                        icon = Icons.Default.DeleteOutline,
+                        label = "Delete",
+                        iconTint = Color(0xFFDC2626),
+                        textColor = Color(0xFFDC2626),
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            onDismiss()
+                            onDeleteClick(message)
+                        }
+                    )
+                    Spacer(modifier = Modifier.weight(3f))
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Lock,
+                        contentDescription = null,
+                        tint = textSecondary,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Text(
+                        text = "Confidential chat • Copying and forwarding are turned off",
+                        fontSize = 11.5.sp,
+                        color = textSecondary
+                    )
                 }
             }
         }

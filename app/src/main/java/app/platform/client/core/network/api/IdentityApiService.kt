@@ -300,6 +300,9 @@ interface IdentityApiService {
     // 5. Sovereign Backup Key Vault Escrow
     // =========================================================================
 
+    @GET("/api/v1/backup/vault/oprf-enclave-key")
+    suspend fun getOprfEnclaveKey(): Response<BackupOprfEnclaveKeyResponse>
+
     @POST("/api/v1/backup/vault/oprf-evaluate")
     suspend fun evaluateBackupOprf(
         @Body request: BackupOprfEvaluateRequest
@@ -331,6 +334,9 @@ interface IdentityApiService {
 
     @GET("/api/v1/backup/chats/status")
     suspend fun getEncryptedChatsStatus(): Response<ChatBackupStatusResponse>
+
+    @GET("/api/v1/backup/chats/manifest")
+    suspend fun getEncryptedChatsManifest(): Response<ChatBackupManifestResponse>
 
     @POST("/api/v1/backup/chats/download")
     suspend fun downloadEncryptedChats(
@@ -403,6 +409,36 @@ interface IdentityApiService {
     suspend fun getPeerProfile(
         @Header("Authorization") authHeader: String? = null,
         @Path("targetIdentifier") targetIdentifier: String
+    ): Response<PeerProfileResponse>
+
+    @PUT("/api/v1/accounts/me/privacy/discovery")
+    suspend fun updatePrivacyDiscovery(
+        @Header("Authorization") authHeader: String? = null,
+        @Body request: UpdatePrivacyDiscoveryRequest
+    ): Response<UserProfileResponse>
+
+    @POST("/api/v1/accounts/me/privacy/chat-pin")
+    suspend fun setOrChangeChatPin(
+        @Header("Authorization") authHeader: String? = null,
+        @Body request: SetChatPinRequest
+    ): Response<UserProfileResponse>
+
+    @POST("/api/v1/accounts/me/privacy/qr-invite/reset")
+    suspend fun resetQrInvite(
+        @Header("Authorization") authHeader: String? = null,
+        @Body request: ResetQrInviteRequest
+    ): Response<UserProfileResponse>
+
+    @GET("/api/v1/accounts/me/contacts/qr/{qrToken}/profile")
+    suspend fun resolveQrInviteProfile(
+        @Header("Authorization") authHeader: String? = null,
+        @Path("qrToken") qrToken: String
+    ): Response<PeerProfileResponse>
+
+    @POST("/api/v1/accounts/me/contacts/authorize-pin")
+    suspend fun authorizePeerWithChatPin(
+        @Header("Authorization") authHeader: String? = null,
+        @Body request: AuthorizeChatPinRequest
     ): Response<PeerProfileResponse>
 
     @GET("/api/v1/accounts/me/blocked")
@@ -930,11 +966,25 @@ data class PowChallengeResponse(
 }
 
 @Serializable
+data class BackupOprfEnclaveKeyResponse(
+    val keyId: String = "",
+    val algorithm: String = "ML-KEM-1024",
+    val publicKeyBase64: String = "",
+    val issuedAt: String = "",
+    val expiresAt: String = "",
+    val signatureBase64: String = ""
+)
+
+@Serializable
 data class BackupOprfEvaluateRequest(
-    val scope: String,
-    val purpose: String,
-    val blindedPointBase64: String,
-    val duressBlindedPointBase64: String? = null
+    val scope: String? = null,
+    val purpose: String? = null,
+    val blindedPointBase64: String? = null,
+    val duressBlindedPointBase64: String? = null,
+    val pqcEnvelopeVersion: Int? = null,
+    val serverKeyId: String? = null,
+    val kemCiphertextBase64: String? = null,
+    val encryptedRequestBase64: String? = null
 )
 
 @Serializable
@@ -947,7 +997,10 @@ data class BackupOprfEvaluateResponse(
     val registrationScalarTicket: String? = null,
     val remainingAttempts: Int = 10,
     val maxAttempts: Int = 10,
-    val message: String = ""
+    val message: String = "",
+    val pqcEnvelopeVersion: Int = 0,
+    val serverKeyId: String? = null,
+    val encryptedResponseBase64: String? = null
 )
 
 @Serializable
@@ -1001,14 +1054,26 @@ data class BackupKeyRecoveryResponse(
 @Serializable
 data class UploadChatBackupRequest(
     val pin: String? = null,
-    val encryptedChatBlobBase64: String,
+    val encryptedChatBlobBase64: String? = null,
     val chatSaltBase64: String,
     val wrappedChatKeyBase64: String,
-    val blobSha256: String,
+    val blobSha256: String? = null,
     val conversationCount: Int,
     val messageCount: Int,
     val vaultAuthProofBase64: String? = null,
-    val registrationScalarTicket: String? = null
+    val registrationScalarTicket: String? = null,
+    val kemCiphertextBase64: String? = null,
+    val formatVersion: Int? = null,
+    val targetBackupVersion: Long? = null,
+    val epochNonceBase64: String? = null,
+    val blobSha3512: String? = null,
+    val manifestMldsaSigBase64: String? = null,
+    val signerDeviceId: String? = null,
+    val manifestTimestampMs: Long? = null,
+    val storageProvider: String? = null,
+    val externalFileRef: String? = null,
+    val encryptedSizeBytes: Long? = null,
+    val maskedDriveEmail: String? = null
 )
 
 @Serializable
@@ -1034,7 +1099,42 @@ data class ChatBackupStatusResponse(
     val duressConfigured: Boolean = false,
     val updatedAt: String? = null,
     val oprfVersion: Int = 1,
-    val enclaveMode: String = "LEGACY"
+    val enclaveMode: String = "LEGACY",
+    val pqKemProtected: Boolean = false,
+    val pqKeyVersion: Int = 0,
+    val formatVersion: Int = 2,
+    val lqb3EpochProtected: Boolean = false,
+    val manifestMldsaSigned: Boolean = false,
+    val signerDeviceId: String? = null,
+    val storageProvider: String = "POSTGRES_INLINE",
+    val externalFileRef: String? = null,
+    val maskedDriveEmail: String? = null
+)
+
+@Serializable
+data class ChatBackupManifestResponse(
+    val configured: Boolean = false,
+    val shredded: Boolean = false,
+    val storageProvider: String = "POSTGRES_INLINE",
+    val externalFileRef: String? = null,
+    val encryptedSizeBytes: Long = 0L,
+    val formatVersion: Int = 0,
+    val backupVersion: Long = 0L,
+    val epochNonceBase64: String? = null,
+    val blobSha3512: String? = null,
+    val conversationCount: Int = 0,
+    val messageCount: Int = 0,
+    val manifestMldsaSigBase64: String? = null,
+    val signerDeviceId: String? = null,
+    val signerPqcIdentityKeyPublicBase64: String? = null,
+    val signerContinuitySignatureBase64: String? = null,
+    val signerIdentityKeyPublicBase64: String? = null,
+    val signerKyberIdentityKeyPublicBase64: String? = null,
+    val manifestTimestampMs: Long? = null,
+    val duressConfigured: Boolean = false,
+    val remainingAttempts: Int = 10,
+    val maxAttempts: Int = 10,
+    val maskedDriveEmail: String? = null
 )
 
 @OptIn(ExperimentalSerializationApi::class)
@@ -1050,7 +1150,24 @@ data class ChatBackupDownloadResponse(
     val conversationCount: Int = 0,
     val messageCount: Int = 0,
     val remainingAttempts: Int = 10,
-    val message: String = ""
+    val message: String = "",
+    val kemCiphertextBase64: String? = null,
+    val pqKeyVersion: Int = 0,
+    val formatVersion: Int = 2,
+    val backupVersion: Long = 1L,
+    val epochNonceBase64: String? = null,
+    val blobSha3512: String? = null,
+    val manifestMldsaSigBase64: String? = null,
+    val signerDeviceId: String? = null,
+    val signerPqcIdentityKeyPublicBase64: String? = null,
+    val signerContinuitySignatureBase64: String? = null,
+    val signerIdentityKeyPublicBase64: String? = null,
+    val signerKyberIdentityKeyPublicBase64: String? = null,
+    val manifestTimestampMs: Long? = null,
+    val storageProvider: String = "POSTGRES_INLINE",
+    val externalFileRef: String? = null,
+    val encryptedSizeBytes: Long = 0L,
+    val maskedDriveEmail: String? = null
 )
 
 @Serializable
@@ -1139,6 +1256,7 @@ data class RemoteWipeRequest(
     val recoveryPin: String? = null,
     val targetDeviceId: String? = null,
     val reason: String = "USER_INITIATED_EMERGENCY_WIPE",
+    val challengeId: String? = null,
     val pqcSignature: String? = null
 )
 @Serializable
@@ -1155,7 +1273,38 @@ data class UserProfileResponse(
     val avatarBlobId: String? = null,
     val avatarVersion: Long = 0L,
     val avatarVisibility: String = "CONTACTS_ONLY",
-    val simBindingAction: String? = null
+    val simBindingAction: String? = null,
+    val phoneDiscoveryEnabled: Boolean = false,
+    val chatPinSet: Boolean = false,
+    val chatPinRequired: Boolean = true,
+    val qrInviteToken: String? = null,
+    val qrAutoExpireHours: Int = 0,
+    val qrExpiresAt: String? = null
+)
+
+@Serializable
+data class UpdatePrivacyDiscoveryRequest(
+    val phoneDiscoveryEnabled: Boolean? = null,
+    val chatPinRequired: Boolean? = null
+)
+
+@Serializable
+data class SetChatPinRequest(
+    val oldPin: String? = null,
+    val newPin: String
+)
+
+@Serializable
+data class ResetQrInviteRequest(
+    val resetToken: Boolean? = true,
+    val autoExpireHours: Int? = null
+)
+
+@Serializable
+data class AuthorizeChatPinRequest(
+    val targetIdentifier: String? = null,
+    val qrToken: String? = null,
+    val pin: String? = null
 )
 
 @Serializable
@@ -1184,7 +1333,12 @@ data class PeerProfileResponse(
     val avatarBlobId: String? = null,
     val avatarVersion: Long = 0L,
     val avatarVisibility: String = "CONTACTS_ONLY",
-    val avatarUpdatedAt: String? = null
+    val avatarUpdatedAt: String? = null,
+    val pinRequired: Boolean = false,
+    val pinNotConfigured: Boolean = false,
+    val isAuthorized: Boolean = true,
+    val pinAttemptsRemaining: Int? = null,
+    val pinCooldownSeconds: Long? = null
 )
 
 @Serializable

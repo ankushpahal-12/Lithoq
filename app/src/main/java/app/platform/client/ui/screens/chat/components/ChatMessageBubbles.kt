@@ -312,6 +312,16 @@ private fun ReceivedMessageMetaRow(
                     .padding(end = 3.dp)
             )
         }
+        if (message.isConfidential) {
+            Icon(
+                imageVector = Icons.Default.Lock,
+                contentDescription = "Confidential message",
+                tint = metaColor,
+                modifier = Modifier
+                    .size(10.dp)
+                    .padding(end = 3.dp)
+            )
+        }
         Text(
             text = message.timestamp,
             fontSize = 10.sp,
@@ -485,6 +495,16 @@ private fun SentMessageMetaRow(
                 tint = Color(0xFF4F6B75),
                 modifier = Modifier
                     .size(11.dp)
+                    .padding(end = 3.dp)
+            )
+        }
+        if (message.isConfidential) {
+            Icon(
+                imageVector = Icons.Default.Lock,
+                contentDescription = "Confidential message",
+                tint = Color(0xFF4F6B75),
+                modifier = Modifier
+                    .size(10.dp)
                     .padding(end = 3.dp)
             )
         }

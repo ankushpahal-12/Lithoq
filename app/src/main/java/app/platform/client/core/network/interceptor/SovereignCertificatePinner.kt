@@ -1,6 +1,7 @@
 package app.platform.client.core.network.interceptor
 
 import android.os.Build
+import app.platform.client.core.network.security.HybridPqcTlsConfigurator
 import okhttp3.CertificatePinner
 
 /**
@@ -92,20 +93,25 @@ object SovereignCertificatePinner {
      * Diagnostic string indicating the active transport security and privacy guarantees.
      */
     fun getTransportPrivacyLevel(): String {
+        val pqPrefix = if (HybridPqcTlsConfigurator.isHybridPqcTlsSupportedByPlatform()) {
+            "TLS 1.3 (X25519MLKEM768)"
+        } else {
+            "TLS 1.3"
+        }
         return try {
             when {
                 isEchSupportedByPlatform() && isCertificateTransparencySupported() -> {
-                    "TLS 1.3 + ECH (Encrypted SNI) + Certificate Transparency"
+                    "$pqPrefix + ECH (Encrypted SNI) + Certificate Transparency"
                 }
                 isEchSupportedByPlatform() -> {
-                    "TLS 1.3 + ECH (Encrypted SNI) + Multi-Tier Pinning"
+                    "$pqPrefix + ECH (Encrypted SNI)"
                 }
                 else -> {
-                    "TLS 1.3 (Restricted TLS Cipher Suite, Standard SNI)"
+                    "$pqPrefix (Restricted TLS Cipher Suite, Standard SNI)"
                 }
             }
         } catch (_: Throwable) {
-            "TLS 1.3 Standard"
+            pqPrefix
         }
     }
 }

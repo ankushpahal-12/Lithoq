@@ -1,9 +1,14 @@
 package app.platform.client.ui.screens.components
 
+import android.app.Activity
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.platform.client.core.crypto.prekey.PrekeyReplenishmentManager
+import app.platform.client.core.crypto.vault.BackupStoragePreferences
 import app.platform.client.core.network.api.ChatBackupStatusResponse
 import app.platform.client.core.network.api.PeerProfileResponse
 import app.platform.client.core.network.model.NetworkResult
@@ -12,7 +17,12 @@ import app.platform.client.core.notifications.PushNotificationCoordinator
 import app.platform.client.core.notifications.SovereignNotificationChannels
 import app.platform.client.core.session.SessionManager
 import app.platform.client.repository.AccountRepository
+import app.platform.client.repository.ChatBackupConsentRequiredException
+import app.platform.client.repository.ChatBackupDriveAccountMismatchException
+import app.platform.client.repository.ChatBackupLocalFileRequiredException
 import app.platform.client.repository.ChatBackupRepository
+import app.platform.client.repository.ChatBackupWebDavCredentialsRequiredException
+import app.platform.client.repository.backup.GoogleDriveAuthManager
 import app.platform.client.repository.ContactRepository
 import app.platform.client.repository.KeyTransparencyRepository
 import app.platform.client.repository.MessageRepository
@@ -61,7 +71,24 @@ data class MainUiState(
     val showChatDecryptDialog: Boolean = false,
     val chatDecryptPinInput: String = "",
     val isDecryptingChats: Boolean = false,
-    val chatDecryptError: String? = null
+    val chatDecryptError: String? = null,
+    val pendingChatDriveConsentIntent: PendingIntent? = null,
+    val pendingChatLocalRestorePicker: Boolean = false,
+    val showChatDriveAccountMismatchSwitch: Boolean = false,
+    val showChatWebDavInputs: Boolean = false,
+    val chatWebDavUrlInput: String = "",
+    val chatWebDavUsernameInput: String = "",
+    val chatWebDavPasswordInput: String = "",
+    // Private @username / QR Chat PIN Gate & QR Scanner
+    val pendingPinGatePeer: PeerProfileResponse? = null,
+    val pendingPinGateQrToken: String? = null,
+    val isVerifyingPeerPin: Boolean = false,
+    val peerPinError: String? = null,
+    val peerPinAttemptsRemaining: Int? = null,
+    val peerPinCooldownSeconds: Long = 0L,
+    val showQrScannerSheet: Boolean = false,
+    val isResolvingScannedQr: Boolean = false,
+    val qrScannerError: String? = null
 )
 
 class MainViewModel(
@@ -185,6 +212,8 @@ class MainViewModel(
                                 ) {
                                     _uiState.update { it.copy(pendingChatRestoreStatus = statusRes.data) }
                                 }
+                            } else if (dbChats.isNotEmpty() && chatBackupRepository.isZeroFrictionCustodyArmed(context)) {
+                                chatBackupRepository.silentZeroFrictionBackupSync(context)
                             }
                         } catch (_: Exception) {}
                     }
@@ -371,8 +400,16 @@ class MainViewModel(
         _uiState.update { it.copy(pendingFocusedMessageId = null) }
     }
 
-    fun closeChat() {
+    fun closeChat(context: Context? = null) {
         _uiState.update { it.copy(activeChat = null, pendingFocusedMessageId = null) }
+        if (context != null && !isUiTestSession(context)) {
+            viewModelScope.launch {
+                runCatching {
+                    val refreshed = messageRepository.getConversations(context)
+                    _uiState.update { it.copy(chats = refreshed) }
+                }
+            }
+        }
     }
 
     fun onGroupLeft(context: Context? = null, groupId: String) {
@@ -597,6 +634,41 @@ class MainViewModel(
         }
     }
 
+    fun updateChatConfidentialState(conversationId: String, isConfidential: Boolean) {
+        if (conversationId.isBlank()) return
+        _uiState.update { state ->
+            state.copy(
+                chats = state.chats.map {
+                    if (it.id.equals(conversationId, ignoreCase = true)) {
+                        it.copy(isConfidential = isConfidential)
+                    } else {
+                        it
+                    }
+                },
+                activeChat = state.activeChat?.let {
+                    if (it.id.equals(conversationId, ignoreCase = true)) {
+                        it.copy(isConfidential = isConfidential)
+                    } else {
+                        it
+                    }
+                }
+            )
+        }
+    }
+
+    fun toggleConfidentialFromProfile(context: Context, peerId: String, enabled: Boolean) {
+        if (peerId.isBlank()) return
+        updateChatConfidentialState(peerId, enabled)
+        if (isUiTestSession(context)) return
+        viewModelScope.launch {
+            runCatching {
+                messageRepository.updateConfidentialMode(context, peerId, enabled)
+                val refreshed = messageRepository.getConversations(context)
+                _uiState.update { it.copy(chats = refreshed) }
+            }
+        }
+    }
+
     // Pin / Unpin (Max 5 Guard)
     fun togglePin(chat: ChatItem): Boolean {
         val currentPinned = _uiState.value.chats.count { it.isPinned }
@@ -753,6 +825,10 @@ class MainViewModel(
     }
 
     fun startVerifiedPeerChat(context: Context, profile: PeerProfileResponse) {
+        if (!profile.isAuthorized || profile.accountId.isBlank()) {
+            openPeerPinGate(profile, qrToken = null)
+            return
+        }
         val canonicalId = profile.accountId.trim().uppercase()
         if (canonicalId.isBlank()) return
         val handle = profile.username.trim().let {
@@ -793,7 +869,8 @@ class MainViewModel(
                 lastMessage = existingLegacy?.lastMessage.orEmpty(),
                 time = existingLegacy?.time ?: "Now",
                 unreadCount = existingLegacy?.unreadCount ?: 0,
-                isBlocked = profile.isBlocked
+                isBlocked = profile.isBlocked,
+                isConfidential = existingLegacy?.isConfidential ?: false
             )
             addNewChatPeer(newPeer, context)
             _uiState.update { state ->
@@ -885,6 +962,10 @@ class MainViewModel(
         profile: PeerProfileResponse,
         openChatImmediately: Boolean
     ) {
+        if (!profile.isAuthorized || profile.accountId.isBlank()) {
+            openPeerPinGate(profile, qrToken = null)
+            return
+        }
         val canonicalId = profile.accountId.trim().uppercase()
         if (canonicalId.isBlank()) return
         val handle = profile.username.trim().let {
@@ -961,6 +1042,178 @@ class MainViewModel(
         return contactRepository.resolvePeerProfile(context, query)
     }
 
+    fun openPeerPinGate(peer: PeerProfileResponse, qrToken: String? = null) {
+        _uiState.update {
+            it.copy(
+                pendingPinGatePeer = peer,
+                pendingPinGateQrToken = qrToken,
+                isVerifyingPeerPin = false,
+                peerPinError = null,
+                peerPinAttemptsRemaining = peer.pinAttemptsRemaining,
+                peerPinCooldownSeconds = peer.pinCooldownSeconds ?: 0L
+            )
+        }
+    }
+
+    fun dismissPeerPinGate() {
+        _uiState.update {
+            it.copy(
+                pendingPinGatePeer = null,
+                pendingPinGateQrToken = null,
+                isVerifyingPeerPin = false,
+                peerPinError = null,
+                peerPinAttemptsRemaining = null,
+                peerPinCooldownSeconds = 0L
+            )
+        }
+    }
+
+    fun submitPeerChatPin(context: Context, pin: String) {
+        val state = _uiState.value
+        val target = state.pendingPinGatePeer ?: return
+        if (state.isVerifyingPeerPin) return
+        val cleanPin = pin.trim()
+        if (cleanPin.length != 4 || !cleanPin.all { it.isDigit() }) {
+            _uiState.update { it.copy(peerPinError = "Enter all 4 digits of this user's Chat PIN.") }
+            return
+        }
+
+        if (isUiTestSession(context)) {
+            val unlocked = target.copy(isAuthorized = true, pinRequired = false)
+            dismissPeerPinGate()
+            closeNewChat()
+            clearContactsSearch()
+            startVerifiedPeerChat(context, unlocked)
+            return
+        }
+
+        _uiState.update { it.copy(isVerifyingPeerPin = true, peerPinError = null) }
+        viewModelScope.launch {
+            val res = contactRepository.authorizePeerWithChatPin(
+                context = context,
+                targetIdentifier = if (state.pendingPinGateQrToken.isNullOrBlank()) target.username else null,
+                qrToken = state.pendingPinGateQrToken,
+                pin = cleanPin
+            )
+            when (res) {
+                is NetworkResult.Success -> {
+                    val unlocked = res.data
+                    dismissPeerPinGate()
+                    closeNewChat()
+                    clearContactsSearch()
+                    startVerifiedPeerChat(context, unlocked)
+                }
+                is NetworkResult.Failure.RateLimited -> {
+                    _uiState.update {
+                        it.copy(
+                            isVerifyingPeerPin = false,
+                            peerPinError = res.message,
+                            peerPinAttemptsRemaining = 0,
+                            peerPinCooldownSeconds = res.retryAfterSeconds ?: 300L
+                        )
+                    }
+                }
+                is NetworkResult.Failure.HttpError -> {
+                    var parsedMsg = res.message
+                    var parsedAttempts: Int? = null
+                    var parsedRetry: Long? = null
+                    runCatching {
+                        val raw = res.rawError
+                        if (!raw.isNullOrBlank()) {
+                            val json = org.json.JSONObject(raw)
+                            parsedMsg = json.optString("message").takeIf { it.isNotBlank() } ?: parsedMsg
+                            if (json.has("attemptsRemaining") && !json.isNull("attemptsRemaining")) {
+                                parsedAttempts = json.optInt("attemptsRemaining")
+                            }
+                            if (json.has("retryAfterSeconds") && !json.isNull("retryAfterSeconds")) {
+                                parsedRetry = json.optLong("retryAfterSeconds")
+                            }
+                        }
+                    }
+                    if (parsedAttempts == null) {
+                        val m = Regex("(\\d+)\\s+attempts? left", RegexOption.IGNORE_CASE).find(parsedMsg)
+                        parsedAttempts = m?.groupValues?.getOrNull(1)?.toIntOrNull()
+                    }
+                    _uiState.update {
+                        it.copy(
+                            isVerifyingPeerPin = false,
+                            peerPinError = parsedMsg,
+                            peerPinAttemptsRemaining = parsedAttempts ?: it.peerPinAttemptsRemaining,
+                            peerPinCooldownSeconds = parsedRetry ?: it.peerPinCooldownSeconds
+                        )
+                    }
+                }
+                is NetworkResult.Failure -> {
+                    _uiState.update {
+                        it.copy(
+                            isVerifyingPeerPin = false,
+                            peerPinError = res.message
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun openQrScannerSheet() {
+        _uiState.update {
+            it.copy(
+                showQrScannerSheet = true,
+                isResolvingScannedQr = false,
+                qrScannerError = null
+            )
+        }
+    }
+
+    fun dismissQrScannerSheet() {
+        _uiState.update {
+            it.copy(
+                showQrScannerSheet = false,
+                isResolvingScannedQr = false,
+                qrScannerError = null
+            )
+        }
+    }
+
+    fun resolveScannedQrInvite(context: Context, rawQrPayload: String) {
+        val trimmed = rawQrPayload.trim()
+        if (trimmed.length < 8) {
+            _uiState.update { it.copy(qrScannerError = "Enter a valid QR invite code.") }
+            return
+        }
+        _uiState.update { it.copy(isResolvingScannedQr = true, qrScannerError = null) }
+        viewModelScope.launch {
+            when (val res = contactRepository.resolveQrInviteProfile(context, trimmed)) {
+                is PeerLookupResult.Found -> {
+                    _uiState.update {
+                        it.copy(
+                            showQrScannerSheet = false,
+                            isResolvingScannedQr = false,
+                            qrScannerError = null
+                        )
+                    }
+                    val profile = res.profile
+                    if (profile.isAuthorized && profile.accountId.isNotBlank()) {
+                        closeNewChat()
+                        clearContactsSearch()
+                        startVerifiedPeerChat(context, profile)
+                    } else {
+                        openPeerPinGate(profile, qrToken = trimmed)
+                    }
+                }
+                is PeerLookupResult.Invalid -> {
+                    _uiState.update { it.copy(isResolvingScannedQr = false, qrScannerError = res.message) }
+                }
+                is PeerLookupResult.NotFound -> {
+                    _uiState.update { it.copy(isResolvingScannedQr = false, qrScannerError = res.message) }
+                }
+                is PeerLookupResult.NetworkFailure -> {
+                    _uiState.update { it.copy(isResolvingScannedQr = false, qrScannerError = res.message) }
+                }
+            }
+        }
+    }
+
     private fun computeInitials(displayName: String, fallbackId: String): String {
         return displayName.trim().split(Regex("\\s+")).take(2)
             .mapNotNull { it.firstOrNull()?.uppercaseChar() }
@@ -995,17 +1248,113 @@ class MainViewModel(
         _uiState.update { it.copy(pendingChatRestoreStatus = null) }
     }
 
-    fun downloadAndDecryptChatsOnNewPhone(context: Context) {
-        val pin = _uiState.value.chatDecryptPinInput.trim()
+    fun consumePendingChatDriveConsent() {
+        _uiState.update { it.copy(pendingChatDriveConsentIntent = null) }
+    }
+
+    fun consumePendingChatLocalRestorePicker() {
+        _uiState.update { it.copy(pendingChatLocalRestorePicker = false) }
+    }
+
+    fun onChatDriveConsentActivityResult(context: Context, resultCode: Int, data: Intent?) {
+        _uiState.update { it.copy(pendingChatDriveConsentIntent = null) }
+        if (resultCode != Activity.RESULT_OK || data == null) {
+            _uiState.update { it.copy(chatDecryptError = "Google Drive authorization cancelled.") }
+            return
+        }
+        viewModelScope.launch {
+            GoogleDriveAuthManager.parseResolutionResult(context, data).fold(
+                onSuccess = { token ->
+                    downloadAndDecryptChatsOnNewPhone(context, driveAccessToken = token)
+                },
+                onFailure = { err ->
+                    _uiState.update {
+                        it.copy(chatDecryptError = err.message ?: "Google Drive authorization failed.")
+                    }
+                }
+            )
+        }
+    }
+
+    fun onChatLocalRestoreUriSelected(context: Context, uri: Uri?) {
+        _uiState.update { it.copy(pendingChatLocalRestorePicker = false) }
+        if (uri == null) return
+        downloadAndDecryptChatsOnNewPhone(context, localFileUri = uri)
+    }
+
+    fun onChatWebDavUrlChanged(url: String) {
+        _uiState.update { it.copy(chatWebDavUrlInput = url, chatDecryptError = null) }
+    }
+
+    fun onChatWebDavUsernameChanged(user: String) {
+        _uiState.update { it.copy(chatWebDavUsernameInput = user, chatDecryptError = null) }
+    }
+
+    fun onChatWebDavPasswordChanged(pass: String) {
+        _uiState.update { it.copy(chatWebDavPasswordInput = pass, chatDecryptError = null) }
+    }
+
+    fun switchGoogleAccountForChatRestore(context: Context) {
+        if (_uiState.value.isDecryptingChats) return
+        viewModelScope.launch {
+            when (val auth = GoogleDriveAuthManager.authorizeDriveAppData(context, forceAccountPicker = true)) {
+                is GoogleDriveAuthManager.DriveAuthOutcome.Authorized -> {
+                    _uiState.update { it.copy(showChatDriveAccountMismatchSwitch = false) }
+                    downloadAndDecryptChatsOnNewPhone(context, driveAccessToken = auth.accessToken)
+                }
+                is GoogleDriveAuthManager.DriveAuthOutcome.ResolutionRequired -> {
+                    _uiState.update {
+                        it.copy(
+                            showChatDriveAccountMismatchSwitch = false,
+                            pendingChatDriveConsentIntent = auth.pendingIntent
+                        )
+                    }
+                }
+                is GoogleDriveAuthManager.DriveAuthOutcome.Unavailable -> {
+                    _uiState.update { it.copy(chatDecryptError = auth.reason) }
+                }
+            }
+        }
+    }
+
+    fun downloadAndDecryptChatsOnNewPhone(
+        context: Context,
+        driveAccessToken: String? = null,
+        localFileUri: Uri? = null
+    ) {
+        val state = _uiState.value
+        val pin = state.chatDecryptPinInput.trim()
         if (pin.length != 6) {
             _uiState.update { it.copy(chatDecryptError = "Enter your full 6-digit Backup PIN to decrypt chats.") }
             return
         }
-        if (_uiState.value.isDecryptingChats) return
+        if (state.isDecryptingChats) return
 
-        _uiState.update { it.copy(isDecryptingChats = true, chatDecryptError = null) }
+        val webDavCfg = state.chatWebDavUrlInput.trim().takeIf { it.isNotEmpty() }?.let { url ->
+            val user = state.chatWebDavUsernameInput.trim()
+            val pass = state.chatWebDavPasswordInput
+            if (user.isNotEmpty() && pass.isNotEmpty()) {
+                BackupStoragePreferences.WebDavConfig(url, user, pass)
+            } else {
+                null
+            }
+        }
+
+        _uiState.update {
+            it.copy(
+                isDecryptingChats = true,
+                chatDecryptError = null,
+                showChatDriveAccountMismatchSwitch = false
+            )
+        }
         viewModelScope.launch {
-            val res = chatBackupRepository.downloadAndDecryptChatsWithPin(context, pin)
+            val res = chatBackupRepository.downloadAndDecryptChatsWithPin(
+                context = context,
+                pin6 = pin,
+                driveAccessToken = driveAccessToken,
+                localFileUri = localFileUri,
+                webDavOverride = webDavCfg
+            )
             res.onSuccess { outcome ->
                 val restoredChats = messageRepository.getConversations(context)
                 val restoredContacts = contactRepository.getLocalContacts(context)
@@ -1015,6 +1364,8 @@ class MainViewModel(
                         showChatDecryptDialog = false,
                         chatDecryptPinInput = "",
                         chatDecryptError = null,
+                        showChatDriveAccountMismatchSwitch = false,
+                        showChatWebDavInputs = false,
                         pendingChatRestoreStatus = null,
                         chats = restoredChats,
                         contacts = restoredContacts,
@@ -1022,11 +1373,49 @@ class MainViewModel(
                     )
                 }
             }.onFailure { err ->
-                _uiState.update {
-                    it.copy(
-                        isDecryptingChats = false,
-                        chatDecryptError = err.message ?: "Incorrect 6-digit PIN."
-                    )
+                when (err) {
+                    is ChatBackupConsentRequiredException -> {
+                        _uiState.update {
+                            it.copy(
+                                isDecryptingChats = false,
+                                pendingChatDriveConsentIntent = err.pendingIntent
+                            )
+                        }
+                    }
+                    is ChatBackupDriveAccountMismatchException -> {
+                        _uiState.update {
+                            it.copy(
+                                isDecryptingChats = false,
+                                showChatDriveAccountMismatchSwitch = true,
+                                chatDecryptError = err.message
+                            )
+                        }
+                    }
+                    is ChatBackupLocalFileRequiredException -> {
+                        _uiState.update {
+                            it.copy(
+                                isDecryptingChats = false,
+                                pendingChatLocalRestorePicker = true
+                            )
+                        }
+                    }
+                    is ChatBackupWebDavCredentialsRequiredException -> {
+                        _uiState.update {
+                            it.copy(
+                                isDecryptingChats = false,
+                                showChatWebDavInputs = true,
+                                chatDecryptError = err.message
+                            )
+                        }
+                    }
+                    else -> {
+                        _uiState.update {
+                            it.copy(
+                                isDecryptingChats = false,
+                                chatDecryptError = err.message ?: "Incorrect 6-digit PIN."
+                            )
+                        }
+                    }
                 }
             }
         }

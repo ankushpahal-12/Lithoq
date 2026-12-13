@@ -10,6 +10,7 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.util.Log
 import app.platform.client.core.database.security.DatabaseAuthRequiredException
+import app.platform.client.core.crypto.vault.BackupStoragePreferences
 import app.platform.client.core.diagnostics.FaultSeverity
 import app.platform.client.core.diagnostics.FaultSource
 import app.platform.client.core.diagnostics.GlobalFaultHandler
@@ -203,18 +204,33 @@ object PrekeyReplenishmentManager {
         ensurePeriodicJobScheduled(appContext)
     }
 
-    private fun ensurePeriodicJobScheduled(appContext: Context) {
+    fun rescheduleBackgroundJobs(appContext: Context) {
+        ensurePeriodicJobScheduled(appContext.applicationContext, forceReschedule = true)
+    }
+
+    private fun ensurePeriodicJobScheduled(appContext: Context, forceReschedule: Boolean = false) {
         try {
             if (!SessionManager.getInstance(appContext).isLoggedIn()) return
             val scheduler = appContext.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler ?: return
-            if (scheduler.getPendingJob(PREKEY_JOB_ID) != null) return
+            if (!forceReschedule && scheduler.getPendingJob(PREKEY_JOB_ID) != null) return
+
+            val accountId = SessionManager.getInstance(appContext).getAccountId()
+            val backupCfg = BackupStoragePreferences.getScheduleConfig(appContext, accountId)
+            val effectiveIntervalMs = if (!backupCfg.scheduleOption.equals("MANUAL", ignoreCase = true)) {
+                minOf(
+                    PERIODIC_CHECK_INTERVAL_MS,
+                    maxOf(15L * 60L * 1000L, BackupStoragePreferences.scheduleIntervalMillis(backupCfg))
+                )
+            } else {
+                PERIODIC_CHECK_INTERVAL_MS
+            }
 
             val jobInfo = JobInfo.Builder(
                 PREKEY_JOB_ID,
                 ComponentName(appContext, PrekeyMaintenanceJobService::class.java)
             )
                 .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
-                .setPeriodic(PERIODIC_CHECK_INTERVAL_MS)
+                .setPeriodic(effectiveIntervalMs)
                 .setPersisted(false)
                 .build()
             scheduler.schedule(jobInfo)
@@ -249,6 +265,7 @@ object PrekeyReplenishmentManager {
                     daemonScope.launch {
                         try {
                             checkAndReplenish(appContext, force = false)
+                            app.platform.client.repository.ChatBackupRepository().silentZeroFrictionBackupSync(appContext)
                         } catch (e: Exception) {
                             if (e is kotlinx.coroutines.CancellationException) throw e
                         }

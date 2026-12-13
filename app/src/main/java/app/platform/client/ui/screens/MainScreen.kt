@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.core.content.ContextCompat
@@ -61,6 +62,7 @@ import app.platform.client.ui.screens.settings.SettingsScreen
 import app.platform.client.core.call.service.CallCoordinator
 import app.platform.client.ui.screens.call.MinimizedCallBanner
 import app.platform.client.ui.screens.call.rememberEncryptedCallLauncher
+import app.platform.client.core.crypto.vault.BackupStorageTarget
 import app.platform.client.ui.screens.settings.components.SettingsBottomSheet
 import app.platform.client.ui.screens.settings.components.SettingsCalloutBanner
 import kotlinx.coroutines.launch
@@ -106,6 +108,30 @@ fun MainScreen(
         } else {
             viewModel.handleContactsPermissionDenied()
         }
+    }
+
+    val restoreDriveConsentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        viewModel.onChatDriveConsentActivityResult(context, result.resultCode, result.data)
+    }
+
+    val restoreLocalLqb3Launcher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        viewModel.onChatLocalRestoreUriSelected(context, uri)
+    }
+
+    LaunchedEffect(uiState.pendingChatDriveConsentIntent) {
+        val pending = uiState.pendingChatDriveConsentIntent ?: return@LaunchedEffect
+        viewModel.consumePendingChatDriveConsent()
+        restoreDriveConsentLauncher.launch(IntentSenderRequest.Builder(pending.intentSender).build())
+    }
+
+    LaunchedEffect(uiState.pendingChatLocalRestorePicker) {
+        if (!uiState.pendingChatLocalRestorePicker) return@LaunchedEffect
+        viewModel.consumePendingChatLocalRestorePicker()
+        restoreLocalLqb3Launcher.launch(arrayOf("*/*"))
     }
 
     val triggerContactsDiscovery: () -> Unit = {
@@ -237,9 +263,12 @@ fun MainScreen(
                 if (chatToShow != null) {
                     ChatConversationScreen(
                         chat = chatToShow,
-                        onBackClick = { viewModel.closeChat() },
+                        onBackClick = { viewModel.closeChat(context) },
                         onPeerBlockStateChanged = { peerId, nowBlocked ->
                             viewModel.syncPeerBlockState(peerId, nowBlocked, context)
+                        },
+                        onConfidentialChanged = { peerId, enabled ->
+                            viewModel.updateChatConfidentialState(peerId, enabled)
                         },
                         onOpenPeerChatFromProfile = { peerId, name, username ->
                             viewModel.openOrStartPeerChat(context, peerId, name, username)
@@ -516,6 +545,7 @@ fun MainScreen(
                                     viewModel.addOrChatContactFromSearch(context, profile, openChatImmediately)
                                 },
                                 onDiscoverContacts = triggerContactsDiscovery,
+                                onScanQrClick = { viewModel.openQrScannerSheet() },
                                 onContactClick = { contact ->
                                     val cleanHandle = contact.sovereignId.substringBefore(" • ").trim()
                                     val targetId = contact.accountId.ifBlank {
@@ -531,7 +561,8 @@ fun MainScreen(
                             )
                             LithoqTab.PROFILE -> ProfileScreen(
                                 onNavigateToSettings = { isSettingsOpen = true },
-                                onLogoutClick = onLogoutClick
+                                onLogoutClick = onLogoutClick,
+                                onOpenScanQr = { viewModel.openQrScannerSheet() }
                             )
                         }
                     }
@@ -601,10 +632,24 @@ fun MainScreen(
     }
 
     // Global Search Screen (Dual-Mode MediaLinkScreen across SQLCipher chats, media, links, docs & audio)
+    val globalWatermarkLabel = remember(context) {
+        val handle = app.platform.client.core.session.SessionManager
+            .getInstance(context)
+            .getUsername()
+            .orEmpty()
+            .trim()
+        if (handle.isNotBlank()) {
+            val formatted = if (handle.startsWith("@")) handle else "@$handle"
+            "Protected • $formatted"
+        } else {
+            "Protected"
+        }
+    }
     MediaLinkScreen(
         isOpen = uiState.isSearchModalOpen && uiState.activeChat == null,
         conversationId = null,
         availableChats = uiState.chats,
+        viewerWatermarkLabel = globalWatermarkLabel,
         onClose = { viewModel.closeSearch() },
         onOpenConversation = { selectedChat ->
             viewModel.closeSearch()
@@ -666,6 +711,9 @@ fun MainScreen(
         onMuteStateChanged = { peerId, muted ->
             viewModel.updateChatMuteState(peerId, muted)
         },
+        onConfidentialChanged = { peerId, enabled ->
+            viewModel.toggleConfidentialFromProfile(context, peerId, enabled)
+        },
         onJumpToChatMessage = { convId, msgId, _, _ ->
             viewModel.openChatAtMessage(context, convId, msgId)
         }
@@ -680,12 +728,56 @@ fun MainScreen(
         icon = Icons.Default.Download,
         isDismissBlocked = uiState.isDecryptingChats
     ) {
+        val restoreTarget = BackupStorageTarget.fromWire(uiState.pendingChatRestoreStatus?.storageProvider)
+        val restoreDriveHint = uiState.pendingChatRestoreStatus?.maskedDriveEmail?.trim()?.takeIf { it.isNotEmpty() }
+        val restoreSourceHint = when (restoreTarget) {
+            BackupStorageTarget.GOOGLE_DRIVE_APPDATA -> if (restoreDriveHint != null) {
+                "Backup source: Google Drive ($restoreDriveHint)."
+            } else {
+                "Backup source: Google Drive (App Folder)."
+            }
+            BackupStorageTarget.LOCAL_FILE -> "Backup source: Local .lqb3 file."
+            BackupStorageTarget.BYO_WEBDAV -> "Backup source: BYO HTTPS WebDAV."
+            BackupStorageTarget.POSTGRES_INLINE -> "Backup source: Encrypted Cloud Archive."
+        }
         Text(
-            text = "Enter your 6-digit Chat Backup PIN to download and decrypt your previous conversations onto this device.",
+            text = "Enter your 6-digit Chat Backup PIN to verify and decrypt your conversations. $restoreSourceHint",
             fontSize = 12.5.sp,
             color = textSecondary,
             lineHeight = 17.sp
         )
+        if (uiState.showChatWebDavInputs || restoreTarget == BackupStorageTarget.BYO_WEBDAV) {
+            OutlinedTextField(
+                value = uiState.chatWebDavUrlInput,
+                onValueChange = { viewModel.onChatWebDavUrlChanged(it) },
+                label = { Text("HTTPS WebDAV URL") },
+                singleLine = true,
+                enabled = !uiState.isDecryptingChats,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(10.dp)
+            )
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = uiState.chatWebDavUsernameInput,
+                    onValueChange = { viewModel.onChatWebDavUsernameChanged(it) },
+                    label = { Text("Username") },
+                    singleLine = true,
+                    enabled = !uiState.isDecryptingChats,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(10.dp)
+                )
+                OutlinedTextField(
+                    value = uiState.chatWebDavPasswordInput,
+                    onValueChange = { viewModel.onChatWebDavPasswordChanged(it) },
+                    label = { Text("App Password") },
+                    singleLine = true,
+                    enabled = !uiState.isDecryptingChats,
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(10.dp)
+                )
+            }
+        }
         OutlinedTextField(
             value = uiState.chatDecryptPinInput,
             onValueChange = { viewModel.onChatDecryptPinChanged(it) },
@@ -713,6 +805,17 @@ fun MainScreen(
                 borderColor = Color(0xFFFECACA),
                 textColor = Color(0xFFDC2626)
             )
+        }
+        if (uiState.showChatDriveAccountMismatchSwitch) {
+            OutlinedButton(
+                onClick = { viewModel.switchGoogleAccountForChatRestore(context) },
+                enabled = !uiState.isDecryptingChats,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, primaryTeal)
+            ) {
+                Text("Switch Google Account", color = primaryTeal, fontWeight = FontWeight.SemiBold)
+            }
         }
         Row(
             modifier = Modifier.fillMaxWidth(),

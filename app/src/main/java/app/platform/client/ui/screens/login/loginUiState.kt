@@ -1,5 +1,6 @@
 package app.platform.client.ui.screens.login
 
+import android.app.PendingIntent
 import app.platform.client.core.network.api.ChatBackupStatusResponse
 
 /**
@@ -62,6 +63,13 @@ data class LoginUiState(
     val pendingChatBackupStatus: ChatBackupStatusResponse? = null,
     val chatBackupPin: String = "",
     val isChatBackupPinVisible: Boolean = false,
+    val pendingDriveConsentIntent: PendingIntent? = null,
+    val pendingLocalRestorePicker: Boolean = false,
+    val showSwitchDriveAccountButton: Boolean = false,
+    val showWebDavRestoreInputs: Boolean = false,
+    val webDavUrlInput: String = "",
+    val webDavUsernameInput: String = "",
+    val webDavPasswordInput: String = "",
     
     // Bottom-sheet dialog state (Strictly NO inline banners)
     val activeBottomSheet: LoginBottomSheetType = LoginBottomSheetType.NONE,

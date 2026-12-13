@@ -3,6 +3,7 @@ package app.platform.client.core.network
 import android.content.Context
 import android.os.Build
 import app.platform.client.R
+import app.platform.client.core.crypto.vault.BackupEnclaveOprfClient
 import app.platform.client.core.network.api.CallApiService
 import app.platform.client.core.network.api.FileApiService
 import app.platform.client.core.network.api.IdentityApiService
@@ -723,6 +724,7 @@ object NetworkModule {
         synchronized(this) {
             identityApiService = null
             okHttpClient = null
+            BackupEnclaveOprfClient.clearCachedServerKeys()
         }
     }
 

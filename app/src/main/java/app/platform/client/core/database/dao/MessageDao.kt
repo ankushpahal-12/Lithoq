@@ -19,7 +19,8 @@ data class MessageRecord(
     val senderDisplayName: String? = null,
     val messageType: String = "TEXT", // "TEXT", "MEDIA", "SYSTEM"
     val expiresAt: Long = 0L,
-    val senderUsername: String? = null
+    val senderUsername: String? = null,
+    val isConfidential: Boolean = false
 )
 
 data class BlockedUserRecord(
@@ -34,6 +35,12 @@ data class SearchableMessageRecord(
     val peerAccountId: String,
     val peerUsername: String,
     val peerDisplayName: String
+)
+
+data class BackupMessageStats(
+    val chatCount: Int,
+    val messageCount: Int,
+    val estimatedPayloadBytes: Long
 )
 
 class MessageDao(private val db: SQLiteDatabase) {
@@ -56,6 +63,7 @@ class MessageDao(private val db: SQLiteDatabase) {
             put("message_type", record.messageType)
             put("expires_at", record.expiresAt)
             put("sender_username", record.senderUsername)
+            put("is_confidential", if (record.isConfidential) 1 else 0)
         }
         db.insertWithOnConflict("messages", null, values, SQLiteDatabase.CONFLICT_REPLACE)
     }
@@ -526,17 +534,70 @@ class MessageDao(private val db: SQLiteDatabase) {
         }
     }
 
-    fun getAllMessagesForBackup(): List<MessageRecord> {
+    fun getAllMessagesForBackup(): List<MessageRecord> =
+        getMessagesForBackupInRange(minTimestampMs = null, maxTimestampMs = null)
+
+    fun getMessagesForBackupInRange(
+        minTimestampMs: Long? = null,
+        maxTimestampMs: Long? = null
+    ): List<MessageRecord> {
+        val (whereClause, args) = buildTimestampFilter(minTimestampMs, maxTimestampMs)
+        val sql = "SELECT * FROM messages $whereClause ORDER BY timestamp ASC, sequence_number ASC"
         val messages = mutableListOf<MessageRecord>()
-        db.rawQuery(
-            "SELECT * FROM messages ORDER BY timestamp ASC, sequence_number ASC",
-            null
-        ).use { cursor ->
+        db.rawQuery(sql, args).use { cursor ->
             while (cursor.moveToNext()) {
                 messages.add(mapCursorToRecord(cursor))
             }
         }
         return messages
+    }
+
+    fun estimateBackupStatsInRange(
+        minTimestampMs: Long? = null,
+        maxTimestampMs: Long? = null
+    ): BackupMessageStats {
+        val (whereClause, args) = buildTimestampFilter(minTimestampMs, maxTimestampMs)
+        val sql = """
+            SELECT
+                COUNT(DISTINCT conversation_id),
+                COUNT(*),
+                COALESCE(SUM(CASE WHEN (LENGTH(content) * 2) > 180 THEN (LENGTH(content) * 2) ELSE 180 END), 0)
+            FROM messages
+            $whereClause
+        """.trimIndent()
+        return db.rawQuery(sql, args).use { cursor ->
+            if (cursor.moveToFirst()) {
+                val chats = cursor.getInt(0).coerceAtLeast(0)
+                val msgs = cursor.getInt(1).coerceAtLeast(0)
+                val rawBytes = cursor.getLong(2).coerceAtLeast(0L)
+                val totalEstimate = if (msgs > 0 || chats > 0) {
+                    rawBytes + (chats * 240L) + 16_384L
+                } else {
+                    0L
+                }
+                BackupMessageStats(chats, msgs, totalEstimate)
+            } else {
+                BackupMessageStats(0, 0, 0L)
+            }
+        }
+    }
+
+    private fun buildTimestampFilter(
+        minTimestampMs: Long?,
+        maxTimestampMs: Long?
+    ): Pair<String, Array<String>> {
+        val clauses = mutableListOf<String>()
+        val args = mutableListOf<String>()
+        if (minTimestampMs != null) {
+            clauses.add("timestamp >= ?")
+            args.add(minTimestampMs.toString())
+        }
+        if (maxTimestampMs != null) {
+            clauses.add("timestamp <= ?")
+            args.add(maxTimestampMs.toString())
+        }
+        val where = if (clauses.isEmpty()) "" else "WHERE " + clauses.joinToString(" AND ")
+        return where to args.toTypedArray()
     }
 
     private fun mapCursorToRecord(cursor: android.database.Cursor): MessageRecord {
@@ -576,6 +637,12 @@ class MessageDao(private val db: SQLiteDatabase) {
         } catch (_: Exception) {
             null
         }
+        val isConfidential = try {
+            val col = cursor.getColumnIndex("is_confidential")
+            col >= 0 && !cursor.isNull(col) && cursor.getInt(col) == 1
+        } catch (_: Exception) {
+            false
+        }
 
         return MessageRecord(
             messageId = cursor.getString(cursor.getColumnIndexOrThrow("message_id")),
@@ -593,7 +660,8 @@ class MessageDao(private val db: SQLiteDatabase) {
             senderDisplayName = senderDisplayName,
             messageType = messageType,
             expiresAt = expiresAt,
-            senderUsername = senderUsername
+            senderUsername = senderUsername,
+            isConfidential = isConfidential
         )
     }
 }

@@ -65,6 +65,21 @@ data class ProfileUiState(
     val contactMigrationError: String? = null,
     val isContactMigrating: Boolean = false,
 
+    // Private No-Number Chatting (@username & QR + 4-digit Chat PIN)
+    val phoneDiscoveryEnabled: Boolean = false,
+    val chatPinSet: Boolean = false,
+    val chatPinRequired: Boolean = true,
+    val qrInviteToken: String? = null,
+    val qrAutoExpireHours: Int = 0,
+    val qrExpiresAt: String? = null,
+    val localChatPinPreview: String? = null,
+    val showChatPinSheet: Boolean = false,
+    val isSavingChatPin: Boolean = false,
+    val chatPinError: String? = null,
+    val chatPinResetToStep1Signal: Int = 0,
+    val isUpdatingDiscovery: Boolean = false,
+    val isResettingQr: Boolean = false,
+
     val feedbackMessage: String? = null
 ) {
     override fun equals(other: Any?): Boolean {
@@ -113,6 +128,19 @@ data class ProfileUiState(
             tempContactOtpInput == other.tempContactOtpInput &&
             contactMigrationError == other.contactMigrationError &&
             isContactMigrating == other.isContactMigrating &&
+            phoneDiscoveryEnabled == other.phoneDiscoveryEnabled &&
+            chatPinSet == other.chatPinSet &&
+            chatPinRequired == other.chatPinRequired &&
+            qrInviteToken == other.qrInviteToken &&
+            qrAutoExpireHours == other.qrAutoExpireHours &&
+            qrExpiresAt == other.qrExpiresAt &&
+            localChatPinPreview == other.localChatPinPreview &&
+            showChatPinSheet == other.showChatPinSheet &&
+            isSavingChatPin == other.isSavingChatPin &&
+            chatPinError == other.chatPinError &&
+            chatPinResetToStep1Signal == other.chatPinResetToStep1Signal &&
+            isUpdatingDiscovery == other.isUpdatingDiscovery &&
+            isResettingQr == other.isResettingQr &&
             feedbackMessage == other.feedbackMessage
     }
 
@@ -124,6 +152,11 @@ data class ProfileUiState(
         result = 31 * result + (pendingAvatarCleanBytes?.contentHashCode() ?: 0)
         result = 31 * result + isUploadingAvatar.hashCode()
         result = 31 * result + (avatarUiError?.hashCode() ?: 0)
+        result = 31 * result + phoneDiscoveryEnabled.hashCode()
+        result = 31 * result + chatPinSet.hashCode()
+        result = 31 * result + chatPinRequired.hashCode()
+        result = 31 * result + (qrInviteToken?.hashCode() ?: 0)
+        result = 31 * result + qrAutoExpireHours
         result = 31 * result + (feedbackMessage?.hashCode() ?: 0)
         return result
     }

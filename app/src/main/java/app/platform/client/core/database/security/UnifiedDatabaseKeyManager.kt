@@ -10,8 +10,10 @@ import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.security.keystore.StrongBoxUnavailableException
 import android.security.keystore.UserNotAuthenticatedException
+import app.platform.client.core.network.NetworkEnvironmentConfig
 import app.platform.client.core.security.antiforensic.SecureZeroizer
 import app.platform.client.core.security.privacy.DeviceEnvironmentGuard
+import app.platform.client.core.security.tamper.TamperDetector
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -361,10 +363,13 @@ object UnifiedDatabaseKeyManager {
         isDeviceSecure: Boolean
     ): ByteArray {
         val b = backend()
-        if (!isDebuggable && b.isDebuggerAttached()) {
-            throw SecurityException(
-                "Active debugger / native ptrace hook detected – refusing to decrypt database key."
-            )
+        if (!NetworkEnvironmentConfig.isDebugBuild || !isDebuggable) {
+            if (b.isDebuggerAttached()) {
+                throw SecurityException(
+                    "Active debugger / native ptrace hook detected – refusing to decrypt database key."
+                )
+            }
+            TamperDetector.assertPristineEnvironment()
         }
 
         val vaultFile = File(filesDir, VAULT_FILE)

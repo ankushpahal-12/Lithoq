@@ -52,6 +52,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.Group
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MarkEmailRead
 import androidx.compose.material.icons.filled.MarkEmailUnread
 import androidx.compose.material.icons.filled.NotificationsActive
@@ -59,6 +60,7 @@ import androidx.compose.material.icons.filled.NotificationsOff
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PersonSearch
 import androidx.compose.material.icons.filled.PushPin
+import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Verified
@@ -286,6 +288,7 @@ fun ContactsTabContent(
     onAddSearchedPeer: (PeerProfileResponse, Boolean) -> Unit = { _, _ -> },
     onDiscoverContacts: () -> Unit = {},
     onContactClick: (ContactEntry) -> Unit = {},
+    onScanQrClick: () -> Unit = {},
     cardWhite: Color = Color.White,
     primaryTeal: Color = Color(0xFF1E758C),
     textPrimary: Color = Color(0xFF0F172A),
@@ -377,6 +380,17 @@ fun ContactsTabContent(
                             )
                         }
                     }
+                    IconButton(
+                        onClick = onScanQrClick,
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.QrCodeScanner,
+                            contentDescription = "Scan QR",
+                            tint = primaryTeal,
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
                 }
             }
 
@@ -415,7 +429,7 @@ fun ContactsTabContent(
                             .joinToString("")
                             .ifBlank { displayName.take(2).uppercase() }
                         val alreadySaved = contacts.any {
-                            it.accountId.equals(lookupResult.accountId, ignoreCase = true) ||
+                            (lookupResult.accountId.isNotBlank() && it.accountId.equals(lookupResult.accountId, ignoreCase = true)) ||
                                 it.sovereignId.substringBefore(" • ").removePrefix("@")
                                     .equals(handle.removePrefix("@"), ignoreCase = true)
                         }
@@ -471,6 +485,31 @@ fun ContactsTabContent(
                                             fontWeight = FontWeight.SemiBold,
                                             modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
                                         )
+                                    }
+                                } else if (!lookupResult.isAuthorized || lookupResult.accountId.isBlank()) {
+                                    Surface(
+                                        onClick = { onAddSearchedPeer(lookupResult, true) },
+                                        shape = CircleShape,
+                                        color = Color(0xFFE6F4F8)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Lock,
+                                                contentDescription = null,
+                                                tint = primaryTeal,
+                                                modifier = Modifier.size(13.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text(
+                                                text = if (lookupResult.pinNotConfigured) "Paused" else "PIN",
+                                                color = primaryTeal,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                        }
                                     }
                                 } else if (!alreadySaved) {
                                     Surface(
@@ -1112,13 +1151,47 @@ fun MainModals(
                     .padding(horizontal = metrics.modalPaddingH)
                     .padding(bottom = 28.dp)
             ) {
-                Text(
-                    text = "New Chat",
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = textPrimary,
-                    modifier = Modifier.padding(bottom = 12.dp)
-                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "New Chat",
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = textPrimary
+                    )
+                    Surface(
+                        onClick = {
+                            viewModel.closeNewChat()
+                            viewModel.openQrScannerSheet()
+                        },
+                        shape = CircleShape,
+                        color = Color(0xFFE6F4F8)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.QrCodeScanner,
+                                contentDescription = "Scan QR",
+                                tint = primaryTeal,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Scan QR",
+                                color = primaryTeal,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
 
                 Surface(
                     onClick = onOpenNewGroup,
@@ -1309,6 +1382,30 @@ fun MainModals(
                                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                                             )
                                         }
+                                    } else if (!profile.isAuthorized || profile.accountId.isBlank()) {
+                                        Surface(
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = Color(0xFFE6F4F8)
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Lock,
+                                                    contentDescription = null,
+                                                    tint = primaryTeal,
+                                                    modifier = Modifier.size(12.dp)
+                                                )
+                                                Spacer(modifier = Modifier.width(4.dp))
+                                                Text(
+                                                    text = if (profile.pinNotConfigured) "Paused" else "PIN",
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = primaryTeal
+                                                )
+                                            }
+                                        }
                                     } else {
                                         Icon(Icons.Default.Add, contentDescription = null, tint = primaryTeal)
                                     }
@@ -1456,6 +1553,27 @@ fun MainModals(
             }
         }
     }
+
+    // =========================================================================
+    // 3B. PRIVATE @USERNAME / QR CHAT PIN GATE & QR INVITE SCANNER
+    // =========================================================================
+    PeerChatPinGateBottomSheet(
+        peer = uiState.pendingPinGatePeer,
+        isVerifying = uiState.isVerifyingPeerPin,
+        errorMessage = uiState.peerPinError,
+        attemptsRemaining = uiState.peerPinAttemptsRemaining,
+        cooldownSeconds = uiState.peerPinCooldownSeconds,
+        onDismiss = { viewModel.dismissPeerPinGate() },
+        onSubmitPin = { pin -> viewModel.submitPeerChatPin(context, pin) }
+    )
+
+    QrInviteResolverBottomSheet(
+        isOpen = uiState.showQrScannerSheet,
+        isResolving = uiState.isResolvingScannedQr,
+        errorMessage = uiState.qrScannerError,
+        onDismiss = { viewModel.dismissQrScannerSheet() },
+        onResolveQrToken = { rawToken -> viewModel.resolveScannedQrInvite(context, rawToken) }
+    )
 
     // =========================================================================
     // 4. SAFETY NUMBER VERIFICATION SHEET (Unified Redesign)

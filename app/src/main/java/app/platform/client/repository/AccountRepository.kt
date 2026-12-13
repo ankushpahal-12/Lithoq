@@ -14,6 +14,7 @@ import app.platform.client.core.crypto.prekey.PrekeyReplenishmentManager
 import app.platform.client.core.crypto.transparency.ContinuityAndGossipCodec
 import app.platform.client.core.crypto.vault.BackupEnclaveOprfClient
 import app.platform.client.core.crypto.vault.BackupVaultCrypto
+import app.platform.client.core.crypto.vault.HardwareSplitShareCustodyManager
 import app.platform.client.core.database.dao.AccountDao
 import app.platform.client.core.database.dao.AccountRecord
 import app.platform.client.core.database.dao.IdentityKeyDao
@@ -389,17 +390,72 @@ class AccountRepository(
         recoveryPin: String? = null,
         reason: String = "USER_INITIATED_EMERGENCY_WIPE",
         identifier: String? = null
-    ): NetworkResult<Map<String, String>> {
+    ): NetworkResult<Map<String, String>> = withContext(Dispatchers.IO) {
         val rawId = identifier ?: getActiveAccountId(context)
         val cleanIdentifier = rawId?.trim()?.uppercase()?.removePrefix("AC-")
+        if (cleanIdentifier.isNullOrBlank()) {
+            return@withContext NetworkResult.Failure.HttpError(
+                code = 400,
+                rawError = null,
+                message = "Account identifier is unavailable for remote wipe challenge."
+            )
+        }
+
+        val identityKeys = try {
+            val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
+            IdentityKeyDao(db).getIdentityKeys()
+        } catch (sec: SecurityException) {
+            return@withContext NetworkResult.Failure.HttpError(
+                code = 403,
+                rawError = null,
+                message = sec.message ?: "Hardware database integrity check failed before signing remote wipe."
+            )
+        } catch (_: Exception) {
+            null
+        }
+        val mldsaPriv = identityKeys?.mldsaPrivateKey
+        val mldsaPub = identityKeys?.mldsaPublicKey
+        if (mldsaPriv == null || mldsaPriv.isEmpty() || mldsaPub == null || mldsaPub.isEmpty()) {
+            return@withContext NetworkResult.Failure.HttpError(
+                code = 403,
+                rawError = null,
+                message = "Device ML-DSA-44 signing key is missing. Initialize or sync device keys before remote wiping."
+            )
+        }
+
+        val challengeResult = NetworkModule.execute(context) { api ->
+            api.requestSovereignChallenge(SovereignChallengeRequest(identifier = cleanIdentifier))
+        }
+        val challenge = when (challengeResult) {
+            is NetworkResult.Success -> challengeResult.data
+            is NetworkResult.Failure -> return@withContext challengeResult
+        }
+
+        val canonicalAccountId = challenge.accountId?.trim()?.takeIf { it.isNotBlank() } ?: cleanIdentifier
+        val cleanTarget = targetDeviceId?.trim()?.takeIf { it.isNotEmpty() } ?: "ALL_PRIOR"
+        val cleanReason = reason.trim().ifBlank { "PHYSICAL_DEVICE_SEIZURE_EMERGENCY_WIPE" }
+        val transcript = "LITHOQ_REMOTE_WIPE_V1|$canonicalAccountId|${challenge.challengeNonce}|$cleanTarget|$cleanReason"
+        val sigB64 = try {
+            val sigBytes = MlDsaEngine.sign(
+                message = transcript.toByteArray(Charsets.UTF_8),
+                privateKeyBytes = mldsaPriv,
+                publicKeyBytes = mldsaPub
+            )
+            Base64.getEncoder().encodeToString(sigBytes)
+        } finally {
+            SecureZeroizer.wipe(mldsaPriv)
+        }
+
         val request = RemoteWipeRequest(
-            identifier = cleanIdentifier,
+            identifier = canonicalAccountId,
             recoveryPin = recoveryPin?.trim(),
             targetDeviceId = targetDeviceId?.trim(),
-            reason = reason
+            reason = cleanReason,
+            challengeId = challenge.challengeId,
+            pqcSignature = sigB64
         )
 
-        return NetworkModule.execute(context) { api ->
+        NetworkModule.execute(context) { api ->
             api.executeRemoteWipe(request = request)
         }
     }
@@ -441,6 +497,64 @@ class AccountRepository(
             }
         }
 
+        return result
+    }
+
+    suspend fun updatePrivacyDiscovery(
+        context: Context,
+        phoneDiscoveryEnabled: Boolean? = null,
+        chatPinRequired: Boolean? = null
+    ): NetworkResult<UserProfileResponse> {
+        val result = NetworkModule.execute(context) { api ->
+            api.updatePrivacyDiscovery(
+                request = UpdatePrivacyDiscoveryRequest(
+                    phoneDiscoveryEnabled = phoneDiscoveryEnabled,
+                    chatPinRequired = chatPinRequired
+                )
+            )
+        }
+        if (result is NetworkResult.Success) {
+            persistSyncedProfileLocally(context, result.data)
+        }
+        return result
+    }
+
+    suspend fun setOrChangeChatPin(
+        context: Context,
+        oldPin: String? = null,
+        newPin: String
+    ): NetworkResult<UserProfileResponse> {
+        val cleanNewPin = newPin.trim()
+        val result = NetworkModule.execute(context) { api ->
+            api.setOrChangeChatPin(
+                request = SetChatPinRequest(
+                    oldPin = oldPin?.trim()?.takeIf { it.isNotEmpty() },
+                    newPin = cleanNewPin
+                )
+            )
+        }
+        if (result is NetworkResult.Success) {
+            persistSyncedProfileLocally(context, result.data, updatedLocalChatPin = cleanNewPin)
+        }
+        return result
+    }
+
+    suspend fun resetQrInvite(
+        context: Context,
+        resetToken: Boolean? = true,
+        autoExpireHours: Int? = null
+    ): NetworkResult<UserProfileResponse> {
+        val result = NetworkModule.execute(context) { api ->
+            api.resetQrInvite(
+                request = ResetQrInviteRequest(
+                    resetToken = resetToken,
+                    autoExpireHours = autoExpireHours
+                )
+            )
+        }
+        if (result is NetworkResult.Success) {
+            persistSyncedProfileLocally(context, result.data)
+        }
         return result
     }
 
@@ -844,11 +958,13 @@ class AccountRepository(
         var seed: ByteArray? = null
         var mlDsaPriv: ByteArray? = null
         var curvePriv: ByteArray? = null
+        var pqBackupPriv: ByteArray? = null
         try {
             seed = Bip39Mnemonic.toSeed(cleanedWords)
             val derivedKeys = SovereignKeyDeriver.deriveAll(seed)
             mlDsaPriv = derivedKeys.mlDsaMasterKeyPair.privateKey
             curvePriv = derivedKeys.curve25519IdentityKeyPair.privateKey
+            pqBackupPriv = derivedKeys.backupMlKemKeyPair?.privateKey
 
             val localAccount = getAccount(context)
             val storedMasterPubKey = localAccount?.masterRecoveryPublicKey
@@ -865,12 +981,13 @@ class AccountRepository(
             val request = if (resolvedAccountId.isNotBlank()) {
                 val blinded = BackupEnclaveOprfClient.blindPin(BackupEnclaveOprfClient.SCOPE_VAULT, resolvedAccountId, cleanPin)
                 val evalRes = NetworkModule.execute(context) { api ->
-                    api.evaluateBackupOprf(
-                        BackupOprfEvaluateRequest(
-                            scope = BackupEnclaveOprfClient.SCOPE_VAULT,
-                            purpose = "REGISTER",
-                            blindedPointBase64 = blinded.blindedPointBase64
-                        )
+                    BackupEnclaveOprfClient.evaluateWithPqcEnvelope(
+                        context = context,
+                        service = api,
+                        accountId = resolvedAccountId,
+                        scope = BackupEnclaveOprfClient.SCOPE_VAULT,
+                        purpose = "REGISTER",
+                        blindedPointBase64 = blinded.blindedPointBase64
                     )
                 }
                 if (evalRes is NetworkResult.Failure) {
@@ -902,6 +1019,12 @@ class AccountRepository(
                 oprfMaterial?.wipe()
             }
             if (result is NetworkResult.Success) {
+                val sealAccountId = localAccount?.accountId ?: SessionManager.getInstance(context).getAccountId()
+                if (!sealAccountId.isNullOrBlank()) {
+                    derivedKeys.backupMlKemKeyPair?.let { kp ->
+                        runCatching { HardwareSplitShareCustodyManager.sealPqBackupIdentity(context, sealAccountId, kp) }
+                    }
+                }
                 // Opportunistically sign local device continuity proof while master keypair is in RAM
                 try {
                     val sessionManager = SessionManager.getInstance(context)
@@ -948,6 +1071,7 @@ class AccountRepository(
             seed?.let { SecureZeroizer.wipe(it) }
             mlDsaPriv?.let { SecureZeroizer.wipe(it) }
             curvePriv?.let { SecureZeroizer.wipe(it) }
+            pqBackupPriv?.let { SecureZeroizer.wipe(it) }
         }
     }
 
@@ -1022,13 +1146,24 @@ class AccountRepository(
 
     private suspend fun persistSyncedProfileLocally(
         context: Context,
-        serverProfile: UserProfileResponse
+        serverProfile: UserProfileResponse,
+        updatedLocalChatPin: String? = null
     ) {
         SessionManager.getInstance(context).apply {
             saveDisplayName(serverProfile.displayName)
             serverProfile.maskedContact?.let { savePrimaryContact(it) }
             saveRecoveryEmail(serverProfile.maskedRecoveryEmail)
             serverProfile.deadManInactivityHours?.let { saveWatchdogHours(it) }
+            savePrivacyDiscovery(
+                phoneDiscoveryEnabled = serverProfile.phoneDiscoveryEnabled,
+                chatPinSet = serverProfile.chatPinSet,
+                chatPinRequired = serverProfile.chatPinRequired,
+                qrInviteToken = serverProfile.qrInviteToken,
+                qrAutoExpireHours = serverProfile.qrAutoExpireHours,
+                qrExpiresAt = serverProfile.qrExpiresAt,
+                localChatPinPreview = updatedLocalChatPin,
+                clearPinPreview = !serverProfile.chatPinSet
+            )
         }
         withContext(Dispatchers.IO) {
             try {
@@ -1248,6 +1383,7 @@ class AccountRepository(
         sixDigitPin: String
     ): Result<Unit> = withContext(Dispatchers.Default) {
         var unwrappedSeed: ByteArray? = null
+        var pqBackupPriv: ByteArray? = null
         try {
             val service = getService(context)
             val sessionManager = SessionManager.getInstance(context)
@@ -1255,13 +1391,14 @@ class AccountRepository(
                 ?: return@withContext Result.failure(IllegalStateException("Recovery session expired. Please verify OTP again."))
             val username = sessionManager.getUsername() ?: accountId
 
-            val outcome = recoverVaultSeedWithEnclaveOprf(service, accountId, sixDigitPin.trim())
+            val outcome = recoverVaultSeedWithEnclaveOprf(context, service, accountId, sixDigitPin.trim())
                 ?: return@withContext run {
                     DuressSecurityManager.populateDecoyAfterRemoteDuress(context)
                     Result.success(Unit)
                 }
             unwrappedSeed = outcome
             val sovereignKeys = SovereignKeyDeriver.deriveAll(unwrappedSeed)
+            pqBackupPriv = sovereignKeys.backupMlKemKeyPair?.privateKey
 
             val profile = (syncProfileWithServer(context) as? NetworkResult.Success)?.data
             val recoveredSession = AuthSessionResponse(
@@ -1287,12 +1424,16 @@ class AccountRepository(
                 masterKeyPair = sovereignKeys.mlDsaMasterKeyPair,
                 uploadInitPrekeys = true
             )
+            sovereignKeys.backupMlKemKeyPair?.let { kp ->
+                runCatching { HardwareSplitShareCustodyManager.sealPqBackupIdentity(context, accountId, kp) }
+            }
 
             Result.success(Unit)
         } catch (e: Exception) {
             Result.failure(e)
         } finally {
             unwrappedSeed?.let { SecureZeroizer.wipe(it) }
+            pqBackupPriv?.let { SecureZeroizer.wipe(it) }
         }
     }
 
@@ -1308,6 +1449,7 @@ class AccountRepository(
     ): Result<Unit> = withContext(Dispatchers.Default) {
         var seed: ByteArray? = null
         var mlDsaPriv: ByteArray? = null
+        var pqBackupPriv: ByteArray? = null
         try {
             val service = getService(context)
             val sessionManager = SessionManager.getInstance(context)
@@ -1324,7 +1466,7 @@ class AccountRepository(
                     Bip39Mnemonic.toSeed(cleaned)
                 }
                 !backupVaultPin.isNullOrBlank() -> {
-                    recoverVaultSeedWithEnclaveOprf(service, accountId, backupVaultPin.trim())
+                    recoverVaultSeedWithEnclaveOprf(context, service, accountId, backupVaultPin.trim())
                         ?: return@withContext Result.failure(IllegalStateException("Backup vault decoy triggered."))
                 }
                 else -> return@withContext Result.failure(IllegalArgumentException("Provide 24 words or Backup Vault PIN."))
@@ -1332,6 +1474,10 @@ class AccountRepository(
 
             val derived = SovereignKeyDeriver.deriveAll(seed)
             mlDsaPriv = derived.mlDsaMasterKeyPair.privateKey
+            pqBackupPriv = derived.backupMlKemKeyPair?.privateKey
+            derived.backupMlKemKeyPair?.let { kp ->
+                runCatching { HardwareSplitShareCustodyManager.sealPqBackupIdentity(context, accountId, kp) }
+            }
 
             val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
             val ikDao = IdentityKeyDao(db)
@@ -1374,6 +1520,7 @@ class AccountRepository(
         } finally {
             seed?.let { SecureZeroizer.wipe(it) }
             mlDsaPriv?.let { SecureZeroizer.wipe(it) }
+            pqBackupPriv?.let { SecureZeroizer.wipe(it) }
         }
     }
 
@@ -1382,6 +1529,7 @@ class AccountRepository(
      * legacy PIN recovery, returning `null` when Duress PIN decoy mode was triggered.
      */
     private suspend fun recoverVaultSeedWithEnclaveOprf(
+        context: Context,
         service: IdentityApiService,
         accountId: String,
         rawPin: String
@@ -1390,13 +1538,14 @@ class AccountRepository(
         val blindedVault = BackupEnclaveOprfClient.blindPin(BackupEnclaveOprfClient.SCOPE_VAULT, accountId, cleanPin)
         val blindedDuress = BackupEnclaveOprfClient.blindPin(BackupEnclaveOprfClient.SCOPE_DURESS, accountId, cleanPin)
 
-        val evalRes = service.evaluateBackupOprf(
-            BackupOprfEvaluateRequest(
-                scope = BackupEnclaveOprfClient.SCOPE_VAULT,
-                purpose = "RECOVER",
-                blindedPointBase64 = blindedVault.blindedPointBase64,
-                duressBlindedPointBase64 = blindedDuress.blindedPointBase64
-            )
+        val evalRes = BackupEnclaveOprfClient.evaluateWithPqcEnvelope(
+            context = context,
+            service = service,
+            accountId = accountId,
+            scope = BackupEnclaveOprfClient.SCOPE_VAULT,
+            purpose = "RECOVER",
+            blindedPointBase64 = blindedVault.blindedPointBase64,
+            duressBlindedPointBase64 = blindedDuress.blindedPointBase64
         )
         if (!evalRes.isSuccessful || evalRes.body() == null) {
             throw Exception(extractHttpErrorMessage(evalRes, "Unable to unlock Backup Key Vault"))
@@ -1457,6 +1606,7 @@ class AccountRepository(
     ): Result<AuthSessionResponse> = withContext(Dispatchers.Default) {
         var seed: ByteArray? = null
         var mlDsaPriv: ByteArray? = null
+        var pqBackupPriv: ByteArray? = null
         try {
             if (!NetworkModule.getNetworkMonitor(context).isCurrentlyOnline()) {
                 return@withContext Result.failure(Exception("No internet connection. Please check your network and try again."))
@@ -1482,6 +1632,7 @@ class AccountRepository(
             seed = Bip39Mnemonic.toSeed(mnemonicWords.map { it.trim().lowercase() })
             val sovereignKeys = SovereignKeyDeriver.deriveAll(seed)
             mlDsaPriv = sovereignKeys.mlDsaMasterKeyPair.privateKey
+            pqBackupPriv = sovereignKeys.backupMlKemKeyPair?.privateKey
 
             val kyberIdentityKp = MlKemEngine.generateKeyPair()
             val spkId = ((System.currentTimeMillis() / 1000L) % 100_000L).toInt().coerceAtLeast(2)
@@ -1574,6 +1725,9 @@ class AccountRepository(
                 masterKeyPair = sovereignKeys.mlDsaMasterKeyPair,
                 uploadInitPrekeys = false
             )
+            sovereignKeys.backupMlKemKeyPair?.let { kp ->
+                runCatching { HardwareSplitShareCustodyManager.sealPqBackupIdentity(context, session.accountId, kp) }
+            }
 
             Result.success(session)
         } catch (e: Exception) {
@@ -1581,6 +1735,7 @@ class AccountRepository(
         } finally {
             seed?.let { SecureZeroizer.wipe(it) }
             mlDsaPriv?.let { SecureZeroizer.wipe(it) }
+            pqBackupPriv?.let { SecureZeroizer.wipe(it) }
         }
     }
 

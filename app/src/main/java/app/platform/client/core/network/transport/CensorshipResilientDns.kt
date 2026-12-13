@@ -50,6 +50,7 @@ class CensorshipResilientDns(
             .readTimeout(5, TimeUnit.SECONDS)
             .dns(systemDns)
         proxySelectorProvider?.invoke()?.let { builder.proxySelector(it) }
+        app.platform.client.core.network.security.HybridPqcTlsConfigurator.applyToBuilder(builder)
         builder.build()
     }
 

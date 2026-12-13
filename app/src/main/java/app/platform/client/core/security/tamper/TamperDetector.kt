@@ -2,12 +2,16 @@ package app.platform.client.core.security.tamper
 
 import android.os.Build
 import android.os.Debug
+import android.os.Looper
+import app.platform.client.core.crypto.vault.HardwareSplitShareCustodyManager
+import app.platform.client.core.database.engine.LithoqDatabase
 import app.platform.client.core.database.security.UnifiedDatabaseKeyManager
 import app.platform.client.core.network.NetworkEnvironmentConfig
 import app.platform.client.core.network.interceptor.SovereignCertificatePinner
 import app.platform.client.core.network.monitor.NetworkRiskAssessor
 import app.platform.client.core.network.security.BuildFailClosedGuard
 import app.platform.client.core.network.transport.SignedManifestVerifier
+import app.platform.client.core.security.database.EncryptedDatabaseManager
 import app.platform.client.core.security.privacy.DeviceEnvironmentGuard
 import java.io.DataInputStream
 import java.io.DataOutputStream
@@ -59,6 +63,10 @@ object TamperDetector {
         SovereignCertificatePinner::class.java,
         BuildFailClosedGuard::class.java,
         UnifiedDatabaseKeyManager::class.java,
+        LithoqDatabase::class.java,
+        LithoqDatabase.Companion::class.java,
+        EncryptedDatabaseManager::class.java,
+        HardwareSplitShareCustodyManager::class.java,
         NetworkRiskAssessor::class.java
     )
 
@@ -153,6 +161,18 @@ object TamperDetector {
         }
     }
 
+    /**
+     * Enforces runtime tamper checks before opening SQLCipher or unsealing database keys.
+     * Release builds ALWAYS enforce fail-closed checks (even if manifest flags were repackaged
+     * with FLAG_DEBUGGABLE). Debug builds still enforce when [isDebuggableApp] is false.
+     */
+    fun assertPristineForDatabaseMount(isDebuggableApp: Boolean = false) {
+        if (NetworkEnvironmentConfig.isDebugBuild && isDebuggableApp) {
+            return
+        }
+        assertPristineEnvironment()
+    }
+
     private fun checkDebuggerAttached(): Boolean {
         return try {
             Debug.isDebuggerConnected() || Debug.waitingForDebugger()
@@ -166,6 +186,16 @@ object TamperDetector {
      * to detect custom Frida binds alongside kernel `/proc/net/tcp` scanning.
      */
     private fun checkFridaDbusPorts(): Boolean {
+        val onMainThread = try {
+            Looper.getMainLooper()?.thread === Thread.currentThread()
+        } catch (_: Throwable) {
+            false
+        }
+        // Socket probes fail with NetworkOnMainThreadException on Android's UI thread; `/proc/net/tcp`
+        // already inspects listening ports 27042/27043/23946 synchronously without socket calls.
+        if (onMainThread) {
+            return false
+        }
         for (port in intArrayOf(27042, 27043)) {
             val detected = try {
                 Socket().use { socket ->

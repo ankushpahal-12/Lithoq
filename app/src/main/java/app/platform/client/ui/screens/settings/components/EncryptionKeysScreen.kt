@@ -21,6 +21,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.platform.client.core.crypto.vault.BackupStoragePreferences
 import app.platform.client.ui.screens.settings.SettingsUiState
 
 @Composable
@@ -49,6 +50,9 @@ fun EncryptionKeysScreen(
     val chatStatus = uiState.chatBackupStatus
     val isChatShredded = chatStatus?.shredded == true
     val isChatBackedUp = chatStatus?.configured == true && !isChatShredded
+    val attention = uiState.backupAttention
+    val amberWarning = Color(0xFFD97706)
+    val amberBg = Color(0xFFFFFBEB)
 
     Column(
         modifier = Modifier
@@ -117,9 +121,9 @@ fun EncryptionKeysScreen(
                     title = "Recovery key backup",
                     subtitle = when {
                         isVaultShredded -> vaultStatus?.shredReason?.takeIf { it.isNotBlank() }
-                            ?: "Backup cleared — set up a new 6-digit PIN"
-                        isVaultArmed -> "Protected with a 6-digit PIN (${vaultStatus?.remainingAttempts ?: 10}/${vaultStatus?.maxAttempts ?: 10} tries left)"
-                        else -> "Protect your 24 recovery words with a 6-digit PIN"
+                            ?: "Backup cleared — re-link with your 6-digit Backup PIN"
+                        isVaultArmed -> "Linked with your 6-digit Backup PIN (${vaultStatus?.remainingAttempts ?: 10}/${vaultStatus?.maxAttempts ?: 10} tries left)"
+                        else -> "Link 24 recovery words with your 6-digit Backup PIN"
                     },
                     badgeText = when {
                         uiState.isLoadingBackupVault && vaultStatus == null -> "Checking"
@@ -155,35 +159,41 @@ fun EncryptionKeysScreen(
                     title = "Encrypted chat backup",
                     subtitle = when {
                         isChatShredded -> "Backup cleared — set up a 6-digit PIN"
+                        attention != null -> attention.message
                         uiState.isCustodySplitArmedLocally && isChatBackedUp ->
                             "Protected • ${chatStatus?.conversationCount ?: 0} chats (${chatStatus?.messageCount ?: 0} msgs)"
                         isChatBackedUp ->
                             "${chatStatus?.conversationCount ?: 0} chats backed up (enter PIN to restore)"
-                        else -> "Back up chats with a 6-digit PIN"
+                        else -> "Manage cloud backup, schedule & unified Backup PIN"
                     },
                     badgeText = when {
                         isChatShredded -> "Cleared"
+                        attention != null -> if (attention.code == BackupStoragePreferences.CODE_DRIVE_QUOTA_EXCEEDED) "Drive Full" else "Needs Action"
                         uiState.isCustodySplitArmedLocally -> "Protected"
                         isChatBackedUp -> "Saved"
                         else -> "Set up"
                     },
                     badgeContainerColor = when {
                         isChatShredded -> crimsonBg
+                        attention != null -> amberBg
                         uiState.isCustodySplitArmedLocally || isChatBackedUp -> emeraldBg
                         else -> tealSoft
                     },
                     badgeTextColor = when {
                         isChatShredded -> crimsonRed
+                        attention != null -> amberWarning
                         uiState.isCustodySplitArmedLocally || isChatBackedUp -> emeraldActive
                         else -> primaryTeal
                     },
                     iconTint = when {
                         isChatShredded -> crimsonRed
+                        attention != null -> amberWarning
                         uiState.isCustodySplitArmedLocally || isChatBackedUp -> emeraldActive
                         else -> primaryTeal
                     },
                     iconBgColor = when {
                         isChatShredded -> crimsonBg
+                        attention != null -> amberBg
                         uiState.isCustodySplitArmedLocally || isChatBackedUp -> emeraldBg
                         else -> tealSoft
                     },

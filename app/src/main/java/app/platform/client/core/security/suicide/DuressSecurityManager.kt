@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import app.platform.client.core.security.storage.FailClosedEncryptedPrefs
 import app.platform.client.core.crypto.pin.Argon2idPinHasher
+import app.platform.client.core.crypto.vault.BackupStoragePreferences
 import app.platform.client.core.crypto.vault.HardwareSplitShareCustodyManager
 import app.platform.client.core.database.dao.AccountDao
 import app.platform.client.core.database.dao.ConversationDao
@@ -142,6 +143,7 @@ object DuressSecurityManager {
 
         try {
             HardwareSplitShareCustodyManager.purgeCustodyShares(context)
+            BackupStoragePreferences.clearAll(context)
         } catch (_: Exception) {}
 
         try {

@@ -30,6 +30,7 @@ import app.platform.client.core.notifications.BlockedGroupPolicyManager
 import app.platform.client.core.notifications.ChatNotificationSettingsManager
 import app.platform.client.core.notifications.PushNotificationCoordinator
 import app.platform.client.core.security.antiforensic.SecureZeroizer
+import app.platform.client.core.security.privacy.ConfidentialChatPolicy
 import app.platform.client.core.security.privacy.SenderFileAliasStore
 import app.platform.client.core.security.privacy.SovereignFileSanitizer
 import app.platform.client.core.security.storage.SovereignMediaCache
@@ -120,7 +121,8 @@ data class PeerUserProfileData(
     val sharedGroups: List<PeerSharedGroupInfo>,
     val accountStatus: String = "ACTIVE",
     val backendSynced: Boolean = false,
-    val conversationId: String = ""
+    val conversationId: String = "",
+    val isConfidential: Boolean = false
 )
 
 data class SearchableArchiveEntry(
@@ -295,7 +297,8 @@ class MessageRepository(
                 safetyNumber = record.safetyNumber.ifBlank { "00000 00000 00000 00000 00000" },
                 groupMembers = groupMembers,
                 isBlocked = isBlocked,
-                disappearingSeconds = record.disappearingSeconds
+                disappearingSeconds = record.disappearingSeconds,
+                isConfidential = record.isConfidential
             )
         }
     }
@@ -378,7 +381,8 @@ class MessageRepository(
                 expiresAt = record.expiresAt,
                 senderAccountId = record.senderAccountId,
                 senderUsername = resolvedUsername,
-                isReplyTargetBlocked = isReplyTargetBlocked
+                isReplyTargetBlocked = isReplyTargetBlocked,
+                isConfidential = record.isConfidential
             )
         }
     }
@@ -502,7 +506,8 @@ class MessageRepository(
                         isMuted = legacyConv?.isMuted ?: false,
                         safetyNumber = calculateSafetyNumber(context, canonicalId),
                         isVerified = legacyConv?.isVerified ?: false,
-                        disappearingSeconds = legacyConv?.disappearingSeconds ?: 0L
+                        disappearingSeconds = legacyConv?.disappearingSeconds ?: 0L,
+                        isConfidential = legacyConv?.isConfidential ?: false
                     )
                 )
             }
@@ -803,6 +808,252 @@ class MessageRepository(
         return decoded.plaintext to gossipAlert
     }
 
+    private data class E2eeTransmitResult(
+        val transmissionSuccess: Boolean,
+        val seqNumber: Long,
+        val initiatedFreshSession: Boolean
+    )
+
+    private suspend fun encryptAndTransmitE2eeFrame(
+        context: Context,
+        db: net.zetetic.database.sqlcipher.SQLiteDatabase,
+        effectiveConvId: String,
+        effectivePeerId: String,
+        currentAccountId: String,
+        myHandle: String,
+        myDisplayName: String,
+        wirePlaintext: String
+    ): E2eeTransmitResult {
+        val ratchetDao = RatchetSessionDao(db)
+        val isGroup = effectiveConvId.startsWith("group_") || effectivePeerId.startsWith("group_")
+        val outboundFrames: List<ByteArray>
+        val mailboxHex: String
+        val seqNumber: Long
+        val targetDevId: String
+        var initiatedFreshSession = false
+
+        if (isGroup) {
+            val treeKemEngine = PqTreeKemEngine()
+            var sessionRecord = ratchetDao.getSession(effectivePeerId)
+            val epochState: GroupEpochState
+            if (sessionRecord == null) {
+                epochState = PqTreeKemEngine.createGenesisEpoch(effectivePeerId)
+                ratchetDao.saveSession(
+                    RatchetSessionRecord(
+                        peerAccountId = effectivePeerId,
+                        peerDeviceId = "squad-broadcast-sealed",
+                        serializedSnapshot = epochState.serialize(),
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+            } else {
+                epochState = GroupEpochState.deserialize(sessionRecord.serializedSnapshot)
+            }
+
+            epochState.messageCounter += 1
+            seqNumber = epochState.messageCounter
+            targetDevId = "squad-broadcast-sealed"
+
+            val rawContentBytes = wirePlaintext.toByteArray(StandardCharsets.UTF_8)
+            val idKeys = IdentityKeyDao(db).getIdentityKeys()
+                ?: throw SecurityException("Local E2EE identity keys unavailable; refusing unauthenticated group message.")
+            if (idKeys.ed25519PublicKey.size != 32 || idKeys.ed25519PrivateKey.size < 32) {
+                throw SecurityException("Local Ed25519 identity keys corrupt; refusing unauthenticated group message.")
+            }
+            val senderCert = SealedSenderCertificateManager.getOrFetchOwnCertificateBytes(
+                context = context,
+                identityKeyPublic = idKeys.ed25519PublicKey
+            )
+            val plaintextBytes = GroupSenderEnvelope.seal(
+                groupId = epochState.groupId,
+                epoch = epochState.epoch,
+                sequenceNumber = seqNumber,
+                senderAccountId = currentAccountId,
+                senderUsername = myHandle,
+                senderDisplayName = myDisplayName,
+                contentBytes = rawContentBytes,
+                ed25519PublicKey = idKeys.ed25519PublicKey,
+                ed25519PrivateKey = idKeys.ed25519PrivateKey,
+                senderCertificate = senderCert,
+                mldsaPublicKey = idKeys.mldsaPublicKey,
+                mldsaPrivateKey = idKeys.mldsaPrivateKey
+            )
+            outboundFrames = listOf(treeKemEngine.encryptGroupMessage(epochState, plaintextBytes, seqNumber))
+
+            mailboxHex = BlindMailboxManager.deriveGroupMailboxIdHex(
+                groupRendezvousSeed = epochState.groupRendezvousSeed,
+                epoch = epochState.epoch,
+                messageCounter = seqNumber
+            )
+
+            ratchetDao.saveSession(
+                RatchetSessionRecord(
+                    peerAccountId = effectivePeerId,
+                    peerDeviceId = targetDevId,
+                    serializedSnapshot = epochState.serialize(),
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+        } else {
+            var sessionRecord = ratchetDao.getSession(effectivePeerId)
+            initiatedFreshSession = sessionRecord == null
+            val ratchet: PqDoubleRatchet
+
+            if (sessionRecord == null) {
+                val prekeyResponse = try {
+                    NetworkModule.getIdentityApiService(context).getRecipientPrekeyBundles(effectivePeerId)
+                } catch (_: Exception) {
+                    null
+                }
+
+                val bundleBody = prekeyResponse?.body()
+                val primaryBundle = bundleBody?.deviceBundles?.firstOrNull()
+                if (primaryBundle != null) {
+                    val ktCheck = auditPeerKeyInclusion(context, effectivePeerId, primaryBundle.deviceId)
+                    if (ktCheck is NetworkResult.Success && !ktCheck.data.isVerified) {
+                        throw SecurityException("Key Transparency audit failed for $effectivePeerId: ${ktCheck.data.message}")
+                    } else if (ktCheck is NetworkResult.Failure) {
+                        android.util.Log.w("MessageRepository", "Key Transparency inclusion check skipped (${ktCheck.message}) for $effectivePeerId")
+                    }
+
+                    val identityKeys = IdentityKeyDao(db).getIdentityKeys()
+                        ?: throw SecurityException("Local E2EE identity keys unavailable; refusing PQXDH handshake without cryptographic identity.")
+                    PeerTrustCoordinator.evaluateAndUpdatePeerBundles(
+                        db = db,
+                        myAccountId = currentAccountId,
+                        myKeys = identityKeys,
+                        response = bundleBody,
+                        preferredDeviceId = primaryBundle.deviceId
+                    )
+
+                    val aliceIdentityPriv = identityKeys.ed25519PrivateKey
+                    val aliceKyberPriv = identityKeys.kyberPrivateKey
+                    if (aliceIdentityPriv.size < 32 || aliceKyberPriv.size < 3168) {
+                        throw SecurityException("Corrupt local E2EE identity keys; refusing PQXDH handshake.")
+                    }
+                    val senderCertBytes = SealedSenderCertificateManager.getOrFetchOwnCertificateBytes(
+                        context,
+                        identityKeys.ed25519PublicKey
+                    )
+                    if (senderCertBytes.isEmpty()) {
+                        throw SecurityException(
+                            "Sealed sender delivery certificate unavailable for $currentAccountId; refusing uncertified PQXDH handshake."
+                        )
+                    }
+
+                    val senderDisplay = AccountDao(db).getAccount()?.displayName
+                        ?: SessionManager.getInstance(context).getUsername()
+                        ?: currentAccountId
+
+                    val handshakePlaintext = encodePayloadWithGossip(context, wirePlaintext, maxAllowedBytes = 2000)
+                    val handshakeResult = PqxdhHandshake.initiateAlice(
+                        aliceIdentityPrivate = aliceIdentityPriv,
+                        aliceKyberIdentityPrivate = aliceKyberPriv,
+                        bobBundle = primaryBundle,
+                        initialPlaintext = handshakePlaintext,
+                        senderAccountId = currentAccountId,
+                        senderDisplayName = senderDisplay,
+                        senderCertificate = senderCertBytes
+                    )
+                    ratchet = handshakeResult.ratchet
+                    targetDevId = "sealed-anonymous"
+                    seqNumber = 0L
+
+                    val snapshotBytes = ratchet.exportState().serialize()
+                    ratchetDao.saveSession(
+                        RatchetSessionRecord(
+                            peerAccountId = effectivePeerId,
+                            peerDeviceId = primaryBundle.deviceId,
+                            serializedSnapshot = snapshotBytes,
+                            updatedAt = System.currentTimeMillis()
+                        )
+                    )
+
+                    val serializedHandshake = handshakeResult.initiationMessage.serialize()
+                    val epochHour = BlindMailboxManager.currentEpochHour()
+                    val mailboxHash = BlindMailboxManager.computeMailboxId(effectivePeerId.toByteArray(StandardCharsets.UTF_8), epochHour)
+                    mailboxHex = BlindMailboxManager.toHex(mailboxHash)
+                    val bobIdentityEd25519 = try {
+                        Base64.getDecoder().decode(primaryBundle.identityKeyPublicBase64.trim())
+                    } catch (e: Exception) {
+                        throw SecurityException("Invalid recipient Ed25519 identity key encoding for $effectivePeerId.", e)
+                    }
+                    if (bobIdentityEd25519.size != 32) {
+                        throw SecurityException("Invalid recipient Ed25519 identity key length (${bobIdentityEd25519.size}) for $effectivePeerId.")
+                    }
+
+                    outboundFrames = packNormalizedSealedFrames(
+                        context = context,
+                        recipientIdentityKeyEd25519 = bobIdentityEd25519,
+                        innerFrameType = FrameType.KEY_EXCHANGE_INIT,
+                        innerSequenceNumber = seqNumber,
+                        mailboxHash = mailboxHash,
+                        innerPayload = serializedHandshake,
+                        senderIdentityPublicKey = identityKeys.ed25519PublicKey,
+                        senderCertificateOverride = senderCertBytes
+                    )
+                } else {
+                    throw SecurityException(
+                        "Recipient prekey bundle unavailable for $effectivePeerId; refusing insecure deterministic session fallback."
+                    )
+                }
+            } else {
+                val snapshot = PqDoubleRatchet.RatchetStateSnapshot.deserialize(sessionRecord.serializedSnapshot)
+                ratchet = PqDoubleRatchet.fromSnapshot(snapshot)
+                targetDevId = "sealed-anonymous"
+
+                val plaintextBytes = encodePayloadWithGossip(context, wirePlaintext, maxAllowedBytes = 3600)
+                val ratchetMsg = ratchet.ratchetEncrypt(plaintextBytes)
+                seqNumber = ratchetMsg.header.sequenceNumber.toLong()
+
+                val updatedSnapshotBytes = ratchet.exportState().serialize()
+                ratchetDao.saveSession(
+                    RatchetSessionRecord(
+                        peerAccountId = effectivePeerId,
+                        peerDeviceId = sessionRecord.peerDeviceId,
+                        serializedSnapshot = updatedSnapshotBytes,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+
+                val serializedRatchetMsg = ratchetMsg.serialize()
+                val epochHour = BlindMailboxManager.currentEpochHour()
+                val mailboxHash = BlindMailboxManager.computeMailboxId(effectivePeerId.toByteArray(StandardCharsets.UTF_8), epochHour)
+                mailboxHex = BlindMailboxManager.toHex(mailboxHash)
+                val peerIdentityEd25519 = PeerIdentityTrustDao(db).getPeerTrust(effectivePeerId)?.identityKeyPublic
+
+                outboundFrames = packNormalizedSealedFrames(
+                    context = context,
+                    recipientIdentityKeyEd25519 = peerIdentityEd25519,
+                    innerFrameType = FrameType.CHAT_MESSAGE,
+                    innerSequenceNumber = seqNumber,
+                    mailboxHash = mailboxHash,
+                    innerPayload = serializedRatchetMsg,
+                    senderIdentityPublicKey = IdentityKeyDao(db).getIdentityKeys()?.ed25519PublicKey
+                )
+            }
+        }
+
+        val transmissionSuccess = outboundFrames.all { frame ->
+            transmitThreeTierMessage(
+                context = context,
+                paddedFrame = frame,
+                mailboxHex = mailboxHex,
+                targetDeviceId = targetDevId,
+                sequenceNumber = 0L,
+                isOnionPreferred = true
+            )
+        }
+        if (transmissionSuccess && initiatedFreshSession && !isGroup) {
+            BlindCallTokenManager.sendOwnCallTokenToPeerAsync(context, effectivePeerId)
+        }
+        return E2eeTransmitResult(
+            transmissionSuccess = transmissionSuccess,
+            seqNumber = seqNumber,
+            initiatedFreshSession = initiatedFreshSession
+        )
+    }
+
     /**
      * Encrypts and transmits an end-to-end post-quantum message.
      * Routes via Post-Quantum TreeKEM MLS for group chats, or PQ Double Ratchet for 1-on-1 chats.
@@ -812,16 +1063,15 @@ class MessageRepository(
         conversationId: String,
         peerAccountId: String,
         text: String,
-        replyToId: String? = null
+        replyToId: String? = null,
+        forceConfidential: Boolean = false
     ): Result<ChatMessage> = withContext(Dispatchers.IO) {
         try {
             val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
             val messageDao = MessageDao(db)
             val conversationDao = ConversationDao(db)
-            val ratchetDao = RatchetSessionDao(db)
             val sessionManager = SessionManager.getInstance(context)
 
-            val currentDeviceId = sessionManager.getDeviceId()
             val currentAccountId = sessionManager.getAccountId() ?: "local_user"
             val localAccount = AccountDao(db).getAccount()
             val myRawUsername = sessionManager.getUsername()?.takeIf { it.isNotBlank() }
@@ -843,240 +1093,24 @@ class MessageRepository(
             }
 
             val isGroup = effectiveConvId.startsWith("group_") || effectivePeerId.startsWith("group_")
-            val outboundFrames: List<ByteArray>
-            val mailboxHex: String
-            val seqNumber: Long
-            val targetDevId: String
-            var initiatedFreshSession = false
+            val convIsConfidential = forceConfidential ||
+                conversationDao.isConfidential(effectiveConvId) ||
+                (isGroup && GroupPolicyDao(db).getPolicies(effectiveConvId).isConfidential)
+            val wireText = ConfidentialChatPolicy.wrapOutboundContent(text, convIsConfidential)
 
-            if (isGroup) {
-                // Post-Quantum TreeKEM MLS Group Messaging (RFC 9420 Hardened)
-                val treeKemEngine = PqTreeKemEngine()
-                var sessionRecord = ratchetDao.getSession(effectivePeerId)
-                val epochState: GroupEpochState
-                if (sessionRecord == null) {
-                    epochState = PqTreeKemEngine.createGenesisEpoch(peerAccountId)
-                    ratchetDao.saveSession(
-                        RatchetSessionRecord(
-                            peerAccountId = peerAccountId,
-                            peerDeviceId = "squad-broadcast-sealed",
-                            serializedSnapshot = epochState.serialize(),
-                            updatedAt = System.currentTimeMillis()
-                        )
-                    )
-                } else {
-                    epochState = GroupEpochState.deserialize(sessionRecord.serializedSnapshot)
-                }
-
-                epochState.messageCounter += 1
-                seqNumber = epochState.messageCounter
-                targetDevId = "squad-broadcast-sealed"
-
-                // Sign authenticated sender envelope inside the 4KB encrypted TreeKEM payload
-                val rawContentBytes = text.toByteArray(StandardCharsets.UTF_8)
-                val idKeys = IdentityKeyDao(db).getIdentityKeys()
-                val plaintextBytes = if (
-                    idKeys != null &&
-                    idKeys.ed25519PublicKey.size == 32 &&
-                    idKeys.ed25519PrivateKey.size >= 32
-                ) {
-                    val senderCert = SealedSenderCertificateManager.getOrFetchOwnCertificateBytes(
-                        context = context,
-                        identityKeyPublic = idKeys.ed25519PublicKey
-                    )
-                    GroupSenderEnvelope.seal(
-                        groupId = epochState.groupId,
-                        epoch = epochState.epoch,
-                        sequenceNumber = seqNumber,
-                        senderAccountId = currentAccountId,
-                        senderUsername = myHandle,
-                        senderDisplayName = myDisplayName,
-                        contentBytes = rawContentBytes,
-                        ed25519PublicKey = idKeys.ed25519PublicKey,
-                        ed25519PrivateKey = idKeys.ed25519PrivateKey,
-                        senderCertificate = senderCert
-                    )
-                } else {
-                    rawContentBytes
-                }
-                outboundFrames = listOf(treeKemEngine.encryptGroupMessage(epochState, plaintextBytes, seqNumber))
-
-                // Derive deterministic blind dead-drop mailbox for this (epoch, counter)
-                mailboxHex = BlindMailboxManager.deriveGroupMailboxIdHex(
-                    groupRendezvousSeed = epochState.groupRendezvousSeed,
-                    epoch = epochState.epoch,
-                    messageCounter = seqNumber
-                )
-
-                // Persist updated epoch state
-                ratchetDao.saveSession(
-                    RatchetSessionRecord(
-                        peerAccountId = effectivePeerId,
-                        peerDeviceId = targetDevId,
-                        serializedSnapshot = epochState.serialize(),
-                        updatedAt = System.currentTimeMillis()
-                    )
-                )
-            } else {
-                // 1-on-1 Post-Quantum Double Ratchet
-                var sessionRecord = ratchetDao.getSession(effectivePeerId)
-                initiatedFreshSession = sessionRecord == null
-                val ratchet: PqDoubleRatchet
-
-                if (sessionRecord == null) {
-                    val prekeyResponse = try {
-                        NetworkModule.getIdentityApiService(context).getRecipientPrekeyBundles(effectivePeerId)
-                    } catch (e: Exception) {
-                        null
-                    }
-
-                    val bundleBody = prekeyResponse?.body()
-                    val primaryBundle = bundleBody?.deviceBundles?.firstOrNull()
-                    if (primaryBundle != null) {
-                        val ktCheck = auditPeerKeyInclusion(context, effectivePeerId, primaryBundle.deviceId)
-                        if (ktCheck is NetworkResult.Success && !ktCheck.data.isVerified) {
-                            throw SecurityException("Key Transparency audit failed for $effectivePeerId: ${ktCheck.data.message}")
-                        } else if (ktCheck is NetworkResult.Failure) {
-                            android.util.Log.w("MessageRepository", "Key Transparency inclusion check skipped (${ktCheck.message}) for $effectivePeerId")
-                        }
-
-                        val identityKeys = IdentityKeyDao(db).getIdentityKeys()
-                            ?: throw SecurityException("Local E2EE identity keys unavailable; refusing PQXDH handshake without cryptographic identity.")
-                        // Verify ML-DSA-44 master-key continuity / detect unverified Trust Reset
-                        PeerTrustCoordinator.evaluateAndUpdatePeerBundles(
-                            db = db,
-                            myAccountId = currentAccountId,
-                            myKeys = identityKeys,
-                            response = bundleBody,
-                            preferredDeviceId = primaryBundle.deviceId
-                        )
-
-                        val aliceIdentityPriv = identityKeys.ed25519PrivateKey
-                        val aliceKyberPriv = identityKeys.kyberPrivateKey
-                        if (aliceIdentityPriv.size < 32 || aliceKyberPriv.size < 3168) {
-                            throw SecurityException("Corrupt local E2EE identity keys; refusing PQXDH handshake.")
-                        }
-                        val senderCertBytes = SealedSenderCertificateManager.getOrFetchOwnCertificateBytes(
-                            context,
-                            identityKeys.ed25519PublicKey
-                        )
-
-                        val myDisplayName = AccountDao(db).getAccount()?.displayName
-                            ?: sessionManager.getUsername()
-                            ?: currentAccountId
-
-                        val handshakePlaintext = encodePayloadWithGossip(context, text, maxAllowedBytes = 2000)
-                        val handshakeResult = PqxdhHandshake.initiateAlice(
-                            aliceIdentityPrivate = aliceIdentityPriv,
-                            aliceKyberIdentityPrivate = aliceKyberPriv,
-                            bobBundle = primaryBundle,
-                            initialPlaintext = handshakePlaintext,
-                            senderAccountId = currentAccountId,
-                            senderDisplayName = myDisplayName,
-                            senderCertificate = senderCertBytes
-                        )
-                        ratchet = handshakeResult.ratchet
-                        targetDevId = "sealed-anonymous"
-                        seqNumber = 0L
-
-                        // Persist initial ratchet state
-                        val snapshotBytes = ratchet.exportState().serialize()
-                        ratchetDao.saveSession(
-                            RatchetSessionRecord(
-                                peerAccountId = effectivePeerId,
-                                peerDeviceId = primaryBundle.deviceId,
-                                serializedSnapshot = snapshotBytes,
-                                updatedAt = System.currentTimeMillis()
-                            )
-                        )
-
-                        // Seal stripped PQXDH initiation inside ephemeral Sealed Sender 4KB frames
-                        val serializedHandshake = handshakeResult.initiationMessage.serialize()
-                        val epochHour = BlindMailboxManager.currentEpochHour()
-                        val mailboxHash = BlindMailboxManager.computeMailboxId(effectivePeerId.toByteArray(StandardCharsets.UTF_8), epochHour)
-                        mailboxHex = BlindMailboxManager.toHex(mailboxHash)
-                        val bobIdentityEd25519 = try {
-                            Base64.getDecoder().decode(primaryBundle.identityKeyPublicBase64.trim())
-                        } catch (e: Exception) {
-                            throw SecurityException("Invalid recipient Ed25519 identity key encoding for $effectivePeerId.", e)
-                        }
-                        if (bobIdentityEd25519.size != 32) {
-                            throw SecurityException("Invalid recipient Ed25519 identity key length (${bobIdentityEd25519.size}) for $effectivePeerId.")
-                        }
-
-                        outboundFrames = packNormalizedSealedFrames(
-                            context = context,
-                            recipientIdentityKeyEd25519 = bobIdentityEd25519,
-                            innerFrameType = FrameType.KEY_EXCHANGE_INIT,
-                            innerSequenceNumber = seqNumber,
-                            mailboxHash = mailboxHash,
-                            innerPayload = serializedHandshake,
-                            senderIdentityPublicKey = identityKeys.ed25519PublicKey,
-                            senderCertificateOverride = senderCertBytes
-                        )
-                    } else {
-                        throw SecurityException(
-                            "Recipient prekey bundle unavailable for $effectivePeerId; refusing insecure deterministic session fallback."
-                        )
-                    }
-                } else {
-                    val snapshot = PqDoubleRatchet.RatchetStateSnapshot.deserialize(sessionRecord.serializedSnapshot)
-                    ratchet = PqDoubleRatchet.fromSnapshot(snapshot)
-                    targetDevId = "sealed-anonymous"
-
-                    // Ratchet-encrypt the plaintext payload with piggybacked KT Gossip STH
-                    val plaintextBytes = encodePayloadWithGossip(context, text, maxAllowedBytes = 3600)
-                    val ratchetMsg = ratchet.ratchetEncrypt(plaintextBytes)
-                    seqNumber = ratchetMsg.header.sequenceNumber.toLong()
-
-                    // Persist updated ratchet state
-                    val updatedSnapshotBytes = ratchet.exportState().serialize()
-                    ratchetDao.saveSession(
-                        RatchetSessionRecord(
-                            peerAccountId = effectivePeerId,
-                            peerDeviceId = sessionRecord.peerDeviceId,
-                            serializedSnapshot = updatedSnapshotBytes,
-                            updatedAt = System.currentTimeMillis()
-                        )
-                    )
-
-                    // Normalize into fixed 4,096-byte Sealed Sender frames
-                    val serializedRatchetMsg = ratchetMsg.serialize()
-                    val epochHour = BlindMailboxManager.currentEpochHour()
-                    val mailboxHash = BlindMailboxManager.computeMailboxId(effectivePeerId.toByteArray(StandardCharsets.UTF_8), epochHour)
-                    mailboxHex = BlindMailboxManager.toHex(mailboxHash)
-                    val peerIdentityEd25519 = PeerIdentityTrustDao(db).getPeerTrust(effectivePeerId)?.identityKeyPublic
-
-                    outboundFrames = packNormalizedSealedFrames(
-                        context = context,
-                        recipientIdentityKeyEd25519 = peerIdentityEd25519,
-                        innerFrameType = FrameType.CHAT_MESSAGE,
-                        innerSequenceNumber = seqNumber,
-                        mailboxHash = mailboxHash,
-                        innerPayload = serializedRatchetMsg,
-                        senderIdentityPublicKey = IdentityKeyDao(db).getIdentityKeys()?.ed25519PublicKey
-                    )
-                }
-            }
-
-            // Three-Tier Transmission Hierarchy:
-            // Tier 1: Local P2P Peer Mesh (Nearby Lithoq Device)
-            // Tier 2: Cloud Multi-Hop Sphinx Onion Relay (Mixnet)
-            // Tier 3: Direct Sovereign Sealed-Sender (WebSocket / Anonymous HTTP Dead-Drop)
             val isOnline = NetworkModule.isOnline(context)
-            val transmissionSuccess = outboundFrames.all { frame ->
-                transmitThreeTierMessage(
-                    context = context,
-                    paddedFrame = frame,
-                    mailboxHex = mailboxHex,
-                    targetDeviceId = targetDevId,
-                    sequenceNumber = 0L,
-                    isOnionPreferred = true
-                )
-            }
-            if (transmissionSuccess && initiatedFreshSession) {
-                BlindCallTokenManager.sendOwnCallTokenToPeerAsync(context, effectivePeerId)
-            }
+            val transmit = encryptAndTransmitE2eeFrame(
+                context = context,
+                db = db,
+                effectiveConvId = effectiveConvId,
+                effectivePeerId = effectivePeerId,
+                currentAccountId = currentAccountId,
+                myHandle = myHandle,
+                myDisplayName = myDisplayName,
+                wirePlaintext = wireText
+            )
+            val transmissionSuccess = transmit.transmissionSuccess
+            val seqNumber = transmit.seqNumber
 
             // Persist message locally in SQLCipher
             val msgId = UUID.randomUUID().toString()
@@ -1114,7 +1148,8 @@ class MessageRepository(
                 senderDisplayName = if (isGroup) "Me" else null,
                 messageType = "TEXT",
                 expiresAt = expiresAt,
-                senderUsername = if (isGroup) myHandle else null
+                senderUsername = if (isGroup) myHandle else null,
+                isConfidential = convIsConfidential
             )
             messageDao.insertMessage(messageRecord)
 
@@ -1126,7 +1161,7 @@ class MessageRepository(
             )
 
             val chatMsg = ChatMessage(
-                id = msgId,  
+                id = msgId,
                 text = text,
                 senderName = "Me",
                 isFromMe = true,
@@ -1145,7 +1180,8 @@ class MessageRepository(
                 messageType = "TEXT",
                 expiresAt = expiresAt,
                 senderAccountId = currentAccountId,
-                senderUsername = if (isGroup) myHandle else ""
+                senderUsername = if (isGroup) myHandle else "",
+                isConfidential = convIsConfidential
             )
 
             Result.success(chatMsg)
@@ -1253,7 +1289,8 @@ class MessageRepository(
                 replyToId = record.replyToId,
                 replyToText = quoted?.content,
                 senderDisplayName = record.senderDisplayName,
-                messageType = record.messageType
+                messageType = record.messageType,
+                isConfidential = record.isConfidential
             )
         }
     }
@@ -1308,7 +1345,8 @@ class MessageRepository(
                 senderDisplayName = record.senderDisplayName,
                 messageType = record.messageType,
                 senderAccountId = record.senderAccountId,
-                senderUsername = record.senderUsername.orEmpty()
+                senderUsername = record.senderUsername.orEmpty(),
+                isConfidential = record.isConfidential
             )
         }
     }
@@ -1359,7 +1397,8 @@ class MessageRepository(
             messageType = record.messageType,
             expiresAt = record.expiresAt,
             senderAccountId = record.senderAccountId,
-            senderUsername = record.senderUsername.orEmpty()
+            senderUsername = record.senderUsername.orEmpty(),
+            isConfidential = record.isConfidential
         )
     }
 
@@ -1892,7 +1931,8 @@ class MessageRepository(
             sharedGroups = sharedGroups,
             accountStatus = resolvedStatus,
             backendSynced = backendSynced,
-            conversationId = convId
+            conversationId = convId,
+            isConfidential = conv?.isConfidential == true
         )
     }
 
@@ -1955,6 +1995,125 @@ class MessageRepository(
         if (isUiTestSession(context)) return@withContext 0L
         val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
         ConversationDao(db).getDisappearingTimer(conversationId)
+    }
+
+    /**
+     * Toggles Per-Chat Confidentiality Lock locally in SQLCipher, transmits an encrypted
+     * E2EE control packet to peers, and appends a WhatsApp-style inline notice.
+     */
+    suspend fun updateConfidentialMode(
+        context: Context,
+        conversationId: String,
+        enabled: Boolean
+    ): ChatMessage = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        val sysMsgId = "sys_conf_${UUID.randomUUID().toString().take(8)}"
+        val noticeText = ConfidentialChatPolicy.formatSystemNotice(isEnabled = enabled, isFromSelf = true)
+
+        if (!isUiTestSession(context)) {
+            val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
+            val conversationDao = ConversationDao(db)
+            val messageDao = MessageDao(db)
+            val sessionManager = SessionManager.getInstance(context)
+            val currentAccountId = sessionManager.getAccountId() ?: "local_user"
+            val localAccount = AccountDao(db).getAccount()
+            val myRawUsername = sessionManager.getUsername()?.takeIf { it.isNotBlank() }
+                ?: localAccount?.username?.takeIf { it.isNotBlank() }
+                ?: currentAccountId
+            val myDisplayName = sessionManager.getDisplayName()?.takeIf { it.isNotBlank() }
+                ?: localAccount?.displayName?.takeIf { it.isNotBlank() }
+                ?: myRawUsername.removePrefix("@")
+            val myHandle = GroupSenderEnvelope.normalizeHandle(myRawUsername, myDisplayName, currentAccountId)
+
+            val rawIsGroup = conversationId.startsWith("group_")
+            val (effectiveConvId, effectivePeerId) = if (!rawIsGroup && conversationId.startsWith("peer_", ignoreCase = true)) {
+                healLegacyPeerConversation(context, conversationId, conversationId)
+            } else {
+                conversationId to conversationId
+            }
+            val isGroup = effectiveConvId.startsWith("group_")
+            if (!isGroup && conversationDao.getConversation(effectiveConvId) == null) {
+                getOrCreateConversation(
+                    context = context,
+                    conversationId = effectiveConvId,
+                    peerAccountId = effectivePeerId,
+                    peerUsername = if (effectivePeerId.startsWith("@")) effectivePeerId else "@$effectivePeerId",
+                    peerDisplayName = effectivePeerId.removePrefix("@")
+                )
+            }
+
+            if (isGroup) {
+                val policyDao = GroupPolicyDao(db)
+                val existingPolicies = policyDao.getPolicies(effectiveConvId)
+                val groupRoster = GroupMemberDao(db).getMembersForGroup(effectiveConvId)
+                if (groupRoster.isNotEmpty()) {
+                    val rolesByAccount = groupRoster.associate { it.accountId to it.role }
+                    val canManage = ConfidentialChatPolicy.canSenderManageGroupPolicy(rolesByAccount, currentAccountId) ||
+                        ConfidentialChatPolicy.canSenderManageGroupPolicy(rolesByAccount, "self")
+                    if (!canManage) {
+                        throw SecurityException("Only group owners or admins can update Confidential Chat policy.")
+                    }
+                }
+                conversationDao.setConfidential(effectiveConvId, enabled)
+                policyDao.savePolicies(existingPolicies.copy(isConfidential = enabled, updatedAt = now))
+            } else {
+                conversationDao.setConfidential(effectiveConvId, enabled)
+            }
+
+            try {
+                val controlWire = ConfidentialChatPolicy.encodePolicyControl(enabled = enabled, updatedAt = now)
+                encryptAndTransmitE2eeFrame(
+                    context = context,
+                    db = db,
+                    effectiveConvId = effectiveConvId,
+                    effectivePeerId = effectivePeerId,
+                    currentAccountId = currentAccountId,
+                    myHandle = myHandle,
+                    myDisplayName = myDisplayName,
+                    wirePlaintext = controlWire
+                )
+            } catch (_: Exception) {
+                // Local SQLCipher policy lock and outbound message tagging stay enforced even if offline
+            }
+
+            val sysRecord = MessageRecord(
+                messageId = sysMsgId,
+                conversationId = effectiveConvId,
+                senderAccountId = "SYSTEM",
+                recipientAccountId = effectiveConvId,
+                content = noticeText,
+                timestamp = now,
+                status = "DELIVERED",
+                isOutgoing = true,
+                sequenceNumber = 0L,
+                messageType = "SYSTEM",
+                isConfidential = false
+            )
+            messageDao.insertMessage(sysRecord)
+            conversationDao.updateLastMessage(effectiveConvId, noticeText, now, incrementUnread = false)
+        }
+
+        ChatMessage(
+            id = sysMsgId,
+            text = noticeText,
+            senderName = "System",
+            isFromMe = true,
+            timestamp = formatTime(now),
+            timestampMillis = now,
+            status = "DELIVERED",
+            messageType = "SYSTEM"
+        )
+    }
+
+    suspend fun getConfidentialMode(context: Context, conversationId: String): Boolean = withContext(Dispatchers.IO) {
+        if (isUiTestSession(context)) return@withContext false
+        val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
+        val convLocked = ConversationDao(db).isConfidential(conversationId)
+        if (convLocked) return@withContext true
+        if (conversationId.startsWith("group_")) {
+            return@withContext GroupPolicyDao(db).getPolicies(conversationId).isConfidential
+        }
+        false
     }
 
     suspend fun purgeExpiredMessages(context: Context): Int = withContext(Dispatchers.IO) {
@@ -2029,7 +2188,8 @@ class MessageRepository(
                 messageType = record.messageType,
                 expiresAt = record.expiresAt,
                 senderAccountId = record.senderAccountId,
-                senderUsername = record.senderUsername.orEmpty()
+                senderUsername = record.senderUsername.orEmpty(),
+                isConfidential = record.isConfidential
             )
         }
     }
@@ -2116,7 +2276,8 @@ class MessageRepository(
                     messageType = rec.messageType,
                     expiresAt = rec.expiresAt,
                     senderAccountId = rec.senderAccountId,
-                    senderUsername = resolvedUsername
+                    senderUsername = resolvedUsername,
+                    isConfidential = rec.isConfidential
                 )
 
                 val resolvedChatName = row.peerDisplayName.ifBlank {
@@ -2279,6 +2440,7 @@ class MessageRepository(
         waveformB64Url: String = "",
         viewOnce: Boolean = false,
         strictFlattenPdf: Boolean = false,
+        forceConfidential: Boolean = false,
         checkpoint: UploadResumeCheckpoint = UploadResumeCheckpoint(),
         onProgress: ((MediaTransferProgress) -> Unit)? = null
     ): Result<ChatMessage> = withContext(Dispatchers.IO) {
@@ -2757,7 +2919,13 @@ class MessageRepository(
             if (!viewOnce) {
                 SenderFileAliasStore.saveAlias(context, blobIdStr, fileName)
             }
-            val sendRes = sendMessage(context, conversationId, peerAccountId, mediaDescriptor)
+            val sendRes = sendMessage(
+                context = context,
+                conversationId = conversationId,
+                peerAccountId = peerAccountId,
+                text = mediaDescriptor,
+                forceConfidential = forceConfidential
+            )
             if (sendRes.isFailure) {
                 SenderFileAliasStore.removeAlias(context, blobIdStr)
                 val underlying = sendRes.exceptionOrNull()
@@ -2815,7 +2983,8 @@ class MessageRepository(
         durationMs: Long = 0L,
         waveformB64Url: String = "",
         viewOnce: Boolean = false,
-        strictFlattenPdf: Boolean = false
+        strictFlattenPdf: Boolean = false,
+        forceConfidential: Boolean = false
     ): Result<ChatMessage> = withContext(Dispatchers.IO) {
         if (totalPlainBytes <= 0L) {
             return@withContext Result.failure(IllegalArgumentException("Cannot send empty media file."))
@@ -3025,7 +3194,13 @@ class MessageRepository(
             if (!viewOnce) {
                 SenderFileAliasStore.saveAlias(context, blobIdStr, fileName)
             }
-            val sendRes = sendMessage(context, conversationId, peerAccountId, mediaDescriptor)
+            val sendRes = sendMessage(
+                context = context,
+                conversationId = conversationId,
+                peerAccountId = peerAccountId,
+                text = mediaDescriptor,
+                forceConfidential = forceConfidential
+            )
             if (sendRes.isFailure) {
                 SenderFileAliasStore.removeAlias(context, blobIdStr)
             }
@@ -3501,6 +3676,108 @@ class MessageRepository(
      * Processes an inbound PQXDH Handshake initiation frame (NIST FIPS 203 ML-KEM-1024 + RFC 7748 X25519).
      * Initializes Bob's Double Ratchet, saves session and conversation to SQLCipher, and returns decrypted ChatMessage.
      */
+    private fun persistUnwrappedDirectInbound(
+        context: Context,
+        db: net.zetetic.database.sqlcipher.SQLiteDatabase,
+        conversationId: String,
+        peerAccountId: String,
+        myAccountId: String,
+        msgId: String,
+        senderDisplayName: String,
+        rawDecryptedText: String,
+        sequenceNumber: Long,
+        now: Long,
+        existingConv: ConversationRecord?
+    ): ChatMessage {
+        val conversationDao = ConversationDao(db)
+        val messageDao = MessageDao(db)
+        val unwrapped = ConfidentialChatPolicy.unwrapInboundContent(rawDecryptedText)
+        val control = unwrapped.policyControl
+
+        if (control != null) {
+            val actorLabel = existingConv?.peerUsername?.takeIf { it.isNotBlank() }
+                ?: existingConv?.peerDisplayName?.takeIf { it.isNotBlank() }
+                ?: senderDisplayName.ifBlank { peerAccountId }
+            val noticeText = ConfidentialChatPolicy.formatSystemNotice(
+                isEnabled = control.enabled,
+                isFromSelf = false,
+                actorLabel = actorLabel
+            )
+            conversationDao.setConfidential(conversationId, control.enabled)
+            val sysRecord = MessageRecord(
+                messageId = msgId,
+                conversationId = conversationId,
+                senderAccountId = "SYSTEM",
+                recipientAccountId = myAccountId,
+                content = noticeText,
+                timestamp = now,
+                status = "DELIVERED",
+                isOutgoing = false,
+                sequenceNumber = sequenceNumber,
+                messageType = "SYSTEM",
+                isConfidential = false
+            )
+            messageDao.insertMessage(sysRecord)
+            conversationDao.updateLastMessage(conversationId, noticeText, now, incrementUnread = false)
+            return ChatMessage(
+                id = msgId,
+                text = noticeText,
+                senderName = "System",
+                isFromMe = false,
+                timestamp = formatTime(now),
+                timestampMillis = now,
+                status = "DELIVERED",
+                messageType = "SYSTEM"
+            )
+        }
+
+        val cleanText = unwrapped.cleanContent
+        val convLocked = existingConv?.isConfidential == true || conversationDao.isConfidential(conversationId)
+        val msgIsConfidential = unwrapped.isTaggedConfidential || convLocked
+        conversationDao.updateLastMessage(conversationId, cleanText, now, incrementUnread = true)
+
+        val record = MessageRecord(
+            messageId = msgId,
+            conversationId = conversationId,
+            senderAccountId = peerAccountId,
+            recipientAccountId = myAccountId,
+            content = cleanText,
+            timestamp = now,
+            status = "DELIVERED",
+            isOutgoing = false,
+            sequenceNumber = sequenceNumber,
+            isConfidential = msgIsConfidential
+        )
+        messageDao.insertMessage(record)
+
+        val convTitle = existingConv?.peerDisplayName?.ifBlank { senderDisplayName } ?: senderDisplayName
+        PushNotificationCoordinator.onIncomingChatMessage(
+            context = context,
+            conversationId = conversationId,
+            peerAccountId = peerAccountId,
+            senderDisplayName = senderDisplayName,
+            conversationTitle = convTitle,
+            messageText = cleanText,
+            isGroup = false,
+            timestampMs = now,
+            forceHidePreview = msgIsConfidential
+        )
+
+        return ChatMessage(
+            id = msgId,
+            text = cleanText,
+            senderName = senderDisplayName,
+            isFromMe = false,
+            timestamp = formatTime(now),
+            timestampMillis = now,
+            status = "DELIVERED",
+            isDelivered = true,
+            isRead = false,
+            isEncrypted = true,
+            isConfidential = msgIsConfidential
+        )
+    }
+
     private suspend fun processInboundHandshake(
         context: Context,
         payload: ByteArray,
@@ -3560,7 +3837,10 @@ class MessageRepository(
             }
 
             // Only extract senderAccountId / senderDisplayName AFTER PQXDH AEAD decryption & key-binding check
-            val senderAccountId = sealedHandshake.senderAccountId.ifBlank { expectedPeerAccountId ?: "remote_peer" }
+            val senderAccountId = sealedHandshake.senderAccountId.trim()
+            if (senderAccountId.isBlank()) {
+                return@withContext null
+            }
             if (isBlockedPeerOrUsername(db, senderAccountId)) {
                 return@withContext null
             }
@@ -3569,23 +3849,13 @@ class MessageRepository(
             }
             val senderDisplayName = sealedHandshake.senderDisplayName.ifBlank { senderAccountId }
 
-            val effectiveSenderCert = if (outerSenderCertificate.isNotEmpty()) {
-                outerSenderCertificate
-            } else {
-                sealedHandshake.senderCertificate
-            }
-            if (effectiveSenderCert.isNotEmpty()) {
-                val cachedJwks = SealedSenderCertificateManager.refreshCachedJwksIfNeeded(context)
-                if (cachedJwks != null) {
-                    val verifiedCert = SealedSenderCertificateManager.verifyCertificateToken(
-                        context = context,
-                        tokenBytes = effectiveSenderCert,
-                        expectedSenderAccountId = senderAccountId,
-                        expectedSenderIdentityKeyPublic = initMsg.aliceIdentityKeyPublic,
-                        jwks = cachedJwks
-                    ) ?: return@withContext null
-                }
-            }
+            val verifiedCert = SealedSenderCertificateManager.verifyMandatoryHandshakeSenderCertificate(
+                context = context,
+                outerSenderCertificate = outerSenderCertificate,
+                innerSenderCertificate = sealedHandshake.senderCertificate,
+                expectedSenderAccountId = senderAccountId,
+                expectedSenderIdentityKeyPublic = initMsg.aliceIdentityKeyPublic
+            ) ?: return@withContext null
 
             val plaintextBytes = sealedHandshake.plaintext
             val bobRatchet = sealedHandshake.ratchet
@@ -3598,7 +3868,7 @@ class MessageRepository(
             }
 
             // Evaluate sender's identity key against pinned peer_identity_trust & ML-DSA-44 continuity proof
-            var peerDeviceIdForSession = "peer_default_dev"
+            var peerDeviceIdForSession = verifiedCert.senderDeviceId.ifBlank { "peer_default_dev" }
             var trustIsVerified = true
             when (PeerTrustCoordinator.checkInboundHandshakeIdentity(db, senderAccountId, initMsg.aliceIdentityKeyPublic)) {
                 is InboundHandshakeIdentityState.Trusted -> {
@@ -3660,61 +3930,38 @@ class MessageRepository(
 
             var conv = conversationDao.getConversation(senderAccountId)
             if (conv == null) {
-                conv = ConversationRecord(
+                val created = ConversationRecord(
                     conversationId = senderAccountId,
                     peerAccountId = senderAccountId,
                     peerUsername = "@$senderAccountId",
                     peerDisplayName = senderDisplayName,
-                    lastMessage = decryptedText,
+                    lastMessage = "",
                     lastTimestamp = now,
-                    unreadCount = 1,
+                    unreadCount = 0,
                     isPinned = false,
                     isMuted = false,
                     safetyNumber = calculateSafetyNumber(context, senderAccountId),
                     isVerified = trustIsVerified
                 )
-                conversationDao.saveConversation(conv)
-            } else {
-                conversationDao.updateLastMessage(senderAccountId, decryptedText, now, incrementUnread = true)
+                conversationDao.saveConversation(created)
+                conv = created
             }
 
-            val record = MessageRecord(
-                messageId = msgId,
-                conversationId = senderAccountId,
-                senderAccountId = senderAccountId,
-                recipientAccountId = myAccountId,
-                content = decryptedText,
-                timestamp = now,
-                status = "DELIVERED",
-                isOutgoing = false,
-                sequenceNumber = sequenceNumber
-            )
-            messageDao.insertMessage(record)
-            BlindCallTokenManager.sendOwnCallTokenToPeerAsync(context, senderAccountId)
-
-            PushNotificationCoordinator.onIncomingChatMessage(
+            val inboundChatMsg = persistUnwrappedDirectInbound(
                 context = context,
+                db = db,
                 conversationId = senderAccountId,
                 peerAccountId = senderAccountId,
+                myAccountId = myAccountId,
+                msgId = msgId,
                 senderDisplayName = senderDisplayName,
-                conversationTitle = conversationDao.getConversation(senderAccountId)?.peerDisplayName?.ifBlank { senderDisplayName } ?: senderDisplayName,
-                messageText = decryptedText,
-                isGroup = false,
-                timestampMs = now
+                rawDecryptedText = decryptedText,
+                sequenceNumber = sequenceNumber,
+                now = now,
+                existingConv = conv
             )
-
-            ChatMessage(
-                id = msgId,
-                text = decryptedText,
-                senderName = senderDisplayName,
-                isFromMe = false,
-                timestamp = formatTime(now),
-                timestampMillis = now,
-                status = "DELIVERED",
-                isDelivered = true,
-                isRead = false,
-                isEncrypted = true
-            )
+            BlindCallTokenManager.sendOwnCallTokenToPeerAsync(context, senderAccountId)
+            inboundChatMsg
         } catch (_: Exception) {
             null
         }
@@ -3729,7 +3976,8 @@ class MessageRepository(
         context: Context,
         payload: ByteArray,
         sequenceNumber: Long,
-        blindedMailboxId: ByteArray
+        blindedMailboxId: ByteArray,
+        outerSenderCertificate: ByteArray = ByteArray(0)
     ): ChatMessage? = withContext(Dispatchers.IO) {
         try {
             val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
@@ -3739,6 +3987,8 @@ class MessageRepository(
             val groupMemberDao = GroupMemberDao(db)
             val groupPolicyDao = GroupPolicyDao(db)
             val prekeyDao = PrekeyDao(db)
+            val trustDao = PeerIdentityTrustDao(db)
+            val myKeys = IdentityKeyDao(db).getIdentityKeys()
             val sessionManager = SessionManager.getInstance(context)
             val myAccountId = sessionManager.getAccountId() ?: "my_account"
 
@@ -3746,8 +3996,43 @@ class MessageRepository(
                 GroupWelcomeMessage.deserialize(payload)
             } catch (_: Exception) { return@withContext null }
 
-            if (welcome.creatorAccountId.isNotBlank() && isBlockedPeerOrUsername(db, welcome.creatorAccountId)) {
+            if (welcome.creatorAccountId.isBlank() || isBlockedPeerOrUsername(db, welcome.creatorAccountId)) {
                 return@withContext null
+            }
+
+            var creatorTrust = trustDao.getPeerTrust(welcome.creatorAccountId)
+            if ((creatorTrust?.pqcIdentityKeyPublic == null || creatorTrust.pqcIdentityKeyPublic.isEmpty()) &&
+                NetworkModule.isOnline(context)
+            ) {
+                val creatorResp = try {
+                    NetworkModule.getIdentityApiService(context).getRecipientPrekeyBundles(welcome.creatorAccountId)
+                } catch (_: Exception) { null }
+                val creatorBody = if (creatorResp?.isSuccessful == true) creatorResp.body() else null
+                if (creatorBody != null) {
+                    PeerTrustCoordinator.evaluateAndUpdatePeerBundles(
+                        db = db,
+                        myAccountId = myAccountId,
+                        myKeys = myKeys,
+                        response = creatorBody,
+                        expectedEd25519Pub = null
+                    )
+                    creatorTrust = trustDao.getPeerTrust(welcome.creatorAccountId)
+                }
+            }
+            if (!welcome.verifyCreatorSignature(creatorTrust?.pqcIdentityKeyPublic)) {
+                return@withContext null
+            }
+            if (outerSenderCertificate.isNotEmpty()) {
+                val creatorEdPub = creatorTrust?.identityKeyPublic
+                    ?.takeIf { it.size == 32 }
+                    ?: return@withContext null
+                SealedSenderCertificateManager.verifyMandatoryHandshakeSenderCertificate(
+                    context = context,
+                    outerSenderCertificate = outerSenderCertificate,
+                    innerSenderCertificate = ByteArray(0),
+                    expectedSenderAccountId = welcome.creatorAccountId,
+                    expectedSenderIdentityKeyPublic = creatorEdPub
+                ) ?: return@withContext null
             }
 
             val spkRecord = prekeyDao.getActiveSignedPrekey() ?: return@withContext null
@@ -3802,18 +4087,22 @@ class MessageRepository(
 
             // Register Conversation in SQLCipher
             val now = System.currentTimeMillis()
+            val existingConv = conversationDao.getConversation(welcome.groupId)
+            val groupIsConfidential = welcome.policies?.isConfidential ?: existingConv?.isConfidential ?: false
             val record = ConversationRecord(
                 conversationId = welcome.groupId,
                 peerAccountId = welcome.groupId,
-                peerUsername = "@${welcome.groupDisplayName.lowercase().replace(" ", "_")}",
+                peerUsername = existingConv?.peerUsername ?: "@${welcome.groupDisplayName.lowercase().replace(" ", "_")}",
                 peerDisplayName = welcome.groupDisplayName,
                 lastMessage = "Added by ${welcome.creatorDisplayName}",
                 lastTimestamp = now,
-                unreadCount = 1,
-                isPinned = false,
-                isMuted = false,
+                unreadCount = (existingConv?.unreadCount ?: 0) + 1,
+                isPinned = existingConv?.isPinned ?: false,
+                isMuted = existingConv?.isMuted ?: false,
                 safetyNumber = calculateGroupFingerprint(welcome.groupId, welcome.confirmationTag),
-                isVerified = true
+                isVerified = true,
+                disappearingSeconds = existingConv?.disappearingSeconds ?: 0L,
+                isConfidential = groupIsConfidential
             )
             conversationDao.saveConversation(record)
 
@@ -3858,9 +4147,34 @@ class MessageRepository(
                 groupMemberDao.saveMembers(memberRecords)
             }
 
+            for (keyEntry in welcome.rosterKeys) {
+                val cleanId = keyEntry.accountId.trim()
+                if (cleanId.isNotBlank() &&
+                    !cleanId.equals(myAccountId, ignoreCase = true) &&
+                    keyEntry.ed25519PublicKey.size == 32 &&
+                    trustDao.getPeerTrust(cleanId) == null
+                ) {
+                    trustDao.savePeerTrust(
+                        PeerIdentityTrustRecord(
+                            peerAccountId = cleanId,
+                            peerDeviceId = null,
+                            identityKeyPublic = keyEntry.ed25519PublicKey,
+                            kyberIdentityKeyPublic = ByteArray(0),
+                            masterRecoveryPublicKey = null,
+                            continuityVerified = false,
+                            keyChangedUnverified = false,
+                            continuityNotice = null,
+                            updatedAt = now,
+                            pqcIdentityKeyPublic = keyEntry.pqcIdentityKeyPublic
+                        )
+                    )
+                }
+            }
+
             // Persist Group Policies
-            val defaultPolicies = welcome.policies ?: GroupPolicyRecord(groupId = welcome.groupId)
-            groupPolicyDao.savePolicies(defaultPolicies.copy(groupId = welcome.groupId))
+            val defaultPolicies = (welcome.policies ?: GroupPolicyRecord(groupId = welcome.groupId))
+                .copy(groupId = welcome.groupId, isConfidential = groupIsConfidential)
+            groupPolicyDao.savePolicies(defaultPolicies)
 
             // Insert Initial Welcome Message
             val msgId = UUID.randomUUID().toString()
@@ -3891,7 +4205,8 @@ class MessageRepository(
                 conversationTitle = welcome.groupDisplayName,
                 messageText = welcomeText,
                 isGroup = true,
-                timestampMs = now
+                timestampMs = now,
+                forceHidePreview = groupIsConfidential
             )
 
             ChatMessage(
@@ -3947,80 +4262,110 @@ class MessageRepository(
         val rosterIds = roster.map { it.accountId }.toSet()
 
         val hasEnvelope = GroupSenderEnvelope.isEnvelope(decryptedBytes)
-        val verified = if (hasEnvelope) {
-            GroupSenderEnvelope.openAndVerify(
-                context = context,
-                groupId = epochState.groupId,
-                epoch = epochState.epoch,
-                sequenceNumber = sequenceNumber,
-                decryptedBytes = decryptedBytes,
-                trustedPeerKeyLookup = { peerId -> trustDao.getPeerTrust(peerId)?.identityKeyPublic },
-                jwks = cachedJwks,
-                groupRosterAccountIds = rosterIds
-            )
-        } else {
-            null
-        }
-
-        if (hasEnvelope && (verified == null || !verified.isSignatureVerified)) {
+        if (!hasEnvelope) {
             return GroupInboundOutcome(null, shouldAck = false)
         }
 
-        val contentText: String
-        val storedSenderAccountId: String
-        val storedSenderDisplayName: String?
-        val storedSenderUsername: String?
-        val uiSenderName: String
+        var activeJwks = cachedJwks
+        var verified = GroupSenderEnvelope.openAndVerify(
+            context = context,
+            groupId = epochState.groupId,
+            epoch = epochState.epoch,
+            sequenceNumber = sequenceNumber,
+            decryptedBytes = decryptedBytes,
+            trustedPeerKeyLookup = { peerId -> trustDao.getPeerTrust(peerId)?.identityKeyPublic },
+            trustedPeerPqcKeyLookup = { peerId -> trustDao.getPeerTrust(peerId)?.pqcIdentityKeyPublic },
+            jwks = activeJwks,
+            groupRosterAccountIds = rosterIds
+        )
 
-        if (verified != null) {
-            contentText = String(verified.contentBytes, StandardCharsets.UTF_8)
-            storedSenderAccountId = verified.senderAccountId
-            storedSenderDisplayName = verified.senderDisplayName.ifBlank { null }
-            storedSenderUsername = verified.senderUsername.ifBlank { null }
-            uiSenderName = verified.senderUsername.ifBlank {
-                verified.senderDisplayName.ifBlank { verified.senderAccountId }
+        if (verified == null || !verified.isSignatureVerified) {
+            val candidateId = GroupSenderEnvelope.peekUnverifiedSenderAccountId(decryptedBytes)
+            val allowedCandidate = candidateId != null &&
+                !isBlockedPeerOrUsername(db, candidateId) &&
+                (rosterIds.isEmpty() || rosterIds.any { it.equals(candidateId, ignoreCase = true) })
+            if (allowedCandidate && NetworkModule.isOnline(context)) {
+                val candidateTrust = trustDao.getPeerTrust(candidateId!!)
+                if (candidateTrust == null || candidateTrust.pqcIdentityKeyPublic == null) {
+                    val bundleResp = try {
+                        NetworkModule.getIdentityApiService(context).getRecipientPrekeyBundles(candidateId)
+                    } catch (_: Exception) { null }
+                    val bundleBody = if (bundleResp?.isSuccessful == true) bundleResp.body() else null
+                    if (bundleBody != null) {
+                        val myKeys = IdentityKeyDao(db).getIdentityKeys()
+                        PeerTrustCoordinator.evaluateAndUpdatePeerBundles(
+                            db = db,
+                            myAccountId = myAccountId,
+                            myKeys = myKeys,
+                            response = bundleBody,
+                            expectedEd25519Pub = null
+                        )
+                    }
+                }
+                if (activeJwks == null) {
+                    activeJwks = SealedSenderCertificateManager.refreshCachedJwksIfNeeded(context)
+                }
+                verified = GroupSenderEnvelope.openAndVerify(
+                    context = context,
+                    groupId = epochState.groupId,
+                    epoch = epochState.epoch,
+                    sequenceNumber = sequenceNumber,
+                    decryptedBytes = decryptedBytes,
+                    trustedPeerKeyLookup = { peerId -> trustDao.getPeerTrust(peerId)?.identityKeyPublic },
+                    trustedPeerPqcKeyLookup = { peerId -> trustDao.getPeerTrust(peerId)?.pqcIdentityKeyPublic },
+                    jwks = activeJwks,
+                    groupRosterAccountIds = rosterIds
+                )
             }
+        }
 
-            if (
-                verified.senderAccountId.isNotBlank() &&
-                !verified.senderAccountId.equals(conversationId, ignoreCase = true) &&
-                !verified.senderAccountId.equals(myAccountId, ignoreCase = true)
+        if (verified == null || !verified.isSignatureVerified) {
+            return GroupInboundOutcome(null, shouldAck = false)
+        }
+
+        val contentText = String(verified.contentBytes, StandardCharsets.UTF_8)
+        val storedSenderAccountId = verified.senderAccountId
+        val storedSenderDisplayName = verified.senderDisplayName.ifBlank { null }
+        val storedSenderUsername = verified.senderUsername.ifBlank { null }
+        val uiSenderName = verified.senderUsername.ifBlank {
+            verified.senderDisplayName.ifBlank { verified.senderAccountId }
+        }
+
+        if (
+            verified.senderAccountId.isNotBlank() &&
+            !verified.senderAccountId.equals(conversationId, ignoreCase = true) &&
+            !verified.senderAccountId.equals(myAccountId, ignoreCase = true)
+        ) {
+            val existingMember = roster.firstOrNull {
+                it.accountId.equals(verified.senderAccountId, ignoreCase = true)
+            }
+            val newName = verified.senderDisplayName.ifBlank { existingMember?.displayName ?: verified.senderAccountId }
+            val newHandle = verified.senderUsername.ifBlank { existingMember?.username ?: "" }
+            if (existingMember == null && roster.isEmpty()) {
+                val initials = newName.trim().split(Regex("\\s+")).take(2)
+                    .mapNotNull { it.firstOrNull()?.uppercaseChar() }
+                    .joinToString("")
+                    .ifBlank { verified.senderAccountId.take(2).uppercase() }
+                groupMemberDao.saveMember(
+                    GroupMemberRecord(
+                        groupId = conversationId,
+                        accountId = verified.senderAccountId,
+                        displayName = newName,
+                        username = newHandle,
+                        role = "MEMBER",
+                        initials = initials
+                    )
+                )
+            } else if (existingMember != null &&
+                (existingMember.displayName != newName || (newHandle.isNotBlank() && existingMember.username != newHandle))
             ) {
-                val existingMember = roster.firstOrNull {
-                    it.accountId.equals(verified.senderAccountId, ignoreCase = true)
-                }
-                val newName = verified.senderDisplayName.ifBlank { existingMember?.displayName ?: verified.senderAccountId }
-                val newHandle = verified.senderUsername.ifBlank { existingMember?.username ?: "" }
-                if (existingMember == null) {
-                    val initials = newName.trim().split(Regex("\\s+")).take(2)
-                        .mapNotNull { it.firstOrNull()?.uppercaseChar() }
-                        .joinToString("")
-                        .ifBlank { verified.senderAccountId.take(2).uppercase() }
-                    groupMemberDao.saveMember(
-                        GroupMemberRecord(
-                            groupId = conversationId,
-                            accountId = verified.senderAccountId,
-                            displayName = newName,
-                            username = newHandle,
-                            role = "MEMBER",
-                            initials = initials
-                        )
+                groupMemberDao.saveMember(
+                    existingMember.copy(
+                        displayName = newName,
+                        username = newHandle.ifBlank { existingMember.username }
                     )
-                } else if (existingMember.displayName != newName || (newHandle.isNotBlank() && existingMember.username != newHandle)) {
-                    groupMemberDao.saveMember(
-                        existingMember.copy(
-                            displayName = newName,
-                            username = newHandle.ifBlank { existingMember.username }
-                        )
-                    )
-                }
+                )
             }
-        } else {
-            contentText = String(decryptedBytes, StandardCharsets.UTF_8)
-            storedSenderAccountId = conversationId
-            storedSenderDisplayName = groupDisplayName.ifBlank { conversationId }
-            storedSenderUsername = null
-            uiSenderName = groupDisplayName.ifBlank { conversationId }
         }
 
         val blockedIdentifiers = messageDao.getBlockedIdentifiersSet()
@@ -4035,33 +4380,97 @@ class MessageRepository(
         }
 
         val now = System.currentTimeMillis()
+        val unwrappedGroup = ConfidentialChatPolicy.unwrapInboundContent(contentText)
+        val groupControl = unwrappedGroup.policyControl
+        if (groupControl != null) {
+            if (senderIsBlocked) {
+                return GroupInboundOutcome(null, shouldAck = true)
+            }
+            val groupPolicyDao = GroupPolicyDao(db)
+            val currentPolicies = groupPolicyDao.getPolicies(conversationId)
+            val rolesByAccount = roster.associate { it.accountId to it.role }
+            val senderCanManagePolicy = ConfidentialChatPolicy.canSenderManageGroupPolicy(
+                rosterRolesByAccountId = rolesByAccount,
+                senderAccountId = storedSenderAccountId
+            )
+            if (!senderCanManagePolicy) {
+                return GroupInboundOutcome(null, shouldAck = true)
+            }
+
+            groupPolicyDao.savePolicies(currentPolicies.copy(isConfidential = groupControl.enabled, updatedAt = now))
+            conversationDao.setConfidential(conversationId, groupControl.enabled)
+            val actorLabel = storedSenderUsername?.takeIf { it.isNotBlank() }
+                ?: storedSenderDisplayName?.takeIf { it.isNotBlank() }
+                ?: uiSenderName
+            val noticeText = ConfidentialChatPolicy.formatSystemNotice(
+                isEnabled = groupControl.enabled,
+                isFromSelf = false,
+                actorLabel = actorLabel
+            )
+            val sysRecord = MessageRecord(
+                messageId = msgId,
+                conversationId = conversationId,
+                senderAccountId = "SYSTEM",
+                recipientAccountId = myAccountId,
+                content = noticeText,
+                timestamp = now,
+                status = "DELIVERED",
+                isOutgoing = false,
+                sequenceNumber = sequenceNumber,
+                messageType = "SYSTEM",
+                isConfidential = false
+            )
+            messageDao.insertMessage(sysRecord)
+            conversationDao.updateLastMessage(conversationId, noticeText, now, incrementUnread = false)
+            return GroupInboundOutcome(
+                message = ChatMessage(
+                    id = msgId,
+                    text = noticeText,
+                    senderName = "System",
+                    isFromMe = false,
+                    timestamp = formatTime(now),
+                    timestampMillis = now,
+                    status = "DELIVERED",
+                    messageType = "SYSTEM"
+                ),
+                shouldAck = true
+            )
+        }
+
+        val cleanGroupContent = unwrappedGroup.cleanContent
+        val groupLocked = conversationDao.isConfidential(conversationId) ||
+            GroupPolicyDao(db).getPolicies(conversationId).isConfidential
+        val msgIsConfidential = unwrappedGroup.isTaggedConfidential || groupLocked
+
         val persistedStatus = if (senderIsBlocked) "QUARANTINED" else "DELIVERED"
         val record = MessageRecord(
             messageId = msgId,
             conversationId = conversationId,
             senderAccountId = storedSenderAccountId,
             recipientAccountId = myAccountId,
-            content = contentText,
+            content = cleanGroupContent,
             timestamp = now,
             status = persistedStatus,
             isOutgoing = false,
             sequenceNumber = sequenceNumber,
             senderDisplayName = storedSenderDisplayName,
-            senderUsername = storedSenderUsername
+            senderUsername = storedSenderUsername,
+            isConfidential = msgIsConfidential
         )
         messageDao.insertMessage(record)
 
         if (!senderIsBlocked) {
-            conversationDao.updateLastMessage(conversationId, contentText, now, incrementUnread = true)
+            conversationDao.updateLastMessage(conversationId, cleanGroupContent, now, incrementUnread = true)
             PushNotificationCoordinator.onIncomingChatMessage(
                 context = context,
                 conversationId = conversationId,
                 peerAccountId = conversationId,
                 senderDisplayName = storedSenderDisplayName ?: storedSenderUsername ?: groupDisplayName.ifBlank { conversationId },
                 conversationTitle = groupDisplayName.ifBlank { conversationId },
-                messageText = contentText,
+                messageText = cleanGroupContent,
                 isGroup = true,
-                timestampMs = now
+                timestampMs = now,
+                forceHidePreview = msgIsConfidential
             )
         } else {
             val currentConv = conversationDao.getConversation(conversationId)
@@ -4078,7 +4487,7 @@ class MessageRepository(
         return GroupInboundOutcome(
             message = ChatMessage(
                 id = msgId,
-                text = contentText,
+                text = cleanGroupContent,
                 senderName = uiSenderName,
                 isFromMe = false,
                 timestamp = formatTime(now),
@@ -4089,7 +4498,8 @@ class MessageRepository(
                 isEncrypted = true,
                 senderDisplayName = storedSenderDisplayName,
                 senderAccountId = storedSenderAccountId,
-                senderUsername = storedSenderUsername.orEmpty()
+                senderUsername = storedSenderUsername.orEmpty(),
+                isConfidential = msgIsConfidential
             ),
             shouldAck = true
         )
@@ -4106,6 +4516,7 @@ class MessageRepository(
         val ratchetDao = RatchetSessionDao(db)
         val sessionManager = SessionManager.getInstance(context)
         val myAccountId = sessionManager.getAccountId() ?: "my_account"
+        runCatching { SealedSenderCertificateManager.refreshCachedJwksIfNeeded(context) }
 
         wsClient.incomingFrames.collect { rawFrame ->
             val unwrapped = unwrapInboundFrame(db, rawFrame) ?: return@collect
@@ -4123,7 +4534,8 @@ class MessageRepository(
                         context = context,
                         payload = frame.payload,
                         sequenceNumber = frame.sequenceNumber,
-                        blindedMailboxId = frame.blindedMailboxId
+                        blindedMailboxId = frame.blindedMailboxId,
+                        outerSenderCertificate = unwrapped.senderCertificate
                     )
                     if (chatMsg != null) {
                         val ackFrame = CryptoFramePadder.packFrame(
@@ -4251,29 +4663,18 @@ class MessageRepository(
                                 break
                             }
 
-                            val record = MessageRecord(
-                                messageId = msgId,
-                                conversationId = conv.conversationId,
-                                senderAccountId = peerAccountId,
-                                recipientAccountId = myAccountId,
-                                content = decryptedText,
-                                timestamp = now,
-                                status = "DELIVERED",
-                                isOutgoing = false,
-                                sequenceNumber = frame.sequenceNumber
-                            )
-                            messageDao.insertMessage(record)
-                            conversationDao.updateLastMessage(conv.conversationId, decryptedText, now, incrementUnread = true)
-
-                            PushNotificationCoordinator.onIncomingChatMessage(
+                            val inboundChatMsg = persistUnwrappedDirectInbound(
                                 context = context,
+                                db = db,
                                 conversationId = conv.conversationId,
                                 peerAccountId = peerAccountId,
+                                myAccountId = myAccountId,
+                                msgId = msgId,
                                 senderDisplayName = conv.peerDisplayName.ifBlank { peerAccountId },
-                                conversationTitle = conv.peerDisplayName.ifBlank { peerAccountId },
-                                messageText = decryptedText,
-                                isGroup = false,
-                                timestampMs = now
+                                rawDecryptedText = decryptedText,
+                                sequenceNumber = frame.sequenceNumber,
+                                now = now,
+                                existingConv = conv
                             )
 
                             // Save updated ratchet snapshot
@@ -4312,20 +4713,7 @@ class MessageRepository(
                                 getMessagingService(context).submitDeliveryReceipt(receiptReq)
                             } catch (_: Exception) {}
 
-                            emit(
-                                ChatMessage(
-                                    id = msgId,
-                                    text = decryptedText,
-                                    senderName = conv.peerDisplayName.ifBlank { peerAccountId },
-                                    isFromMe = false,
-                                    timestamp = formatTime(now),
-                                    timestampMillis = now,
-                                    status = "DELIVERED",
-                                    isDelivered = true,
-                                    isRead = false,
-                                    isEncrypted = true
-                                )
-                            )
+                            emit(inboundChatMsg)
                             break
                         }
                     }
@@ -4393,6 +4781,7 @@ class MessageRepository(
 
             val sessionManager = SessionManager.getInstance(context)
             val myAccountId = sessionManager.getAccountId() ?: "my_account"
+            runCatching { SealedSenderCertificateManager.refreshCachedJwksIfNeeded(context) }
 
             val isGroup = conversationId.startsWith("group_") || peerAccountId.startsWith("group_")
             if (isGroup) {
@@ -4481,7 +4870,8 @@ class MessageRepository(
                         context = context,
                         payload = unpacked.payload,
                         sequenceNumber = unpacked.sequenceNumber.takeIf { it > 0L } ?: transitFrame.frameSequence,
-                        blindedMailboxId = unpacked.blindedMailboxId
+                        blindedMailboxId = unpacked.blindedMailboxId,
+                        outerSenderCertificate = unwrapped.senderCertificate
                     )
                     if (chatMsg != null) {
                         newMessages.add(chatMsg)
@@ -4528,45 +4918,30 @@ class MessageRepository(
                     val now = System.currentTimeMillis()
                     val msgId = transitFrame.frameId
 
-                    val record = MessageRecord(
-                        messageId = msgId,
-                        conversationId = conversationId,
-                        senderAccountId = peerAccountId,
-                        recipientAccountId = myAccountId,
-                        content = decryptedText,
-                        timestamp = now,
-                        status = "DELIVERED",
-                        isOutgoing = false,
-                        sequenceNumber = unpacked.sequenceNumber.takeIf { it > 0L } ?: transitFrame.frameSequence
-                    )
-                    messageDao.insertMessage(record)
-                    conversationDao.updateLastMessage(conversationId, decryptedText, now, incrementUnread = true)
-                    val convRecord = conversationDao.getConversation(conversationId)
-                    PushNotificationCoordinator.onIncomingChatMessage(
+                    var convRecord = conversationDao.getConversation(conversationId)
+                    if (convRecord == null && !conversationId.startsWith("group_")) {
+                        convRecord = getOrCreateConversation(
+                            context = context,
+                            conversationId = conversationId,
+                            peerAccountId = peerAccountId,
+                            peerUsername = if (peerAccountId.startsWith("@")) peerAccountId else "@$peerAccountId",
+                            peerDisplayName = peerAccountId.removePrefix("@")
+                        )
+                    }
+                    val inboundChatMsg = persistUnwrappedDirectInbound(
                         context = context,
+                        db = db,
                         conversationId = conversationId,
                         peerAccountId = peerAccountId,
+                        myAccountId = myAccountId,
+                        msgId = msgId,
                         senderDisplayName = convRecord?.peerDisplayName?.ifBlank { peerAccountId } ?: peerAccountId,
-                        conversationTitle = convRecord?.peerDisplayName?.ifBlank { peerAccountId } ?: peerAccountId,
-                        messageText = decryptedText,
-                        isGroup = false,
-                        timestampMs = now
+                        rawDecryptedText = decryptedText,
+                        sequenceNumber = unpacked.sequenceNumber.takeIf { it > 0L } ?: transitFrame.frameSequence,
+                        now = now,
+                        existingConv = convRecord
                     )
-
-                    newMessages.add(
-                        ChatMessage(
-                            id = msgId,
-                            text = decryptedText,
-                            senderName = peerAccountId,
-                            isFromMe = false,
-                            timestamp = formatTime(now),
-                            timestampMillis = now,
-                            status = "DELIVERED",
-                            isDelivered = true,
-                            isRead = false,
-                            isEncrypted = true
-                        )
-                    )
+                    newMessages.add(inboundChatMsg)
 
                     // Pop-and-shred delivery ACK + OTR Plausible Deniability MAC disclosure (sealed metadata)
                     try {
@@ -5304,6 +5679,22 @@ class MessageRepository(
         val treeKemMemberKeys = mutableListOf(TreeKemMemberKeys(0, creatorDh, creatorKem))
         val includedRemoteMembers = mutableListOf<GroupMemberItem>()
         val memberEd25519Keys = HashMap<String, ByteArray>()
+        val myKeys = IdentityKeyDao(db).getIdentityKeys()
+            ?: throw SecurityException("Local E2EE identity keys unavailable; cannot sign GroupWelcomeMessage.")
+        val creatorMldsaPub = myKeys.mldsaPublicKey
+        val creatorMldsaPriv = myKeys.mldsaPrivateKey
+        if (creatorMldsaPub == null || creatorMldsaPub.isEmpty() ||
+            creatorMldsaPriv == null || creatorMldsaPriv.isEmpty()
+        ) {
+            throw SecurityException("Device ML-DSA-44 signing key is missing; cannot sign GroupWelcomeMessage.")
+        }
+        val rosterKeyEntries = mutableListOf(
+            GroupMemberKeyDto(
+                accountId = creatorAccountId,
+                ed25519PublicKey = myKeys.ed25519PublicKey,
+                pqcIdentityKeyPublic = creatorMldsaPub
+            )
+        )
 
         for (member in remoteMembers) {
             val remoteId = member.id.trim()
@@ -5314,8 +5705,9 @@ class MessageRepository(
             } catch (_: Exception) {
                 null
             }
-            val bundle = bundleResp?.body()?.deviceBundles?.firstOrNull()
-            if (bundle == null) {
+            val bundleBody = if (bundleResp?.isSuccessful == true) bundleResp.body() else null
+            val bundle = bundleBody?.deviceBundles?.firstOrNull()
+            if (bundleBody == null || bundle == null) {
                 if (isRequired) {
                     throw SecurityException(
                         "Prekey bundle unavailable for group invitee $remoteId; refusing predictable TreeKEM leaf key fallback."
@@ -5334,8 +5726,30 @@ class MessageRepository(
                 continue
             }
 
+            val trustEval = PeerTrustCoordinator.evaluateAndUpdatePeerBundles(
+                db = db,
+                myAccountId = creatorAccountId,
+                myKeys = myKeys,
+                response = bundleBody,
+                preferredDeviceId = bundle.deviceId,
+                expectedEd25519Pub = null
+            )
+            val pinnedMemberTrust = PeerIdentityTrustDao(db).getPeerTrust(remoteId)
+            val verifiedEdPub = trustEval?.peerEd25519Pub?.takeIf { it.size == 32 } ?: ed25519Pub
+            val verifiedPqcPub = pinnedMemberTrust?.pqcIdentityKeyPublic
+                ?: bundle.pqcIdentityKeyPublicBase64?.takeIf { it.isNotBlank() }?.let {
+                    try { Base64.getDecoder().decode(it.trim()) } catch (_: Exception) { null }
+                }
+
             val leafIdx = treeKemMemberKeys.size
-            memberEd25519Keys[remoteId] = ed25519Pub
+            memberEd25519Keys[remoteId] = verifiedEdPub
+            rosterKeyEntries.add(
+                GroupMemberKeyDto(
+                    accountId = remoteId,
+                    ed25519PublicKey = verifiedEdPub,
+                    pqcIdentityKeyPublic = verifiedPqcPub
+                )
+            )
             includedRemoteMembers.add(member)
             treeKemMemberKeys.add(
                 TreeKemMemberKeys(
@@ -5349,7 +5763,7 @@ class MessageRepository(
         val treeKemEngine = PqTreeKemEngine()
         val initResult = treeKemEngine.createGroup(groupId, treeKemMemberKeys)
         val epochState = initResult.epochState
-        val myEd25519Pub = IdentityKeyDao(db).getIdentityKeys()?.ed25519PublicKey
+        val myEd25519Pub = myKeys.ed25519PublicKey
 
         for (idx in includedRemoteMembers.indices) {
             val leafIndex = idx + 1
@@ -5375,7 +5789,11 @@ class MessageRepository(
                         confirmationTag = epochState.confirmationTag,
                         roster = rosterDtoList,
                         policies = policies,
-                        groupAvatarDescriptor = groupAvatarDescriptor
+                        groupAvatarDescriptor = groupAvatarDescriptor,
+                        rosterKeys = rosterKeyEntries
+                    ).withCreatorSignature(
+                        creatorPqcPublicKey = creatorMldsaPub,
+                        creatorMldsaPrivateKey = creatorMldsaPriv
                     )
 
                     val epochHour = BlindMailboxManager.currentEpochHour()
@@ -5450,6 +5868,7 @@ class MessageRepository(
         val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
         val normalizedGroupId = if (groupId.startsWith("group_")) groupId else "group_$groupId"
         GroupPolicyDao(db).savePolicies(policies.copy(groupId = normalizedGroupId, updatedAt = System.currentTimeMillis()))
+        ConversationDao(db).setConfidential(normalizedGroupId, policies.isConfidential)
     }
 
     /**
@@ -5463,6 +5882,7 @@ class MessageRepository(
         val query = "SELECT * FROM messages WHERE status IN ('QUEUED_OFFLINE', 'SENDING') ORDER BY timestamp ASC"
         val pendingMessages = mutableListOf<MessageRecord>()
         db.rawQuery(query, null).use { cursor ->
+            val confCol = cursor.getColumnIndex("is_confidential")
             while (cursor.moveToNext()) {
                 pendingMessages.add(
                     MessageRecord(
@@ -5474,7 +5894,8 @@ class MessageRepository(
                         timestamp = cursor.getLong(cursor.getColumnIndexOrThrow("timestamp")),
                         status = cursor.getString(cursor.getColumnIndexOrThrow("status")),
                         isOutgoing = cursor.getInt(cursor.getColumnIndexOrThrow("is_outgoing")) == 1,
-                        sequenceNumber = cursor.getLong(cursor.getColumnIndexOrThrow("sequence_number"))
+                        sequenceNumber = cursor.getLong(cursor.getColumnIndexOrThrow("sequence_number")),
+                        isConfidential = confCol >= 0 && !cursor.isNull(confCol) && cursor.getInt(confCol) == 1
                     )
                 )
             }
@@ -5482,7 +5903,13 @@ class MessageRepository(
 
         var flushedCount = 0
         for (pending in pendingMessages) {
-            val res = sendMessage(context, pending.conversationId, pending.recipientAccountId, pending.content)
+            val res = sendMessage(
+                context = context,
+                conversationId = pending.conversationId,
+                peerAccountId = pending.recipientAccountId,
+                text = pending.content,
+                forceConfidential = pending.isConfidential
+            )
             if (res.isSuccess) {
                 messageDao.updateStatus(pending.messageId, "SENT")
                 flushedCount++
@@ -6086,14 +6513,13 @@ class MessageRepository(
         if (senderCertificate.isNotEmpty()) {
             val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
             val trustedEd25519 = PeerIdentityTrustDao(db).getPeerTrust(signerId)?.identityKeyPublic
-            val cachedJwks = SealedSenderCertificateManager.refreshCachedJwksIfNeeded(context)
-            if (trustedEd25519 != null && trustedEd25519.size == 32 && cachedJwks != null) {
-                val verifiedCert = SealedSenderCertificateManager.verifyCertificateToken(
+            if (trustedEd25519 != null && trustedEd25519.size == 32) {
+                SealedSenderCertificateManager.verifyMandatoryHandshakeSenderCertificate(
                     context = context,
-                    tokenBytes = senderCertificate,
+                    outerSenderCertificate = senderCertificate,
+                    innerSenderCertificate = ByteArray(0),
                     expectedSenderAccountId = signerId,
-                    expectedSenderIdentityKeyPublic = trustedEd25519,
-                    jwks = cachedJwks
+                    expectedSenderIdentityKeyPublic = trustedEd25519
                 ) ?: return
             }
         }

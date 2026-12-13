@@ -5,6 +5,7 @@ import app.platform.client.core.crypto.pqc.Curve25519Engine
 import app.platform.client.core.crypto.pqc.MlDsaEngine
 import app.platform.client.core.crypto.pqc.MlKemEngine
 import app.platform.client.core.crypto.prekey.PrekeyBundleGenerator
+import app.platform.client.core.crypto.ratchet.SealedSenderCertificateManager
 import app.platform.client.core.database.dao.IdentityKeyDao
 import app.platform.client.core.database.dao.PrekeyDao
 import app.platform.client.core.database.dao.PrekeyRecord
@@ -370,6 +371,7 @@ class PrekeyRepository(
 
             val prekeyDao = PrekeyDao(db)
             val deviceId = sessionManager.getDeviceId()
+            runCatching { SealedSenderCertificateManager.refreshCachedJwksIfNeeded(context) }
             var actionTaken = false
             var encounteredDeferredError = false
             val lowWaterThreshold = 25L

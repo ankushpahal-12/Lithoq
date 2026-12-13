@@ -32,8 +32,10 @@ fun ThreeDotOverflowMenu(
     onClearChatClick: () -> Unit = {},
     isGroup: Boolean = false,
     isMuted: Boolean = false,
+    isConfidential: Boolean = false,
     isBlocked: Boolean = false,
     peerDisplayName: String = "",
+    onConfidentialClick: () -> Unit = {},
     onBlockToggleClick: () -> Unit = {},
     primaryTeal: Color = Color(0xFF1E758C),
     cardWhite: Color = Color(0xFFFFFFFF),
@@ -171,6 +173,29 @@ fun ThreeDotOverflowMenu(
                     onClick = {
                         onDismissRequest()
                         onMuteClick()
+                    }
+                )
+
+                // 6. Confidential chat
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            text = if (isConfidential) "Confidential chat • On" else "Confidential chat",
+                            fontSize = 14.sp,
+                            color = if (isConfidential) primaryTeal else textPrimary
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Default.Lock,
+                            contentDescription = "Confidential chat",
+                            tint = if (isConfidential) primaryTeal else textSecondary,
+                            modifier = Modifier.size(19.dp)
+                        )
+                    },
+                    onClick = {
+                        onDismissRequest()
+                        onConfidentialClick()
                     }
                 )
 

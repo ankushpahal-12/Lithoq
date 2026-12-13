@@ -93,6 +93,8 @@ fun MediaLightBoxViewer(
     onDownloadMedia: (ChatMessage) -> Unit = {},
     onCancelTransfer: (String) -> Unit = {},
     onResumeTransfer: (String) -> Unit = {},
+    isConfidentialChat: Boolean = false,
+    viewerWatermarkLabel: String = "",
     primaryTeal: Color = Color(0xFF1E758C)
 ) {
     AnimatedVisibility(
@@ -156,6 +158,8 @@ fun MediaLightBoxViewer(
             !viewOnceLocalFilePath.isNullOrBlank() ||
                 SovereignChunkCrypto.isViewOnceDescriptor(currentMessage.text)
         }
+        val isConfidentialItem = isConfidentialChat || currentMessage.isConfidential
+        val hideExportControls = isViewOnce || isConfidentialItem
         val isFlattenedPdf = parsed?.envelope?.fp == true
         val isPdf = SovereignFileSanitizer.isPdfMimeOrExtension(mimeType, wireFileName.ifBlank { fileName })
         val isAudio = mimeType.startsWith("audio/", ignoreCase = true)
@@ -172,7 +176,25 @@ fun MediaLightBoxViewer(
         val envDurMs = parsed?.envelope?.dur ?: 0L
         val sizeLabel = SovereignFileSanitizer.formatCompactFileSize(parsed?.envelope?.sz ?: 0L)
         val durationLabel = SovereignFileSanitizer.formatMediaDuration(envDurMs)
-        val isExternalDisplayBlocked = isViewOnce && DisplayPrivacyShield.isExternalOrVirtualDisplayActive(context)
+        val guardDisplayCapture = isViewOnce || isConfidentialItem
+        var isExternalDisplayActive by remember(context, guardDisplayCapture) {
+            mutableStateOf(
+                guardDisplayCapture &&
+                    DisplayPrivacyShield.isExternalOrVirtualDisplayActive(context)
+            )
+        }
+        DisposableEffect(context, guardDisplayCapture) {
+            if (!guardDisplayCapture) {
+                isExternalDisplayActive = false
+                onDispose {}
+            } else {
+                val unregister = DisplayPrivacyShield.registerExternalDisplayListener(context) { active ->
+                    isExternalDisplayActive = active
+                }
+                onDispose { unregister() }
+            }
+        }
+        val isExternalDisplayBlocked = guardDisplayCapture && isExternalDisplayActive
 
         val localFile = remember(ticketId, wireFileName, downloadingTicketIds, viewOnceLocalFilePath, isViewOnce) {
             if (isViewOnce) {
@@ -527,7 +549,7 @@ fun MediaLightBoxViewer(
                                 onEndedOrStopped = { isPlayingVideo = false },
                                 onPlaybackError = {
                                     isPlayingVideo = false
-                                    if (!isViewOnce) {
+                                    if (!hideExportControls) {
                                         onSaveToDownloads(currentMessage)
                                     }
                                 }
@@ -758,7 +780,7 @@ fun MediaLightBoxViewer(
                                     )
                                 }
                             }
-                            isPdf && isDownloaded && pdfRenderError && !isViewOnce -> {
+                            isPdf && isDownloaded && pdfRenderError && !hideExportControls -> {
                                 Button(
                                     onClick = { onOpenExternalDocument(currentMessage) },
                                     shape = RoundedCornerShape(24.dp),
@@ -878,6 +900,7 @@ fun MediaLightBoxViewer(
                             } else {
                                 listOfNotNull(
                                     fileName.takeIf { it.isNotBlank() },
+                                    if (isConfidentialItem) "Confidential" else null,
                                     if (isPdf && isFlattenedPdf) "Flattened PDF" else if (isPdf) "Protected preview" else null,
                                     currentMessage.timestamp.takeIf { it.isNotBlank() }
                                 ).joinToString(" • ")
@@ -913,7 +936,7 @@ fun MediaLightBoxViewer(
                         }
 
                         if (!isViewOnce) {
-                            // Star Action
+                            // Star Action (remains allowed inside Confidential chats)
                             IconButton(onClick = { onToggleStar(currentMessage) }) {
                                 Icon(
                                     imageVector = if (currentMessage.isStarred) Icons.Default.Star else Icons.Default.StarBorder,
@@ -922,34 +945,55 @@ fun MediaLightBoxViewer(
                                 )
                             }
 
-                            // Forward Action
-                            IconButton(onClick = { onForward(currentMessage) }) {
-                                Icon(
-                                    imageVector = Icons.Default.Forward,
-                                    contentDescription = "Forward",
-                                    tint = Color.White
-                                )
-                            }
-
-                            // Open External / Save Action (hidden strictly for View-Once)
-                            if (isPdf && isDownloaded) {
-                                IconButton(onClick = { onOpenExternalDocument(currentMessage) }) {
+                            if (!isConfidentialItem) {
+                                // Forward Action
+                                IconButton(onClick = { onForward(currentMessage) }) {
                                     Icon(
-                                        imageVector = Icons.Default.OpenInNew,
-                                        contentDescription = "Open with external app",
+                                        imageVector = Icons.Default.Forward,
+                                        contentDescription = "Forward",
                                         tint = Color.White
                                     )
                                 }
-                            } else {
-                                IconButton(onClick = { onSaveToDownloads(currentMessage) }) {
-                                    Icon(
-                                        imageVector = Icons.Default.Download,
-                                        contentDescription = "Open or Save",
-                                        tint = Color.White
-                                    )
+
+                                // Open External / Save Action (hidden strictly for View-Once & Confidential media)
+                                if (isPdf && isDownloaded) {
+                                    IconButton(onClick = { onOpenExternalDocument(currentMessage) }) {
+                                        Icon(
+                                            imageVector = Icons.Default.OpenInNew,
+                                            contentDescription = "Open with external app",
+                                            tint = Color.White
+                                        )
+                                    }
+                                } else {
+                                    IconButton(onClick = { onSaveToDownloads(currentMessage) }) {
+                                        Icon(
+                                            imageVector = Icons.Default.Download,
+                                            contentDescription = "Open or Save",
+                                            tint = Color.White
+                                        )
+                                    }
                                 }
                             }
                         }
+                    }
+                }
+
+                if (isConfidentialItem && viewerWatermarkLabel.isNotBlank() && !isExternalDisplayBlocked) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .statusBarsPadding()
+                            .padding(top = 64.dp, end = 16.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color.Black.copy(alpha = 0.24f))
+                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = viewerWatermarkLabel,
+                            color = Color.White.copy(alpha = 0.42f),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium
+                        )
                     }
                 }
 

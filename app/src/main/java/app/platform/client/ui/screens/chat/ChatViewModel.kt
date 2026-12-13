@@ -30,6 +30,7 @@ import app.platform.client.core.notifications.BlockedGroupPolicyManager
 import app.platform.client.core.notifications.ChatNotificationSettingsManager
 import app.platform.client.core.notifications.PushNotificationCoordinator
 import app.platform.client.core.security.antiforensic.SecureZeroizer
+import app.platform.client.core.security.privacy.ConfidentialChatPolicy
 import app.platform.client.core.security.privacy.DisplayPrivacyShield
 import app.platform.client.core.security.privacy.SenderFileAliasStore
 import app.platform.client.core.security.privacy.SovereignFileSanitizer
@@ -75,6 +76,7 @@ class ChatViewModel(
     private val demoThreads = mutableMapOf<String, List<ChatMessage>>()
     private val demoBlockedPeers = mutableSetOf<String>()
     private val demoDisappearingTimers = mutableMapOf<String, Long>()
+    private val demoConfidentialChats = mutableMapOf<String, Boolean>()
     private val demoGroupPolicies = mutableMapOf<String, GroupPolicyRecord>()
     private var demoAudioJob: Job? = null
     private var policyObserverJob: Job? = null
@@ -110,6 +112,7 @@ class ChatViewModel(
         val waveformB64Url: String = "",
         val viewOnce: Boolean = false,
         val strictFlattenPdf: Boolean = false,
+        val isConfidential: Boolean = false,
         val checkpoint: MessageRepository.UploadResumeCheckpoint = MessageRepository.UploadResumeCheckpoint()
     )
 
@@ -248,6 +251,8 @@ class ChatViewModel(
                 isContactInfoOpen = false,
                 isBlocked = demoBlockedPeers.contains(chat.id) || chat.isBlocked,
                 disappearingSeconds = demoDisappearingTimers[chat.id] ?: chat.disappearingSeconds,
+                isConfidential = demoConfidentialChats[chat.id] ?: chat.isConfidential,
+                isConfidentialInfoOpen = false,
                 isMuted = if (context != null) ChatNotificationSettingsManager.isChatMutedNow(context, chat.id) || chat.isMuted else chat.isMuted,
                 isDisappearingModalOpen = false,
                 isMediaLightboxOpen = false,
@@ -330,6 +335,7 @@ class ChatViewModel(
                     val isBlocked = messageRepository.isUserBlocked(context, resolvedPeerId)
                     val blockedIdentifiers = messageRepository.getBlockedIdentifiersSet(context)
                     val disappearingTimer = messageRepository.getDisappearingTimer(context, resolvedConvId)
+                    val isConfidential = messageRepository.getConfidentialMode(context, resolvedConvId)
                     val persistedMessages = messageRepository.getMessages(context, resolvedConvId)
                     val pinned = messageRepository.getPinnedMessage(context, resolvedConvId)
                     val mediaMessages = messageRepository.getMediaMessages(context, resolvedConvId)
@@ -342,6 +348,7 @@ class ChatViewModel(
                             blockedGroupIdentifiers = blockedIdentifiers,
                             blockedGroupMode = BlockedGroupPolicyManager.getMode(context),
                             disappearingSeconds = disappearingTimer,
+                            isConfidential = isConfidential,
                             conversationMediaMessages = mediaMessages,
                             focusedMessageId = it.focusedMessageId ?: initialFocusedMessageId?.takeIf { id -> id.isNotBlank() }
                         ) 
@@ -354,7 +361,19 @@ class ChatViewModel(
                         conversationId = resolvedConvId
                     )
                     if (inbound.isNotEmpty()) {
-                        _uiState.update { it.copy(messages = it.messages + inbound) }
+                        val updatedConf = messageRepository.getConfidentialMode(context, resolvedConvId)
+                        val updatedGroupPolicies = if (chat.isGroup) {
+                            messageRepository.getGroupPolicies(context, resolvedConvId)
+                        } else {
+                            null
+                        }
+                        _uiState.update { state ->
+                            state.copy(
+                                messages = state.messages + inbound,
+                                isConfidential = updatedConf,
+                                groupPolicies = updatedGroupPolicies ?: state.groupPolicies
+                            )
+                        }
                     }
 
                     // Surface persisted key-change warnings, ML-DSA-44 continuity notices, and KT gossip alerts
@@ -389,9 +408,11 @@ class ChatViewModel(
                         val persistedGroup = GroupDao(db).getGroup(chat.id)
                         val hideNow = DuressSecurityManager.isDuressModeActive(context)
                         _uiState.update { state ->
+                            val effectiveConf = persistedPolicies.isConfidential || state.isConfidential
                             state.copy(
                                 groupMembers = if (persistedMembers.isNotEmpty()) persistedMembers else state.groupMembers,
-                                groupPolicies = persistedPolicies,
+                                groupPolicies = persistedPolicies.copy(isConfidential = effectiveConf),
+                                isConfidential = effectiveConf,
                                 peerAvatarUrl = if (hideNow) null else persistedGroup?.groupAvatarUri ?: state.peerAvatarUrl
                             )
                         }
@@ -481,6 +502,25 @@ class ChatViewModel(
                                             }
                                         }
                                     }
+                                    if (
+                                        (incomingMsg.messageType == "SYSTEM" &&
+                                            incomingMsg.text.contains("Confidential chat", ignoreCase = true)) ||
+                                        (incomingMsg.isConfidential && !_uiState.value.isConfidential)
+                                    ) {
+                                        val syncedConf = messageRepository.getConfidentialMode(context, chat.id)
+                                        val syncedPolicies = if (chat.isGroup) {
+                                            messageRepository.getGroupPolicies(context, chat.id)
+                                        } else {
+                                            null
+                                        }
+                                        _uiState.update { cur ->
+                                            cur.copy(
+                                                isConfidential = syncedConf,
+                                                groupPolicies = syncedPolicies?.copy(isConfidential = syncedConf)
+                                                    ?: cur.groupPolicies
+                                            )
+                                        }
+                                    }
                                 }
                                 state.copy(messages = state.messages + incomingMsg)
                             } else {
@@ -525,7 +565,8 @@ class ChatViewModel(
             replyToId = replyTo?.id,
             replyToText = replyTo?.text,
             replyToSender = replyTo?.senderName,
-            expiresAt = expiresAt
+            expiresAt = expiresAt,
+            isConfidential = _uiState.value.isConfidential
         )
 
         // Instantly update UI for zero latency feeling and clear reply bar
@@ -645,8 +686,19 @@ class ChatViewModel(
     }
 
     fun startForward(message: ChatMessage, context: Context? = null) {
-        if (SovereignChunkCrypto.isViewOnceDescriptor(message.text)) {
+        if (SovereignChunkCrypto.isViewOnceDescriptor(message.text) ||
+            ConfidentialChatPolicy.isProtected(_uiState.value.isConfidential, message.isConfidential)
+        ) {
             closeMessageActions()
+            if (context != null &&
+                ConfidentialChatPolicy.isProtected(_uiState.value.isConfidential, message.isConfidential)
+            ) {
+                Toast.makeText(
+                    context,
+                    "Confidential chat: forwarding is off.",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
             return
         }
         _uiState.update {
@@ -679,7 +731,11 @@ class ChatViewModel(
 
     fun forwardMessageToChats(context: Context, targetChatIds: List<String>, message: ChatMessage) {
         cancelForward()
-        if (SovereignChunkCrypto.isViewOnceDescriptor(message.text)) return
+        if (SovereignChunkCrypto.isViewOnceDescriptor(message.text) ||
+            ConfidentialChatPolicy.isProtected(_uiState.value.isConfidential, message.isConfidential)
+        ) {
+            return
+        }
         val forwardedContent = SovereignChunkCrypto.anonymizeMediaDescriptor(message.text)
         if (isUiTestMode(context)) {
             val now = System.currentTimeMillis()
@@ -1014,6 +1070,7 @@ class ChatViewModel(
                     waveformB64Url = session.waveformB64Url,
                     viewOnce = session.viewOnce,
                     strictFlattenPdf = session.strictFlattenPdf,
+                    forceConfidential = session.isConfidential,
                     checkpoint = session.checkpoint,
                     onProgress = { progress -> updateTransferProgress(progress) }
                 )
@@ -1108,6 +1165,7 @@ class ChatViewModel(
         val peerId = currentChat?.id ?: _uiState.value.peerId
         if (peerId.isBlank()) return
         val useViewOnce = _uiState.value.isViewOnceUploadEnabled
+        val useConfidential = _uiState.value.isConfidential
         val useStrictPdf = _uiState.value.isStrictFlattenPdfEnabled &&
             SovereignFileSanitizer.isPdfMimeOrExtension(mimeType, fileName)
         setAttachmentSheetVisible(false)
@@ -1128,7 +1186,8 @@ class ChatViewModel(
             status = "SENDING",
             isDelivered = false,
             isRead = false,
-            isEncrypted = true
+            isEncrypted = true,
+            isConfidential = _uiState.value.isConfidential
         )
 
         _uiState.update {
@@ -1187,7 +1246,8 @@ class ChatViewModel(
                                 fileName = fileName,
                                 durationMs = if (useViewOnce) 0L else san.durationMs,
                                 waveformB64Url = if (useViewOnce) "" else san.waveformB64Url,
-                                viewOnce = useViewOnce
+                                viewOnce = useViewOnce,
+                                isConfidential = useConfidential
                             )
                         }
                         ChatFileHelper.isRasterImageMime(mimeType) -> {
@@ -1203,7 +1263,8 @@ class ChatViewModel(
                                 mimeType = san.outputMimeType,
                                 fileName = fileName,
                                 blurredThumbB64Url = if (useViewOnce) "" else san.blurredThumbB64Url,
-                                viewOnce = useViewOnce
+                                viewOnce = useViewOnce,
+                                isConfidential = useConfidential
                             )
                         }
                         useStrictPdf -> {
@@ -1223,7 +1284,8 @@ class ChatViewModel(
                                 mimeType = "application/pdf",
                                 fileName = fileName,
                                 viewOnce = useViewOnce,
-                                strictFlattenPdf = true
+                                strictFlattenPdf = true,
+                                isConfidential = useConfidential
                             )
                         }
                         else -> {
@@ -1238,7 +1300,8 @@ class ChatViewModel(
                                 totalPlainBytes = plainLen,
                                 mimeType = mimeType,
                                 fileName = fileName,
-                                viewOnce = useViewOnce
+                                viewOnce = useViewOnce,
+                                isConfidential = useConfidential
                             )
                         }
                     }
@@ -1372,6 +1435,7 @@ class ChatViewModel(
         if (!checkCanSendAttachment(firstValid.fileName, firstValid.mimeType)) return
 
         val useViewOnce = state.isViewOnceUploadEnabled
+        val useConfidential = state.isConfidential
         val baseFlattenPdf = state.isStrictFlattenPdfEnabled
         _uiState.update {
             it.copy(
@@ -1396,7 +1460,8 @@ class ChatViewModel(
                 status = "SENDING",
                 isDelivered = false,
                 isRead = false,
-                isEncrypted = true
+                isEncrypted = true,
+                isConfidential = _uiState.value.isConfidential
             )
             val initProgress = MediaTransferProgress(
                 transferKey = tempId,
@@ -1451,7 +1516,8 @@ class ChatViewModel(
                                 mimeType = item.mimeType,
                                 fileName = item.fileName,
                                 useViewOnce = useViewOnce,
-                                useStrictPdf = useStrictPdf
+                                useStrictPdf = useStrictPdf,
+                                useConfidential = useConfidential
                             )
                         }
                     }
@@ -1483,7 +1549,8 @@ class ChatViewModel(
         mimeType: String,
         fileName: String,
         useViewOnce: Boolean,
-        useStrictPdf: Boolean
+        useStrictPdf: Boolean,
+        useConfidential: Boolean = false
     ): StagedUploadSession {
         val uriBytesSize = ChatFileHelper.queryUriByteSize(context, uri)
         if (uriBytesSize > SovereignChunkCrypto.MAX_FILE_BYTES) {
@@ -1509,7 +1576,8 @@ class ChatViewModel(
                 mimeType = sanitized.outputMimeType,
                 fileName = fileName,
                 blurredThumbB64Url = if (useViewOnce) "" else sanitized.blurredThumbB64Url,
-                viewOnce = useViewOnce
+                viewOnce = useViewOnce,
+                isConfidential = useConfidential
             )
         } else if (ChatFileHelper.isAudioMime(mimeType) && uriBytesSize <= SovereignChunkCrypto.MAX_FILE_BYTES) {
             val rawBytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
@@ -1536,7 +1604,8 @@ class ChatViewModel(
                 fileName = fileName,
                 durationMs = if (useViewOnce) 0L else sanitizedAudio.durationMs,
                 waveformB64Url = if (useViewOnce) "" else sanitizedAudio.waveformB64Url,
-                viewOnce = useViewOnce
+                viewOnce = useViewOnce,
+                isConfidential = useConfidential
             )
         } else {
             val payload = ChatFileHelper.prepareSanitizedContainerUpload(
@@ -1560,7 +1629,8 @@ class ChatViewModel(
                 blurredThumbB64Url = if (useViewOnce) "" else payload.blurredThumbB64Url,
                 durationMs = if (useViewOnce) 0L else payload.durationMs,
                 viewOnce = useViewOnce,
-                strictFlattenPdf = useStrictPdf
+                strictFlattenPdf = useStrictPdf,
+                isConfidential = useConfidential
             )
         }
     }
@@ -1578,6 +1648,7 @@ class ChatViewModel(
         val peerId = currentChat?.id ?: _uiState.value.peerId
         if (peerId.isBlank()) return
         val useViewOnce = _uiState.value.isViewOnceUploadEnabled
+        val useConfidential = _uiState.value.isConfidential
         val useStrictPdf = _uiState.value.isStrictFlattenPdfEnabled &&
             SovereignFileSanitizer.isPdfMimeOrExtension(mimeType, fileName)
         setAttachmentSheetVisible(false)
@@ -1614,7 +1685,8 @@ class ChatViewModel(
             status = "SENDING",
             isDelivered = false,
             isRead = false,
-            isEncrypted = true
+            isEncrypted = true,
+            isConfidential = _uiState.value.isConfidential
         )
 
         _uiState.update {
@@ -1660,7 +1732,8 @@ class ChatViewModel(
                         mimeType = mimeType,
                         fileName = fileName,
                         useViewOnce = useViewOnce,
-                        useStrictPdf = useStrictPdf
+                        useStrictPdf = useStrictPdf,
+                        useConfidential = useConfidential
                     )
                 }
                 resumableUploads[tempId] = prepared
@@ -1684,6 +1757,24 @@ class ChatViewModel(
 
     fun downloadMediaToCacheOnly(context: Context, rawDescriptor: String) {
         downloadAndOpenMedia(context, rawDescriptor) { _, _ -> }
+    }
+
+    fun saveOrOpenMediaIfAllowed(
+        context: Context,
+        rawDescriptor: String,
+        onOpenFile: (File, String) -> Unit
+    ) {
+        if (SovereignChunkCrypto.isViewOnceDescriptor(rawDescriptor) ||
+            isDescriptorProtectedByConfidential(rawDescriptor)
+        ) {
+            Toast.makeText(
+                context,
+                "Confidential chat: saving or opening files externally is off.",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+        downloadAndOpenMedia(context, rawDescriptor, onOpenFile)
     }
 
     /**
@@ -1859,6 +1950,23 @@ class ChatViewModel(
         displayFileName: String = file.name,
         blobId: String = file.parentFile?.name.orEmpty()
     ) {
+        val cleanBlob = blobId.ifBlank { "media" }
+        val state = _uiState.value
+        val isProtectedBlob = state.isConfidential ||
+            state.messages.any {
+                it.isConfidential && SovereignChunkCrypto.decodeDescriptor(it.text)?.blobId == cleanBlob
+            } ||
+            state.conversationMediaMessages.any {
+                it.isConfidential && SovereignChunkCrypto.decodeDescriptor(it.text)?.blobId == cleanBlob
+            }
+        if (isProtectedBlob) {
+            Toast.makeText(
+                context,
+                "Confidential chat: saving or opening files externally is off.",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
         viewModelScope.launch {
             val exportFile = try {
                 withContext(Dispatchers.IO) {
@@ -2070,6 +2178,14 @@ class ChatViewModel(
                 }
                 downloadMediaToCacheOnly(context, rawDescriptor)
             } else {
+                if (isDescriptorProtectedByConfidential(rawDescriptor)) {
+                    Toast.makeText(
+                        context,
+                        "Confidential chat: saving or opening files externally is off.",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    return
+                }
                 val displayName = ChatFileHelper.resolveDisplayNames(context, rawDescriptor, isFromMe = false).primaryName
                 downloadAndOpenMedia(context, rawDescriptor) { file, mime ->
                     showFileOpenErrorIfNeeded(context, file, mime, displayName)
@@ -2082,6 +2198,14 @@ class ChatViewModel(
             openMediaLightboxByDescriptor(rawDescriptor)
             downloadMediaToCacheOnly(context, rawDescriptor)
         } else {
+            if (isDescriptorProtectedByConfidential(rawDescriptor)) {
+                Toast.makeText(
+                    context,
+                    "Confidential chat: saving or opening files externally is off.",
+                    Toast.LENGTH_SHORT
+                ).show()
+                return
+            }
             val displayName = ChatFileHelper.resolveDisplayNames(context, rawDescriptor, isFromMe = false).primaryName
             downloadAndOpenMedia(context, rawDescriptor) { file, mime ->
                 showFileOpenErrorIfNeeded(context, file, mime, displayName)
@@ -2309,8 +2433,12 @@ class ChatViewModel(
 
     fun updateGroupPolicies(newPolicies: GroupPolicyRecord, context: Context? = null) {
         val groupId = _uiState.value.peerId
+        val previousConfidential = _uiState.value.isConfidential
         if (groupId.isNotBlank()) demoGroupPolicies[groupId] = newPolicies
         _uiState.update { it.copy(groupPolicies = newPolicies) }
+        if (context != null && newPolicies.isConfidential != previousConfidential) {
+            setConfidentialMode(context, newPolicies.isConfidential)
+        }
         if (context != null && groupId.isNotBlank() && !isUiTestMode(context)) {
             viewModelScope.launch {
                 try {
@@ -2791,6 +2919,112 @@ class ChatViewModel(
         _uiState.update { it.copy(isContactInfoOpen = visible) }
     }
 
+    fun setConfidentialInfoVisible(visible: Boolean) {
+        _uiState.update { it.copy(isConfidentialInfoOpen = visible) }
+    }
+
+    fun copyMessageIfAllowed(context: Context, message: ChatMessage) {
+        if (SovereignChunkCrypto.isViewOnceDescriptor(message.text)) {
+            closeMessageActions()
+            return
+        }
+        if (ConfidentialChatPolicy.isProtected(_uiState.value.isConfidential, message.isConfidential)) {
+            closeMessageActions()
+            Toast.makeText(
+                context,
+                "Confidential chat: copying messages is off.",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+        app.platform.client.ui.screens.chat.settings.MessageFunctions.copyMessageText(context, message.text)
+    }
+
+    private fun isDescriptorProtectedByConfidential(rawDescriptor: String): Boolean {
+        val state = _uiState.value
+        if (state.isConfidential) return true
+        return state.messages.any { it.text == rawDescriptor && it.isConfidential } ||
+            state.conversationMediaMessages.any { it.text == rawDescriptor && it.isConfidential } ||
+            state.starredMessages.any { it.text == rawDescriptor && it.isConfidential }
+    }
+
+    fun setConfidentialMode(context: Context, enabled: Boolean) {
+        val stateSnapshot = _uiState.value
+        val peerId = currentChat?.id ?: stateSnapshot.peerId
+        if (peerId.isBlank()) return
+        if (stateSnapshot.isGroup) {
+            val myAccountId = SessionManager.getInstance(context).getAccountId().orEmpty()
+            val myMember = stateSnapshot.groupMembers.firstOrNull {
+                (myAccountId.isNotBlank() && it.id == myAccountId) || it.id == "self"
+            }
+            val isGroupAdmin = myMember == null ||
+                myMember.role == GroupRole.OWNER ||
+                myMember.role == GroupRole.ADMIN
+            if (!isGroupAdmin) {
+                Toast.makeText(
+                    context,
+                    "Only group admins can change Confidential chat.",
+                    Toast.LENGTH_SHORT
+                ).show()
+                return
+            }
+        }
+        if (stateSnapshot.isConfidential == enabled) return
+
+        val now = System.currentTimeMillis()
+        val timeLabel = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date(now))
+        val noticeMsg = ChatMessage(
+            id = "conf_sys_${UUID.randomUUID()}",
+            text = ConfidentialChatPolicy.formatSystemNotice(isEnabled = enabled, isFromSelf = true),
+            senderName = "System",
+            isFromMe = false,
+            timestamp = timeLabel,
+            timestampMillis = now,
+            isEncrypted = true,
+            messageType = "SYSTEM"
+        )
+
+        currentChat = currentChat?.copy(isConfidential = enabled)
+        _uiState.update { state ->
+            val updatedMessages = if (isUiTestMode(context)) state.messages + noticeMsg else state.messages
+            state.copy(
+                isConfidential = enabled,
+                groupPolicies = if (state.isGroup) state.groupPolicies.copy(isConfidential = enabled) else state.groupPolicies,
+                messages = updatedMessages
+            )
+        }
+
+        if (isUiTestMode(context)) {
+            demoConfidentialChats[peerId] = enabled
+            demoThreads[peerId] = _uiState.value.messages
+            return
+        }
+
+        viewModelScope.launch {
+            try {
+                messageRepository.updateConfidentialMode(context, peerId, enabled)
+                val refreshed = messageRepository.getMessages(context, peerId)
+                _uiState.update { state ->
+                    val hasPersistedNotice = refreshed.any {
+                        it.messageType == "SYSTEM" &&
+                            it.text.contains("Confidential chat", ignoreCase = true) &&
+                            kotlin.math.abs(it.timestampMillis - now) < 15_000L
+                    }
+                    val finalMessages = when {
+                        refreshed.isEmpty() -> state.messages + noticeMsg
+                        hasPersistedNotice -> refreshed
+                        else -> refreshed + noticeMsg
+                    }
+                    state.copy(messages = finalMessages)
+                }
+            } catch (_: Exception) {
+                _uiState.update { state ->
+                    state.copy(messages = state.messages + noticeMsg)
+                }
+            }
+        }
+    }
+
     fun toggleBlockUser(context: Context) {
         val peerId = currentChat?.id ?: _uiState.value.peerId
         if (peerId.isBlank()) return
@@ -3124,7 +3358,8 @@ class ChatViewModel(
                 status = "SENDING",
                 isDelivered = false,
                 isRead = false,
-                isEncrypted = true
+                isEncrypted = true,
+                isConfidential = _uiState.value.isConfidential
             )
             _uiState.update { it.copy(messages = it.messages + optimisticMessage) }
 
@@ -3153,7 +3388,8 @@ class ChatViewModel(
                     mimeType = recorded.mimeType,
                     fileName = voiceFileName,
                     durationMs = recorded.durationMs,
-                    waveformB64Url = recorded.waveformB64Url
+                    waveformB64Url = recorded.waveformB64Url,
+                    isConfidential = optimisticMessage.isConfidential
                 )
                 resumableUploads[tempId] = session
                 launchUploadSession(context, session)

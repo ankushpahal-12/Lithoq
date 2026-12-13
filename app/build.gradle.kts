@@ -195,10 +195,11 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.6.3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.0")
 
-    // --- 5. Hardware KeyStore, Play Integrity & Biometric Defense ---
+    // --- 5. Hardware KeyStore, Play Integrity, Biometric & Google Drive AppData Auth ---
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
     implementation("androidx.biometric:biometric:1.2.0-alpha05")
     implementation("com.google.android.play:integrity:1.4.0")
+    implementation("com.google.android.gms:play-services-auth:21.5.1")
 
     // --- 6. Firebase Cloud Messaging (OS-Killed High-Priority Silent Wakeups) ---
     implementation(platform("com.google.firebase:firebase-bom:33.10.0"))
@@ -209,6 +210,7 @@ dependencies {
 
     // --- Testing ---
     testImplementation(libs.junit)
+    testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)
     androidTestImplementation(libs.androidx.espresso.core)

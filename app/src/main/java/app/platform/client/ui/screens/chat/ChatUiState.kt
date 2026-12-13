@@ -33,7 +33,8 @@ data class ChatMessage(
     val expiresAt: Long = 0L,
     val senderAccountId: String = "",
     val senderUsername: String = "",
-    val isReplyTargetBlocked: Boolean = false
+    val isReplyTargetBlocked: Boolean = false,
+    val isConfidential: Boolean = false
 )
 
 @Immutable
@@ -63,7 +64,8 @@ data class ChatItem(
     val safetyNumber: String = "",
     val groupMembers: List<GroupMemberItem> = emptyList(),
     val isBlocked: Boolean = false,
-    val disappearingSeconds: Long = 0L
+    val disappearingSeconds: Long = 0L,
+    val isConfidential: Boolean = false
 )
 
 @Immutable
@@ -112,6 +114,8 @@ data class ChatUiState(
     val isContactInfoOpen: Boolean = false,
     val isBlocked: Boolean = false,
     val disappearingSeconds: Long = 0L,
+    val isConfidential: Boolean = false,
+    val isConfidentialInfoOpen: Boolean = false,
     val isMuted: Boolean = false,
     val isDisappearingModalOpen: Boolean = false,
     val isMediaLightboxOpen: Boolean = false,

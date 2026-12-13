@@ -8,6 +8,7 @@ import android.security.keystore.KeyProperties
 import android.security.keystore.StrongBoxUnavailableException
 import app.platform.client.core.security.storage.FailClosedEncryptedPrefs
 import app.platform.client.core.crypto.pin.Argon2idPinHasher
+import app.platform.client.core.crypto.pqc.MlKemEngine
 import app.platform.client.core.crypto.ratchet.PqTreeKemEngine
 import app.platform.client.core.security.antiforensic.SecureZeroizer
 import java.io.File
@@ -40,20 +41,39 @@ object HardwareSplitShareCustodyManager {
     private const val ANDROID_KEYSTORE = "AndroidKeyStore"
     private const val CUSTODY_ENCLAVE_KEY_ALIAS = "lithoq_custody_enclave_share_v1"
     private const val ENCLAVE_SHARE_FILE = ".lithoq_custody_share1.enc"
+    private const val PQ_ENCLAVE_KEY_ALIAS = "lithoq_custody_pq_backup_v3"
+    private const val PQ_ENCLAVE_PRIV_FILE = ".lithoq_custody_pq_priv_v3.enc"
     private const val PREFS_FILE = "lithoq_custody_split_shares"
     private const val KEY_SHARE_B_B64 = "custody_share_b_b64"
     private const val KEY_WRAPPED_CHAT_KEY_B64 = "wrapped_chat_key_b64"
     private const val KEY_CHAT_SALT_B64 = "chat_salt_b64"
     private const val KEY_ARMED_ACCOUNT_ID = "armed_account_id"
+    private const val KEY_PQ_PUB_B64 = "pq_backup_pub_b64"
+    private const val KEY_PQ_KEM_CIPHERTEXT_B64 = "pq_kem_ciphertext_b64"
+    private const val KEY_PQ_ARMED_ACCOUNT_ID = "pq_armed_account_id"
+    private const val KEY_COMMITTED_VERSION_ACCOUNT_ID = "committed_version_account_id"
+    private const val KEY_LAST_COMMITTED_BACKUP_VERSION = "last_committed_backup_version"
 
     private const val KEY_SIZE = 32
     private const val GCM_IV_LEN = 12
     private const val GCM_TAG_BITS = 128
+    private const val OPRF_KDF_INFO = "LITHOQ-CHAT-BACKUP-OPRF-V2"
+    private const val PQ_KDF_INFO = "LITHOQ-CHAT-BACKUP-PQ-V3"
+    private const val PQ_WRAP_AAD_PREFIX = "LITHOQ-PQ-WRAP-V3:"
+
+    class PqBackupIdentityRequiredException(message: String) : IllegalStateException(message)
 
     data class ArmedCustodyEnvelope(
         val chatBackupKey: ByteArray,
         val wrappedChatKeyBase64: String,
-        val chatSaltBase64: String
+        val chatSaltBase64: String,
+        val kemCiphertextBase64: String? = null
+    )
+
+    internal data class WrappedKeyBundle(
+        val wrappedChatKeyBase64: String,
+        val chatSaltBase64: String,
+        val kemCiphertextBase64: String?
     )
 
     private fun getPrefs(context: Context): SharedPreferences =
@@ -76,10 +96,88 @@ object HardwareSplitShareCustodyManager {
             share1File.exists()
     }
 
+    @Synchronized
+    fun getLastCommittedBackupVersion(context: Context, accountId: String): Long {
+        val prefs = getPrefs(context)
+        val recordedAccount = prefs.getString(KEY_COMMITTED_VERSION_ACCOUNT_ID, null)
+        return if (recordedAccount != null && recordedAccount.equals(accountId.trim(), ignoreCase = true)) {
+            prefs.getLong(KEY_LAST_COMMITTED_BACKUP_VERSION, 0L).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+    }
+
+    @Synchronized
+    fun recordCommittedBackupVersion(context: Context, accountId: String, version: Long) {
+        if (version <= 0L) return
+        val prefs = getPrefs(context)
+        val highWater = maxOf(getLastCommittedBackupVersion(context, accountId), version)
+        prefs.edit()
+            .putString(KEY_COMMITTED_VERSION_ACCOUNT_ID, accountId.trim().uppercase())
+            .putLong(KEY_LAST_COMMITTED_BACKUP_VERSION, highWater)
+            .apply()
+    }
+
     /**
-     * Initializes or re-arms 2-of-2 split-share custody for [accountId] using [pin6].
-     * If [existingChatBackupKey] is provided (e.g., after restoring on a new phone), it seals
-     * that recovered key into this new device's StrongBox/TEE enclave split-shares.
+     * Seals the deterministic Category-5 ML-KEM-1024 backup private key inside Android KeyStore
+     * StrongBox/TEE for [accountId], alongside its public key in EncryptedSharedPreferences.
+     */
+    @Synchronized
+    fun sealPqBackupIdentity(
+        context: Context,
+        accountId: String,
+        keyPair: MlKemEngine.KeyPair
+    ) {
+        require(keyPair.publicKey.size == MlKemEngine.PUBLIC_KEY_SIZE) {
+            "Expected ML-KEM-1024 public key (${MlKemEngine.PUBLIC_KEY_SIZE} bytes)."
+        }
+        require(keyPair.privateKey.size == MlKemEngine.PRIVATE_KEY_SIZE) {
+            "Expected ML-KEM-1024 private key (${MlKemEngine.PRIVATE_KEY_SIZE} bytes)."
+        }
+        sealWithEnclaveAlias(context, PQ_ENCLAVE_KEY_ALIAS, PQ_ENCLAVE_PRIV_FILE, keyPair.privateKey)
+        getPrefs(context).edit()
+            .putString(KEY_PQ_ARMED_ACCOUNT_ID, accountId)
+            .putString(KEY_PQ_PUB_B64, Base64.getEncoder().encodeToString(keyPair.publicKey))
+            .apply()
+    }
+
+    fun isPqBackupIdentityArmedLocally(context: Context, accountId: String): Boolean {
+        val prefs = getPrefs(context)
+        val armedAccount = prefs.getString(KEY_PQ_ARMED_ACCOUNT_ID, null)
+        val pubB64 = prefs.getString(KEY_PQ_PUB_B64, null)
+        val privFile = File(context.filesDir, PQ_ENCLAVE_PRIV_FILE)
+        return armedAccount == accountId &&
+            !pubB64.isNullOrBlank() &&
+            privFile.exists()
+    }
+
+    fun getPqBackupPublicKey(context: Context, accountId: String): ByteArray? {
+        val prefs = getPrefs(context)
+        if (prefs.getString(KEY_PQ_ARMED_ACCOUNT_ID, null) != accountId) return null
+        val pubB64 = prefs.getString(KEY_PQ_PUB_B64, null) ?: return null
+        return try {
+            Base64.getDecoder().decode(pubB64).takeIf { it.size == MlKemEngine.PUBLIC_KEY_SIZE }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    @Synchronized
+    fun unsealPqBackupPrivateKey(context: Context, accountId: String): ByteArray? {
+        val prefs = getPrefs(context)
+        if (prefs.getString(KEY_PQ_ARMED_ACCOUNT_ID, null) != accountId) return null
+        val priv = unsealWithEnclaveAlias(context, PQ_ENCLAVE_KEY_ALIAS, PQ_ENCLAVE_PRIV_FILE)
+            ?: return null
+        if (priv.size != MlKemEngine.PRIVATE_KEY_SIZE) {
+            SecureZeroizer.wipe(priv)
+            return null
+        }
+        return priv
+    }
+
+    /**
+     * Initializes or re-arms 2-of-2 split-share custody for [accountId] using [pin6] and
+     * hybrid ML-KEM-1024 + Argon2id + OPRF key mixing (LQB3).
      */
     @Synchronized
     fun armSplitShareCustody(
@@ -89,7 +187,11 @@ object HardwareSplitShareCustodyManager {
         existingChatBackupKey: ByteArray? = null,
         existingWrappedKeyBase64: String? = null,
         existingSaltBase64: String? = null,
-        oprfHardeningSecret: ByteArray? = null
+        oprfHardeningSecret: ByteArray? = null,
+        existingKemCiphertextBase64: String? = null,
+        pqPublicKeyOverride: ByteArray? = null,
+        requirePqProtection: Boolean = false,
+        useClientPqKeyWrapping: Boolean = false
     ): ArmedCustodyEnvelope {
         require(pin6.matches(Regex("^[0-9]{6}$"))) { "Backup PIN must be strictly 6 numeric digits." }
 
@@ -101,30 +203,37 @@ object HardwareSplitShareCustodyManager {
         val salt: ByteArray
         val wrappedKeyB64: String
         val saltB64: String
+        val kemCiphertextB64: String?
 
         if (!existingWrappedKeyBase64.isNullOrBlank() && !existingSaltBase64.isNullOrBlank()) {
             wrappedKeyB64 = existingWrappedKeyBase64.trim()
             saltB64 = existingSaltBase64.trim()
+            kemCiphertextB64 = existingKemCiphertextBase64?.trim()?.takeIf { it.isNotEmpty() }
             salt = ByteArray(0)
         } else {
-            salt = ByteArray(16).also { random.nextBytes(it) }
-            val pinKey = deriveChatWrappingKey(pin6, salt, oprfHardeningSecret)
-            try {
-                val iv = ByteArray(GCM_IV_LEN).also { random.nextBytes(it) }
-                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-                cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(pinKey, "AES"), GCMParameterSpec(GCM_TAG_BITS, iv))
-                val wrappedBytes = cipher.doFinal(chatBackupKey)
-                val envelope = ByteBuffer.allocate(iv.size + wrappedBytes.size)
-                    .put(iv)
-                    .put(wrappedBytes)
-                    .array()
-                val b64 = Base64.getEncoder()
-                wrappedKeyB64 = b64.encodeToString(envelope)
-                saltB64 = b64.encodeToString(salt)
-                SecureZeroizer.wipe(iv)
-            } finally {
-                SecureZeroizer.wipe(pinKey)
+            val pqPub = when {
+                pqPublicKeyOverride != null && pqPublicKeyOverride.isNotEmpty() -> pqPublicKeyOverride
+                useClientPqKeyWrapping || requirePqProtection -> getPqBackupPublicKey(context, accountId)
+                else -> null
             }
+            if (requirePqProtection && pqPub == null) {
+                throw PqBackupIdentityRequiredException(
+                    "Enter your 24-word Sovereign Recovery Phrase to enable post-quantum chat backups."
+                )
+            }
+            salt = ByteArray(16).also { random.nextBytes(it) }
+            val bundle = wrapChatKeyWithSecrets(
+                accountId = accountId,
+                pin6 = pin6,
+                chatBackupKey = chatBackupKey,
+                salt = salt,
+                oprfHardeningSecret = oprfHardeningSecret,
+                pqPublicKey = pqPub,
+                random = random
+            )
+            wrappedKeyB64 = bundle.wrappedChatKeyBase64
+            saltB64 = bundle.chatSaltBase64
+            kemCiphertextB64 = bundle.kemCiphertextBase64
         }
 
         try {
@@ -132,26 +241,75 @@ object HardwareSplitShareCustodyManager {
                 shareB[i] = (chatBackupKey[i].toInt() xor shareA[i].toInt()).toByte()
             }
 
-            // Seal Share A inside StrongBox / TEE Keystore
-            sealEnclaveShareA(context, shareA)
+            sealWithEnclaveAlias(context, CUSTODY_ENCLAVE_KEY_ALIAS, ENCLAVE_SHARE_FILE, shareA)
 
-            // Store Share B + non-secret wrapped key metadata in EncryptedSharedPreferences
-            getPrefs(context).edit()
+            val editor = getPrefs(context).edit()
                 .putString(KEY_ARMED_ACCOUNT_ID, accountId)
                 .putString(KEY_SHARE_B_B64, Base64.getEncoder().encodeToString(shareB))
                 .putString(KEY_WRAPPED_CHAT_KEY_B64, wrappedKeyB64)
                 .putString(KEY_CHAT_SALT_B64, saltB64)
-                .apply()
+            if (kemCiphertextB64 != null) {
+                editor.putString(KEY_PQ_KEM_CIPHERTEXT_B64, kemCiphertextB64)
+            } else {
+                editor.remove(KEY_PQ_KEM_CIPHERTEXT_B64)
+            }
+            editor.apply()
 
             return ArmedCustodyEnvelope(
                 chatBackupKey = chatBackupKey,
                 wrappedChatKeyBase64 = wrappedKeyB64,
-                chatSaltBase64 = saltB64
+                chatSaltBase64 = saltB64,
+                kemCiphertextBase64 = kemCiphertextB64
             )
         } finally {
             SecureZeroizer.wipe(shareA)
             SecureZeroizer.wipe(shareB)
             SecureZeroizer.wipe(salt)
+        }
+    }
+
+    internal fun wrapChatKeyWithSecrets(
+        accountId: String,
+        pin6: String,
+        chatBackupKey: ByteArray,
+        salt: ByteArray,
+        oprfHardeningSecret: ByteArray?,
+        pqPublicKey: ByteArray?,
+        random: SecureRandom = SecureRandom()
+    ): WrappedKeyBundle {
+        var sharedSecretPq: ByteArray? = null
+        var kemCiphertextB64: String? = null
+        val b64 = Base64.getEncoder()
+
+        if (pqPublicKey != null && pqPublicKey.isNotEmpty()) {
+            require(accountId.isNotBlank()) { "Account ID required for PQ-wrapped chat backups." }
+            val enc = MlKemEngine.encapsulate(pqPublicKey)
+            sharedSecretPq = enc.sharedSecret
+            kemCiphertextB64 = b64.encodeToString(enc.cipherText)
+        }
+
+        val pinKey = deriveChatWrappingKey(pin6, salt, oprfHardeningSecret, sharedSecretPq)
+        val iv = ByteArray(GCM_IV_LEN).also { random.nextBytes(it) }
+        return try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(pinKey, "AES"), GCMParameterSpec(GCM_TAG_BITS, iv))
+            if (sharedSecretPq != null) {
+                cipher.updateAAD("$PQ_WRAP_AAD_PREFIX$accountId".toByteArray(Charsets.UTF_8))
+            }
+            val wrappedBytes = cipher.doFinal(chatBackupKey)
+            val envelope = ByteBuffer.allocate(iv.size + wrappedBytes.size)
+                .put(iv)
+                .put(wrappedBytes)
+                .array()
+            WrappedKeyBundle(
+                wrappedChatKeyBase64 = b64.encodeToString(envelope),
+                chatSaltBase64 = b64.encodeToString(salt),
+                kemCiphertextBase64 = kemCiphertextB64
+            )
+        } finally {
+            SecureZeroizer.wipe(iv)
+            SecureZeroizer.wipe(pinKey)
+            sharedSecretPq?.let { SecureZeroizer.wipe(it) }
         }
     }
 
@@ -167,8 +325,12 @@ object HardwareSplitShareCustodyManager {
         val shareBB64 = prefs.getString(KEY_SHARE_B_B64, null) ?: return null
         val wrappedKeyB64 = prefs.getString(KEY_WRAPPED_CHAT_KEY_B64, null) ?: return null
         val saltB64 = prefs.getString(KEY_CHAT_SALT_B64, null) ?: return null
+        val kemCiphertextB64 = prefs.getString(KEY_PQ_KEM_CIPHERTEXT_B64, null)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
 
-        val shareA = unsealEnclaveShareA(context) ?: return null
+        val shareA = unsealWithEnclaveAlias(context, CUSTODY_ENCLAVE_KEY_ALIAS, ENCLAVE_SHARE_FILE)
+            ?: return null
         val shareB = try {
             Base64.getDecoder().decode(shareBB64)
         } catch (_: Exception) {
@@ -185,7 +347,8 @@ object HardwareSplitShareCustodyManager {
             ArmedCustodyEnvelope(
                 chatBackupKey = chatKey,
                 wrappedChatKeyBase64 = wrappedKeyB64,
-                chatSaltBase64 = saltB64
+                chatSaltBase64 = saltB64,
+                kemCiphertextBase64 = kemCiphertextB64
             )
         } finally {
             SecureZeroizer.wipe(shareA)
@@ -194,14 +357,17 @@ object HardwareSplitShareCustodyManager {
     }
 
     /**
-     * Unwraps the cloud [wrappedChatKeyBase64] strictly using the user's 6-digit PIN + [chatSaltBase64].
-     * Used when restoring encrypted chats onto a new phone without access to the old enclave share.
+     * Unwraps the cloud [wrappedChatKeyBase64] using PIN + OPRF + optional ML-KEM-1024 private key.
+     * Supports both LQB3 PQ-protected envelopes ([kemCiphertextBase64] != null) and legacy v1/v2 blobs.
      */
     fun unwrapChatKeyWithPin(
         pin6: String,
         wrappedChatKeyBase64: String,
         chatSaltBase64: String,
-        oprfHardeningSecret: ByteArray? = null
+        oprfHardeningSecret: ByteArray? = null,
+        kemCiphertextBase64: String? = null,
+        pqPrivateKey: ByteArray? = null,
+        accountId: String? = null
     ): ByteArray {
         require(pin6.matches(Regex("^[0-9]{6}$"))) { "Backup PIN must be strictly 6 numeric digits." }
 
@@ -210,7 +376,28 @@ object HardwareSplitShareCustodyManager {
         val salt = b64.decode(chatSaltBase64.trim())
         require(envelope.size > GCM_IV_LEN) { "Corrupted wrapped chat backup key." }
 
-        val pinKey = deriveChatWrappingKey(pin6, salt, oprfHardeningSecret)
+        val hasKem = !kemCiphertextBase64.isNullOrBlank()
+        var sharedSecretPq: ByteArray? = null
+        if (hasKem) {
+            if (pqPrivateKey == null || pqPrivateKey.isEmpty()) {
+                SecureZeroizer.wipe(salt)
+                throw PqBackupIdentityRequiredException(
+                    "Enter your 24-word Sovereign Recovery Phrase to unlock this post-quantum backup."
+                )
+            }
+            require(!accountId.isNullOrBlank()) { "Account ID required to verify PQ backup envelope." }
+            val kemCiphertext = b64.decode(kemCiphertextBase64!!.trim())
+            sharedSecretPq = try {
+                MlKemEngine.decapsulate(
+                    cipherText = kemCiphertext,
+                    privateKeyBytes = pqPrivateKey
+                )
+            } finally {
+                SecureZeroizer.wipe(kemCiphertext)
+            }
+        }
+
+        val pinKey = deriveChatWrappingKey(pin6, salt, oprfHardeningSecret, sharedSecretPq)
         return try {
             val bb = ByteBuffer.wrap(envelope)
             val iv = ByteArray(GCM_IV_LEN)
@@ -220,27 +407,46 @@ object HardwareSplitShareCustodyManager {
 
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(pinKey, "AES"), GCMParameterSpec(GCM_TAG_BITS, iv))
+            if (hasKem) {
+                cipher.updateAAD("$PQ_WRAP_AAD_PREFIX$accountId".toByteArray(Charsets.UTF_8))
+            }
             cipher.doFinal(ct)
         } finally {
             SecureZeroizer.wipe(pinKey)
             SecureZeroizer.wipe(salt)
+            sharedSecretPq?.let { SecureZeroizer.wipe(it) }
         }
     }
 
-    private fun deriveChatWrappingKey(
+    internal fun deriveChatWrappingKey(
         pin6: String,
         salt: ByteArray,
-        oprfHardeningSecret: ByteArray?
+        oprfHardeningSecret: ByteArray?,
+        pqSharedSecret: ByteArray? = null
     ): ByteArray {
         val argonKey = Argon2idPinHasher.hashPin(pin6, salt)
-        if (oprfHardeningSecret == null || oprfHardeningSecret.isEmpty()) {
+        val hasOprf = oprfHardeningSecret != null && oprfHardeningSecret.isNotEmpty()
+        val hasPq = pqSharedSecret != null && pqSharedSecret.isNotEmpty()
+        if (!hasOprf && !hasPq) {
             return argonKey
         }
-        val ikm = ByteArray(argonKey.size + oprfHardeningSecret.size)
-        System.arraycopy(argonKey, 0, ikm, 0, argonKey.size)
-        System.arraycopy(oprfHardeningSecret, 0, ikm, argonKey.size, oprfHardeningSecret.size)
+        val oprfBytes = if (hasOprf) oprfHardeningSecret!! else ByteArray(0)
+        val pqBytes = if (hasPq) pqSharedSecret!! else ByteArray(0)
+        val ikm = ByteArray(argonKey.size + oprfBytes.size + pqBytes.size)
+        var offset = 0
+        System.arraycopy(argonKey, 0, ikm, offset, argonKey.size)
+        offset += argonKey.size
+        if (oprfBytes.isNotEmpty()) {
+            System.arraycopy(oprfBytes, 0, ikm, offset, oprfBytes.size)
+            offset += oprfBytes.size
+        }
+        if (pqBytes.isNotEmpty()) {
+            System.arraycopy(pqBytes, 0, ikm, offset, pqBytes.size)
+        }
+        val info = if (hasPq) PQ_KDF_INFO else OPRF_KDF_INFO
+        val hkdfSalt = if (hasPq) salt else null
         return try {
-            PqTreeKemEngine.hkdfSha3_512(ikm, null, "LITHOQ-CHAT-BACKUP-OPRF-V2", 32)
+            PqTreeKemEngine.hkdfSha3_512(ikm, hkdfSalt, info, KEY_SIZE)
         } finally {
             SecureZeroizer.wipe(argonKey)
             SecureZeroizer.wipe(ikm)
@@ -248,20 +454,28 @@ object HardwareSplitShareCustodyManager {
     }
 
     /**
-     * Irreversibly shreds both StrongBox/TEE enclave split-share key material and Share B.
+     * Irreversibly shreds StrongBox/TEE enclave split-share key material, PQ backup identity, and Share B.
      * Invoked automatically on Duress PIN or account shred.
      */
     @Synchronized
     fun purgeCustodyShares(context: Context) {
+        purgeEnclaveFileAndKey(context, CUSTODY_ENCLAVE_KEY_ALIAS, ENCLAVE_SHARE_FILE)
+        purgeEnclaveFileAndKey(context, PQ_ENCLAVE_KEY_ALIAS, PQ_ENCLAVE_PRIV_FILE)
+        try {
+            getPrefs(context).edit().clear().apply()
+        } catch (_: Exception) {}
+    }
+
+    private fun purgeEnclaveFileAndKey(context: Context, alias: String, fileName: String) {
         try {
             val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-            if (ks.containsAlias(CUSTODY_ENCLAVE_KEY_ALIAS)) {
-                ks.deleteEntry(CUSTODY_ENCLAVE_KEY_ALIAS)
+            if (ks.containsAlias(alias)) {
+                ks.deleteEntry(alias)
             }
         } catch (_: Exception) {}
 
         try {
-            val file = File(context.filesDir, ENCLAVE_SHARE_FILE)
+            val file = File(context.filesDir, fileName)
             if (file.exists()) {
                 val len = file.length().toInt()
                 if (len > 0) {
@@ -270,44 +484,52 @@ object HardwareSplitShareCustodyManager {
                 file.delete()
             }
         } catch (_: Exception) {}
-
-        try {
-            getPrefs(context).edit().clear().apply()
-        } catch (_: Exception) {}
     }
 
-    private fun sealEnclaveShareA(context: Context, shareA: ByteArray) {
-        ensureEnclaveMasterKey()
+    private fun sealWithEnclaveAlias(
+        context: Context,
+        alias: String,
+        fileName: String,
+        plaintext: ByteArray
+    ) {
+        ensureEnclaveMasterKey(alias)
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        val masterKey = ks.getKey(CUSTODY_ENCLAVE_KEY_ALIAS, null) as SecretKey
+        val masterKey = ks.getKey(alias, null) as SecretKey
 
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, masterKey)
         val iv = cipher.iv
         require(iv != null && iv.size == GCM_IV_LEN) { "KeyStore failed to generate GCM IV" }
-        val cipherText = cipher.doFinal(shareA)
+        val cipherText = cipher.doFinal(plaintext)
 
         val payload = ByteBuffer.allocate(iv.size + cipherText.size)
             .put(iv)
             .put(cipherText)
             .array()
 
-        val target = File(context.filesDir, ENCLAVE_SHARE_FILE)
-        val tmp = File(context.filesDir, "$ENCLAVE_SHARE_FILE.tmp")
+        val target = File(context.filesDir, fileName)
+        val tmp = File(context.filesDir, "$fileName.tmp")
         tmp.writeBytes(payload)
-        tmp.renameTo(target)
+        if (!tmp.renameTo(target)) {
+            target.writeBytes(payload)
+            tmp.delete()
+        }
     }
 
-    private fun unsealEnclaveShareA(context: Context): ByteArray? {
+    private fun unsealWithEnclaveAlias(
+        context: Context,
+        alias: String,
+        fileName: String
+    ): ByteArray? {
         return try {
-            val target = File(context.filesDir, ENCLAVE_SHARE_FILE)
+            val target = File(context.filesDir, fileName)
             if (!target.exists()) return null
             val bytes = target.readBytes()
             if (bytes.size <= GCM_IV_LEN + (GCM_TAG_BITS / 8)) return null
 
             val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-            if (!ks.containsAlias(CUSTODY_ENCLAVE_KEY_ALIAS)) return null
-            val masterKey = ks.getKey(CUSTODY_ENCLAVE_KEY_ALIAS, null) as? SecretKey ?: return null
+            if (!ks.containsAlias(alias)) return null
+            val masterKey = ks.getKey(alias, null) as? SecretKey ?: return null
 
             val bb = ByteBuffer.wrap(bytes)
             val iv = ByteArray(GCM_IV_LEN)
@@ -323,28 +545,24 @@ object HardwareSplitShareCustodyManager {
         }
     }
 
-    private fun ensureEnclaveMasterKey() {
+    private fun ensureEnclaveMasterKey(alias: String) {
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        if (ks.containsAlias(CUSTODY_ENCLAVE_KEY_ALIAS)) return
+        if (ks.containsAlias(alias)) return
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                generateEnclaveKey(useStrongBox = true)
+                generateEnclaveKey(alias, useStrongBox = true)
             } else {
-                generateEnclaveKey(useStrongBox = false)
+                generateEnclaveKey(alias, useStrongBox = false)
             }
-        } catch (e: Exception) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && e is StrongBoxUnavailableException) {
-                generateEnclaveKey(useStrongBox = false)
-            } else {
-                generateEnclaveKey(useStrongBox = false)
-            }
+        } catch (_: Exception) {
+            generateEnclaveKey(alias, useStrongBox = false)
         }
     }
 
-    private fun generateEnclaveKey(useStrongBox: Boolean) {
+    private fun generateEnclaveKey(alias: String, useStrongBox: Boolean) {
         val kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
         val builder = KeyGenParameterSpec.Builder(
-            CUSTODY_ENCLAVE_KEY_ALIAS,
+            alias,
             KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
         )
             .setBlockModes(KeyProperties.BLOCK_MODE_GCM)

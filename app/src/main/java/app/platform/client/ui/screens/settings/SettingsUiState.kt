@@ -1,17 +1,22 @@
 package app.platform.client.ui.screens.settings
 
+import android.app.PendingIntent
 import app.platform.client.core.call.service.CallPrivacyPreferences
+import app.platform.client.core.crypto.vault.BackupStoragePreferences
+import app.platform.client.core.crypto.vault.BackupStorageTarget
 import app.platform.client.core.network.api.BackupVaultStatusResponse
 import app.platform.client.core.network.api.ChatBackupStatusResponse
 import app.platform.client.core.network.api.SimBindingStatusResponse
 import app.platform.client.core.network.security.FailClosedBuildReport
 import app.platform.client.core.network.transport.CensorshipTransportConfig
 import app.platform.client.core.security.sim.LiveSimSnapshot
+import app.platform.client.ui.screens.settings.chatBackup.ChatBackupUiState
 import app.platform.client.ui.screens.settings.notifications.NotificationSettingsUiState
 
 enum class SettingsDestination {
     HOME,
     ENCRYPTION_KEYS,
+    CHAT_BACKUP,
     CALL_PRIVACY,
     BLOCKED_CONTACTS
 }
@@ -67,6 +72,22 @@ data class SettingsUiState(
     val isDownloadingChatBackup: Boolean = false,
     val isShreddingChatBackup: Boolean = false,
     val chatBackupError: String? = null,
+    val selectedBackupStorageTarget: BackupStorageTarget = BackupStorageTarget.GOOGLE_DRIVE_APPDATA,
+    val pendingDriveConsentIntent: PendingIntent? = null,
+    val pendingDriveUploadAfterConsent: Boolean = false,
+    val pendingDriveRestoreAfterConsent: Boolean = false,
+    val pendingLocalExportFilename: String? = null,
+    val pendingLocalRestorePicker: Boolean = false,
+    val isConnectingGoogleDrive: Boolean = false,
+    val isDriveConnected: Boolean = false,
+    val driveMaskedEmailHint: String? = null,
+    val backupAttention: BackupStoragePreferences.BackupAttentionState? = null,
+    val showDriveAccountMismatchSwitch: Boolean = false,
+    val showWebDavRestoreInputs: Boolean = false,
+    val webDavUrlInput: String = "",
+    val webDavUsernameInput: String = "",
+    val webDavPasswordInput: String = "",
+    val chatBackup: ChatBackupUiState = ChatBackupUiState(),
     // App Lock & Duress PINs
     val isAppLockEnabled: Boolean = false,
     val isDuressPinConfigured: Boolean = false,
@@ -94,5 +115,14 @@ data class SettingsUiState(
     val isRotatingCallToken: Boolean = false,
     val isSyncingCallTokens: Boolean = false,
     val blockedUsersCount: Int = 0,
+    val phoneDiscoveryEnabled: Boolean = false,
+    val chatPinSet: Boolean = false,
+    val chatPinRequired: Boolean = true,
+    val showPrivacyDiscoverySheet: Boolean = false,
+    val showChatPinSetupSheet: Boolean = false,
+    val isSavingPrivacyDiscovery: Boolean = false,
+    val isSavingChatPin: Boolean = false,
+    val chatPinError: String? = null,
+    val chatPinResetToStep1Signal: Int = 0,
     val feedbackMessage: String? = null
 )

@@ -1,6 +1,7 @@
 package app.platform.client.core.crypto.ratchet
 
 import android.content.Context
+import app.platform.client.core.network.NetworkEnvironmentConfig
 import app.platform.client.core.network.NetworkModule
 import app.platform.client.core.network.api.JwksResponse
 import app.platform.client.core.network.api.SealedSenderCertificateResponse
@@ -38,7 +39,8 @@ object SealedSenderCertificateManager {
         context: Context,
         identityKeyPublic: ByteArray
     ): ByteArray {
-        if (!SignedManifestVerifier.resolveConfiguredPins(context).isComplete()) {
+        val pinsComplete = SignedManifestVerifier.resolveConfiguredPins(context).isComplete()
+        if (!NetworkEnvironmentConfig.isDebugBuild && !pinsComplete) {
             return ByteArray(0)
         }
         val prefs = try {
@@ -56,6 +58,9 @@ object SealedSenderCertificateManager {
             cachedIk == myIkB64 &&
             cachedExpires > System.currentTimeMillis() + REFRESH_BUFFER_MS
         ) {
+            if (prefs.getString(KEY_CACHED_JWKS_JSON, null).isNullOrBlank()) {
+                refreshCachedJwksIfNeeded(context)
+            }
             return try {
                 Base64.getDecoder().decode(cachedToken)
             } catch (_: Exception) {
@@ -72,8 +77,9 @@ object SealedSenderCertificateManager {
             // Keep JWKS fresh for offline verification of inbound sender certificates
             try {
                 val jwksResp = api.getJwks()
-                if (jwksResp.isSuccessful && jwksResp.body() != null) {
-                    prefs.edit().putString(KEY_CACHED_JWKS_JSON, json.encodeToString(jwksResp.body()!!)).apply()
+                val jwksBody = if (jwksResp.isSuccessful) jwksResp.body() else null
+                if (jwksBody != null && jwksBody.keys.isNotEmpty()) {
+                    prefs.edit().putString(KEY_CACHED_JWKS_JSON, json.encodeToString(jwksBody)).apply()
                 }
             } catch (_: Exception) {}
 
@@ -95,29 +101,149 @@ object SealedSenderCertificateManager {
         }
     }
 
-    suspend fun refreshCachedJwksIfNeeded(context: Context): JwksResponse? {
+    suspend fun refreshCachedJwksIfNeeded(
+        context: Context,
+        forceRefresh: Boolean = false
+    ): JwksResponse? {
         val prefs = try {
             FailClosedEncryptedPrefs.open(context, PREFS_FILE)
         } catch (_: Exception) {
             return null
         }
-        val cached = prefs.getString(KEY_CACHED_JWKS_JSON, null)
-        if (!cached.isNullOrBlank()) {
-            try {
-                return json.decodeFromString<JwksResponse>(cached)
-            } catch (_: Exception) {}
+        val cachedParsed = prefs.getString(KEY_CACHED_JWKS_JSON, null)
+            ?.takeIf { it.isNotBlank() }
+            ?.let {
+                try {
+                    json.decodeFromString<JwksResponse>(it)
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            ?.takeIf { it.keys.isNotEmpty() }
+
+        if (!forceRefresh && cachedParsed != null) {
+            return cachedParsed
         }
-        if (!NetworkModule.isOnline(context)) return null
+        if (!NetworkModule.isOnline(context)) {
+            return if (forceRefresh) null else cachedParsed
+        }
         return try {
             val resp = NetworkModule.getIdentityApiService(context).getJwks()
             val body = if (resp.isSuccessful) resp.body() else null
-            if (body != null) {
+            if (body != null && body.keys.isNotEmpty()) {
                 prefs.edit().putString(KEY_CACHED_JWKS_JSON, json.encodeToString(body)).apply()
+                body
+            } else {
+                if (forceRefresh) null else cachedParsed
             }
-            body
         } catch (_: Exception) {
-            null
+            if (forceRefresh) null else cachedParsed
         }
+    }
+
+    /**
+     * Strict offline-capable verification helper for 1:1 PQXDH handshakes.
+     * Fails closed when certificates are absent, outer vs. inner certificates mismatch,
+     * sender account/key are invalid, or JWKS is unavailable/invalid.
+     */
+    fun verifyMandatoryHandshakeCertificates(
+        context: Context?,
+        outerSenderCertificate: ByteArray,
+        innerSenderCertificate: ByteArray,
+        expectedSenderAccountId: String,
+        expectedSenderIdentityKeyPublic: ByteArray,
+        jwks: JwksResponse?,
+        trustedManifestPins: SignedManifestVerifier.TrustedManifestKeyPins? = null,
+        allowUnpinnedInDebug: Boolean = true
+    ): VerifiedSenderCertificate? {
+        if (expectedSenderAccountId.isBlank() || expectedSenderIdentityKeyPublic.size != 32) {
+            return null
+        }
+        if (outerSenderCertificate.isEmpty() && innerSenderCertificate.isEmpty()) {
+            return null
+        }
+        if (outerSenderCertificate.isNotEmpty() &&
+            innerSenderCertificate.isNotEmpty() &&
+            !MessageDigest.isEqual(outerSenderCertificate, innerSenderCertificate)
+        ) {
+            return null
+        }
+        if (jwks == null || jwks.keys.isEmpty()) {
+            return null
+        }
+        val effectiveCert = if (innerSenderCertificate.isNotEmpty()) {
+            innerSenderCertificate
+        } else {
+            outerSenderCertificate
+        }
+        return verifyCertificateToken(
+            context = context,
+            tokenBytes = effectiveCert,
+            expectedSenderAccountId = expectedSenderAccountId,
+            expectedSenderIdentityKeyPublic = expectedSenderIdentityKeyPublic,
+            jwks = jwks,
+            trustedManifestPins = trustedManifestPins,
+            allowUnpinnedInDebug = allowUnpinnedInDebug
+        )
+    }
+
+    /**
+     * Verifies a mandatory Sealed Sender delivery certificate on an inbound 1:1 PQXDH handshake.
+     * Uses cached JWKS for offline safety, with one network refresh if an online peer sends a
+     * certificate signed under a newly rotated JWKS key.
+     */
+    suspend fun verifyMandatoryHandshakeSenderCertificate(
+        context: Context,
+        outerSenderCertificate: ByteArray,
+        innerSenderCertificate: ByteArray,
+        expectedSenderAccountId: String,
+        expectedSenderIdentityKeyPublic: ByteArray,
+        trustedManifestPins: SignedManifestVerifier.TrustedManifestKeyPins? = null,
+        allowUnpinnedInDebug: Boolean = true
+    ): VerifiedSenderCertificate? {
+        if (expectedSenderAccountId.isBlank() || expectedSenderIdentityKeyPublic.size != 32) {
+            return null
+        }
+        if (outerSenderCertificate.isEmpty() && innerSenderCertificate.isEmpty()) {
+            return null
+        }
+        if (outerSenderCertificate.isNotEmpty() &&
+            innerSenderCertificate.isNotEmpty() &&
+            !MessageDigest.isEqual(outerSenderCertificate, innerSenderCertificate)
+        ) {
+            return null
+        }
+
+        val initialJwks = refreshCachedJwksIfNeeded(context, forceRefresh = false)
+        val initialVerified = verifyMandatoryHandshakeCertificates(
+            context = context,
+            outerSenderCertificate = outerSenderCertificate,
+            innerSenderCertificate = innerSenderCertificate,
+            expectedSenderAccountId = expectedSenderAccountId,
+            expectedSenderIdentityKeyPublic = expectedSenderIdentityKeyPublic,
+            jwks = initialJwks,
+            trustedManifestPins = trustedManifestPins,
+            allowUnpinnedInDebug = allowUnpinnedInDebug
+        )
+        if (initialVerified != null) {
+            return initialVerified
+        }
+
+        if (initialJwks == null || !NetworkModule.isOnline(context)) {
+            return null
+        }
+        val refreshedJwks = refreshCachedJwksIfNeeded(context, forceRefresh = true)
+            ?: return null
+        return verifyMandatoryHandshakeCertificates(
+            context = context,
+            outerSenderCertificate = outerSenderCertificate,
+            innerSenderCertificate = innerSenderCertificate,
+            expectedSenderAccountId = expectedSenderAccountId,
+            expectedSenderIdentityKeyPublic = expectedSenderIdentityKeyPublic,
+            jwks = refreshedJwks,
+            trustedManifestPins = trustedManifestPins,
+            allowUnpinnedInDebug = allowUnpinnedInDebug
+        )
     }
 
     /**
@@ -131,7 +257,8 @@ object SealedSenderCertificateManager {
         expectedSenderAccountId: String,
         expectedSenderIdentityKeyPublic: ByteArray,
         jwks: JwksResponse,
-        trustedManifestPins: SignedManifestVerifier.TrustedManifestKeyPins? = null
+        trustedManifestPins: SignedManifestVerifier.TrustedManifestKeyPins? = null,
+        allowUnpinnedInDebug: Boolean = true
     ): VerifiedSenderCertificate? {
         if (tokenBytes.isEmpty()) return null
         val decoded = String(tokenBytes, StandardCharsets.UTF_8)
@@ -177,7 +304,8 @@ object SealedSenderCertificateManager {
             payloadBytes = canonicalPayload.toByteArray(StandardCharsets.UTF_8),
             signatureBase64 = signatureBase64,
             jwks = jwks,
-            trustedPins = trustedManifestPins
+            trustedPins = trustedManifestPins,
+            allowUnpinnedInDebug = allowUnpinnedInDebug
         )
         if (!sigValid) return null
 

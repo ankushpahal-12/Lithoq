@@ -2,11 +2,25 @@ package app.platform.client.core.session
 
 import android.content.Context
 import android.content.SharedPreferences
+import app.platform.client.core.crypto.vault.BackupEnclaveOprfClient
 import app.platform.client.core.network.api.AuthSessionResponse
 import app.platform.client.core.network.dpop.DPoPProofSigner
 import app.platform.client.core.network.interceptor.AuthTokenInterceptor
 import app.platform.client.core.security.storage.FailClosedEncryptedPrefs
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.util.UUID
+
+data class PrivacyDiscoverySnapshot(
+    val phoneDiscoveryEnabled: Boolean = false,
+    val chatPinSet: Boolean = false,
+    val chatPinRequired: Boolean = true,
+    val qrInviteToken: String? = null,
+    val qrAutoExpireHours: Int = 0,
+    val qrExpiresAt: String? = null,
+    val localChatPinPreview: String? = null
+)
 
 /**
  * Silicon Hardware-Secured Session & Identity Credentials Manager.
@@ -40,6 +54,13 @@ class SessionManager private constructor(
         private const val KEY_SIM_LOGOUT_NOTICE_TITLE = "sim_logout_notice_title"
         private const val KEY_SIM_LOGOUT_NOTICE_MSG = "sim_logout_notice_msg"
         private const val KEY_LOGGED_OUT_BY_SIM_VIOLATION = "logged_out_by_sim_violation"
+        private const val KEY_PHONE_DISCOVERY_ENABLED = "phone_discovery_enabled"
+        private const val KEY_CHAT_PIN_SET = "chat_pin_set"
+        private const val KEY_CHAT_PIN_REQUIRED = "chat_pin_required"
+        private const val KEY_QR_INVITE_TOKEN = "qr_invite_token"
+        private const val KEY_QR_AUTO_EXPIRE_HOURS = "qr_auto_expire_hours"
+        private const val KEY_QR_EXPIRES_AT = "qr_expires_at"
+        private const val KEY_LOCAL_CHAT_PIN_PREVIEW = "local_chat_pin_preview"
 
         @Volatile
         private var instance: SessionManager? = null
@@ -265,6 +286,69 @@ class SessionManager private constructor(
         return withSecurePrefs(false) { it.getBoolean(KEY_LOGGED_OUT_BY_SIM_VIOLATION, false) }
     }
 
+    private val _privacyDiscoveryFlow: MutableStateFlow<PrivacyDiscoverySnapshot> by lazy {
+        MutableStateFlow(readPrivacyDiscoverySnapshot())
+    }
+    val privacyDiscoveryFlow: StateFlow<PrivacyDiscoverySnapshot>
+        get() = _privacyDiscoveryFlow.asStateFlow()
+
+    private fun readPrivacyDiscoverySnapshot(): PrivacyDiscoverySnapshot {
+        return withSecurePrefs(PrivacyDiscoverySnapshot()) {
+            PrivacyDiscoverySnapshot(
+                phoneDiscoveryEnabled = it.getBoolean(KEY_PHONE_DISCOVERY_ENABLED, false),
+                chatPinSet = it.getBoolean(KEY_CHAT_PIN_SET, false),
+                chatPinRequired = it.getBoolean(KEY_CHAT_PIN_REQUIRED, true),
+                qrInviteToken = it.getString(KEY_QR_INVITE_TOKEN, null),
+                qrAutoExpireHours = it.getInt(KEY_QR_AUTO_EXPIRE_HOURS, 0),
+                qrExpiresAt = it.getString(KEY_QR_EXPIRES_AT, null),
+                localChatPinPreview = it.getString(KEY_LOCAL_CHAT_PIN_PREVIEW, null)
+            )
+        }
+    }
+
+    fun getPrivacyDiscoverySnapshot(): PrivacyDiscoverySnapshot = readPrivacyDiscoverySnapshot()
+
+    fun savePrivacyDiscovery(
+        phoneDiscoveryEnabled: Boolean,
+        chatPinSet: Boolean,
+        chatPinRequired: Boolean,
+        qrInviteToken: String?,
+        qrAutoExpireHours: Int,
+        qrExpiresAt: String?,
+        localChatPinPreview: String? = null,
+        clearPinPreview: Boolean = false
+    ) {
+        val currentPreview = readPrivacyDiscoverySnapshot().localChatPinPreview
+        val resolvedPreview = when {
+            clearPinPreview -> null
+            !localChatPinPreview.isNullOrBlank() -> localChatPinPreview.trim()
+            else -> currentPreview
+        }
+        withSecurePrefs(Unit) {
+            val editor = it.edit() ?: return@withSecurePrefs
+            editor.putBoolean(KEY_PHONE_DISCOVERY_ENABLED, phoneDiscoveryEnabled)
+            editor.putBoolean(KEY_CHAT_PIN_SET, chatPinSet)
+            editor.putBoolean(KEY_CHAT_PIN_REQUIRED, chatPinRequired)
+            if (qrInviteToken.isNullOrBlank()) editor.remove(KEY_QR_INVITE_TOKEN)
+            else editor.putString(KEY_QR_INVITE_TOKEN, qrInviteToken)
+            editor.putInt(KEY_QR_AUTO_EXPIRE_HOURS, qrAutoExpireHours)
+            if (qrExpiresAt.isNullOrBlank()) editor.remove(KEY_QR_EXPIRES_AT)
+            else editor.putString(KEY_QR_EXPIRES_AT, qrExpiresAt)
+            if (resolvedPreview.isNullOrBlank()) editor.remove(KEY_LOCAL_CHAT_PIN_PREVIEW)
+            else editor.putString(KEY_LOCAL_CHAT_PIN_PREVIEW, resolvedPreview)
+            editor.apply()
+        }
+        _privacyDiscoveryFlow.value = PrivacyDiscoverySnapshot(
+            phoneDiscoveryEnabled = phoneDiscoveryEnabled,
+            chatPinSet = chatPinSet,
+            chatPinRequired = chatPinRequired,
+            qrInviteToken = qrInviteToken,
+            qrAutoExpireHours = qrAutoExpireHours,
+            qrExpiresAt = qrExpiresAt,
+            localChatPinPreview = resolvedPreview
+        )
+    }
+
     /**
      * Wipes session tokens on logout or security purge while preserving deviceId
      * and any offline pending server revocation or SIM-logout notice across the boundary.
@@ -298,9 +382,11 @@ class SessionManager private constructor(
                 restoreEditor.apply()
             }
             DPoPProofSigner.onSessionCleared(context)
+            BackupEnclaveOprfClient.clearCachedServerKeys()
             runCatching {
                 app.platform.client.core.sync.CompanionDeviceSyncManager.clearLocalSyncState(context)
             }
+            _privacyDiscoveryFlow.value = PrivacyDiscoverySnapshot()
         } catch (se: SecurityException) {
             throw se
         } catch (_: Exception) {

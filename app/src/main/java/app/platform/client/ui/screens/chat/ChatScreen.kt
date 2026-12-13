@@ -17,6 +17,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.filled.ChatBubbleOutline
 import androidx.compose.material.icons.filled.Group
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -516,6 +517,14 @@ fun ChatsTabContent(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
+                                    if (chat.isConfidential) {
+                                        Icon(
+                                            imageVector = Icons.Default.Lock,
+                                            contentDescription = "Confidential chat",
+                                            tint = Color(0xFF94A3B8),
+                                            modifier = Modifier.size(13.dp)
+                                        )
+                                    }
                                     if (chat.isMuted) {
                                         Icon(
                                             imageVector = Icons.AutoMirrored.Filled.VolumeOff,

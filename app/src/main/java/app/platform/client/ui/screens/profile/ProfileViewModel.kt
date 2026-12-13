@@ -1021,6 +1021,210 @@ class ProfileViewModel(
         }
     }
 
+    // -------------------------------------------------------------------------
+    // Private @username / QR Chat PIN & Phone Discovery Controls
+    // -------------------------------------------------------------------------
+
+    private var isObservingPrivacy = false
+
+    fun observePrivacyState(context: Context) {
+        if (isObservingPrivacy) return
+        isObservingPrivacy = true
+        val appCtx = context.applicationContext
+        viewModelScope.launch {
+            SessionManager.getInstance(appCtx).privacyDiscoveryFlow.collect { snap ->
+                _uiState.update {
+                    it.copy(
+                        phoneDiscoveryEnabled = snap.phoneDiscoveryEnabled,
+                        chatPinSet = snap.chatPinSet,
+                        chatPinRequired = snap.chatPinRequired,
+                        qrInviteToken = snap.qrInviteToken ?: it.qrInviteToken,
+                        qrAutoExpireHours = snap.qrAutoExpireHours,
+                        qrExpiresAt = snap.qrExpiresAt,
+                        localChatPinPreview = snap.localChatPinPreview
+                    )
+                }
+            }
+        }
+    }
+
+    fun openChatPinSheet() {
+        _uiState.update {
+            it.copy(
+                showChatPinSheet = true,
+                chatPinError = null
+            )
+        }
+    }
+
+    fun dismissChatPinSheet() {
+        _uiState.update {
+            it.copy(
+                showChatPinSheet = false,
+                chatPinError = null
+            )
+        }
+    }
+
+    fun submitChatPin(context: Context, oldPin: String?, newPin: String) {
+        val state = _uiState.value
+        if (state.isSavingChatPin) return
+        val cleanNew = newPin.trim()
+        val cleanOld = oldPin?.trim()
+
+        if (state.isDemoMode) {
+            SessionManager.getInstance(context).savePrivacyDiscovery(
+                phoneDiscoveryEnabled = state.phoneDiscoveryEnabled,
+                chatPinSet = true,
+                chatPinRequired = state.chatPinRequired,
+                qrInviteToken = state.qrInviteToken ?: "DEMO-QR-INVITE",
+                qrAutoExpireHours = state.qrAutoExpireHours,
+                qrExpiresAt = state.qrExpiresAt,
+                localChatPinPreview = cleanNew
+            )
+            _uiState.update {
+                it.copy(
+                    chatPinSet = true,
+                    localChatPinPreview = cleanNew,
+                    showChatPinSheet = false,
+                    chatPinError = null,
+                    feedbackMessage = if (state.chatPinSet) "Chat PIN updated" else "Chat PIN saved"
+                )
+            }
+            return
+        }
+
+        _uiState.update { it.copy(isSavingChatPin = true, chatPinError = null) }
+        viewModelScope.launch {
+            when (val res = accountRepository.setOrChangeChatPin(context, cleanOld, cleanNew)) {
+                is NetworkResult.Success -> {
+                    val wasSet = state.chatPinSet
+                    _uiState.update {
+                        it.copy(
+                            isSavingChatPin = false,
+                            showChatPinSheet = false,
+                            chatPinError = null,
+                            feedbackMessage = if (wasSet) "Chat PIN updated" else "Chat PIN saved"
+                        )
+                    }
+                }
+                is NetworkResult.Failure -> {
+                    val cleanMsg = extractCleanError(res.message, "Failed to update Chat PIN.")
+                    val wrongOldPin = cleanMsg.contains("Current Chat PIN", ignoreCase = true) ||
+                        cleanMsg.contains("incorrect", ignoreCase = true) ||
+                        res is NetworkResult.Failure.RateLimited
+                    _uiState.update {
+                        it.copy(
+                            isSavingChatPin = false,
+                            chatPinError = cleanMsg,
+                            chatPinResetToStep1Signal = if (wrongOldPin) {
+                                it.chatPinResetToStep1Signal + 1
+                            } else {
+                                it.chatPinResetToStep1Signal
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun togglePhoneDiscovery(context: Context, enabled: Boolean) {
+        val state = _uiState.value
+        if (state.isUpdatingDiscovery) return
+
+        if (state.isDemoMode) {
+            SessionManager.getInstance(context).savePrivacyDiscovery(
+                phoneDiscoveryEnabled = enabled,
+                chatPinSet = state.chatPinSet,
+                chatPinRequired = state.chatPinRequired,
+                qrInviteToken = state.qrInviteToken,
+                qrAutoExpireHours = state.qrAutoExpireHours,
+                qrExpiresAt = state.qrExpiresAt
+            )
+            _uiState.update {
+                it.copy(
+                    phoneDiscoveryEnabled = enabled,
+                    feedbackMessage = if (enabled) "Phone number discovery enabled" else "Phone number discovery disabled"
+                )
+            }
+            return
+        }
+
+        _uiState.update { it.copy(isUpdatingDiscovery = true) }
+        viewModelScope.launch {
+            when (val res = accountRepository.updatePrivacyDiscovery(context, phoneDiscoveryEnabled = enabled)) {
+                is NetworkResult.Success -> {
+                    _uiState.update {
+                        it.copy(
+                            isUpdatingDiscovery = false,
+                            feedbackMessage = if (res.data.phoneDiscoveryEnabled) {
+                                "Phone number discovery enabled"
+                            } else {
+                                "Phone number discovery turned off"
+                            }
+                        )
+                    }
+                }
+                is NetworkResult.Failure -> {
+                    _uiState.update {
+                        it.copy(
+                            isUpdatingDiscovery = false,
+                            feedbackMessage = extractCleanError(res.message, "Failed to update discovery setting.")
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun resetQrInvite(context: Context, resetToken: Boolean = true, autoExpireHours: Int? = null) {
+        val state = _uiState.value
+        if (state.isResettingQr) return
+
+        if (state.isDemoMode) {
+            val newToken = if (resetToken) "DEMO-${System.currentTimeMillis()}" else state.qrInviteToken
+            SessionManager.getInstance(context).savePrivacyDiscovery(
+                phoneDiscoveryEnabled = state.phoneDiscoveryEnabled,
+                chatPinSet = state.chatPinSet,
+                chatPinRequired = state.chatPinRequired,
+                qrInviteToken = newToken,
+                qrAutoExpireHours = autoExpireHours ?: state.qrAutoExpireHours,
+                qrExpiresAt = state.qrExpiresAt
+            )
+            _uiState.update {
+                it.copy(
+                    qrInviteToken = newToken,
+                    qrAutoExpireHours = autoExpireHours ?: it.qrAutoExpireHours,
+                    feedbackMessage = if (resetToken) "QR code reset" else "QR auto-reset schedule updated"
+                )
+            }
+            return
+        }
+
+        _uiState.update { it.copy(isResettingQr = true) }
+        viewModelScope.launch {
+            when (val res = accountRepository.resetQrInvite(context, resetToken = resetToken, autoExpireHours = autoExpireHours)) {
+                is NetworkResult.Success -> {
+                    _uiState.update {
+                        it.copy(
+                            isResettingQr = false,
+                            feedbackMessage = if (resetToken) "QR code reset" else "QR auto-reset updated"
+                        )
+                    }
+                }
+                is NetworkResult.Failure -> {
+                    _uiState.update {
+                        it.copy(
+                            isResettingQr = false,
+                            feedbackMessage = extractCleanError(res.message, "Failed to update QR invite.")
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     fun dismissAvatarError() {
         _uiState.update { it.copy(avatarUiError = null) }
     }

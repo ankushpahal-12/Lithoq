@@ -8,6 +8,8 @@ import android.media.AudioAttributes
 import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.Display
 import android.view.WindowManager
 
@@ -90,6 +92,36 @@ object DisplayPrivacyShield : Application.ActivityLifecycleCallbacks {
             }
         }
         return false
+    }
+
+    /**
+     * Registers a live [DisplayManager.DisplayListener] that notifies [onDisplayStateChanged]
+     * whenever an external/virtual display connects, changes, or disconnects.
+     * Returns an unregister callback for clean lifecycle disposal.
+     */
+    fun registerExternalDisplayListener(
+        context: Context,
+        onDisplayStateChanged: (Boolean) -> Unit
+    ): () -> Unit {
+        val displayManager = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        onDisplayStateChanged(isExternalOrVirtualDisplayActive(context))
+        if (displayManager == null) return {}
+
+        val listener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) {
+                onDisplayStateChanged(isExternalOrVirtualDisplayActive(context))
+            }
+
+            override fun onDisplayRemoved(displayId: Int) {
+                onDisplayStateChanged(isExternalOrVirtualDisplayActive(context))
+            }
+
+            override fun onDisplayChanged(displayId: Int) {
+                onDisplayStateChanged(isExternalOrVirtualDisplayActive(context))
+            }
+        }
+        displayManager.registerDisplayListener(listener, Handler(Looper.getMainLooper()))
+        return { displayManager.unregisterDisplayListener(listener) }
     }
 
     // =========================================================================

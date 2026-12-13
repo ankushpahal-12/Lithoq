@@ -20,7 +20,8 @@ data class ConversationRecord(
     val peerAvatarVersion: Long = 0L,
     val peerAvatarRootKey: ByteArray? = null,
     val peerAvatarLocalPath: String? = null,
-    val peerAvatarSha256: String? = null
+    val peerAvatarSha256: String? = null,
+    val isConfidential: Boolean = false
 )
 
 class ConversationDao(private val db: SQLiteDatabase) {
@@ -44,6 +45,7 @@ class ConversationDao(private val db: SQLiteDatabase) {
             if (record.peerAvatarRootKey != null) put("peer_avatar_root_key", record.peerAvatarRootKey) else putNull("peer_avatar_root_key")
             if (record.peerAvatarLocalPath != null) put("peer_avatar_local_path", record.peerAvatarLocalPath) else putNull("peer_avatar_local_path")
             if (record.peerAvatarSha256 != null) put("peer_avatar_sha256", record.peerAvatarSha256) else putNull("peer_avatar_sha256")
+            put("is_confidential", if (record.isConfidential) 1 else 0)
         }
         db.insertWithOnConflict("conversations", null, values, SQLiteDatabase.CONFLICT_REPLACE)
     }
@@ -96,7 +98,8 @@ class ConversationDao(private val db: SQLiteDatabase) {
             peerAvatarVersion = optLong("peer_avatar_version"),
             peerAvatarRootKey = optBlob("peer_avatar_root_key"),
             peerAvatarLocalPath = optString("peer_avatar_local_path"),
-            peerAvatarSha256 = optString("peer_avatar_sha256")
+            peerAvatarSha256 = optString("peer_avatar_sha256"),
+            isConfidential = optLong("is_confidential") == 1L
         )
     }
 
@@ -192,6 +195,25 @@ class ConversationDao(private val db: SQLiteDatabase) {
                 val idx = cursor.getColumnIndex("disappearing_seconds")
                 if (idx >= 0 && !cursor.isNull(idx)) cursor.getLong(idx) else 0L
             } else 0L
+        }
+    }
+
+    fun setConfidential(conversationId: String, isConfidential: Boolean) {
+        val values = ContentValues().apply {
+            put("is_confidential", if (isConfidential) 1 else 0)
+        }
+        db.update("conversations", values, "conversation_id = ?", arrayOf(conversationId))
+    }
+
+    fun isConfidential(conversationId: String): Boolean {
+        val query = "SELECT is_confidential FROM conversations WHERE conversation_id = ? LIMIT 1"
+        return db.rawQuery(query, arrayOf(conversationId)).use { cursor ->
+            if (cursor.moveToFirst()) {
+                val idx = cursor.getColumnIndex("is_confidential")
+                idx >= 0 && !cursor.isNull(idx) && cursor.getInt(idx) == 1
+            } else {
+                false
+            }
         }
     }
 }

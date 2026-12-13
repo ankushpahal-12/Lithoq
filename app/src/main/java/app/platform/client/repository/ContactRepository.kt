@@ -201,7 +201,7 @@ class ContactRepository(
         }) {
             is NetworkResult.Success -> {
                 val dto = result.data
-                if (myAccountId.isNotBlank() && dto.accountId.equals(myAccountId, ignoreCase = true)) {
+                if (myAccountId.isNotBlank() && dto.accountId.isNotBlank() && dto.accountId.equals(myAccountId, ignoreCase = true)) {
                     PeerLookupResult.Invalid("You cannot start a chat with your own account.")
                 } else if (!dto.status.equals("ACTIVE", ignoreCase = true)) {
                     PeerLookupResult.NotFound("This user account is currently unavailable.")
@@ -222,6 +222,79 @@ class ContactRepository(
             }
             is NetworkResult.Failure -> PeerLookupResult.NetworkFailure(result.message)
         }
+    }
+
+    /**
+     * Resolves an opaque QR payload (LQQR1:<token> or raw token) via identity-service without exposing mobile number.
+     */
+    suspend fun resolveQrInviteProfile(context: Context, rawQrPayload: String): PeerLookupResult = withContext(Dispatchers.IO) {
+        val cleanToken = extractQrInviteToken(rawQrPayload)
+            ?: return@withContext PeerLookupResult.Invalid("This QR code is not a valid Lithoq chat invite.")
+
+        val sessionManager = SessionManager.getInstance(context)
+        val myAccountId = sessionManager.getAccountId()?.trim().orEmpty()
+        val myUsername = sessionManager.getUsername()?.trim()?.removePrefix("@").orEmpty()
+
+        when (val result = NetworkModule.execute(context) { api ->
+            api.resolveQrInviteProfile(qrToken = cleanToken)
+        }) {
+            is NetworkResult.Success -> {
+                val dto = result.data
+                if ((myAccountId.isNotBlank() && dto.accountId.isNotBlank() && dto.accountId.equals(myAccountId, ignoreCase = true)) ||
+                    (myUsername.isNotBlank() && dto.username.removePrefix("@").equals(myUsername, ignoreCase = true))
+                ) {
+                    PeerLookupResult.Invalid("That's your own Lithoq QR code.")
+                } else if (!dto.status.equals("ACTIVE", ignoreCase = true)) {
+                    PeerLookupResult.NotFound("This user account is currently unavailable.")
+                } else {
+                    PeerLookupResult.Found(dto)
+                }
+            }
+            is NetworkResult.Failure.HttpError -> {
+                if (result.code == 400 || result.code == 404) {
+                    PeerLookupResult.NotFound("This QR code is expired or has been reset.")
+                } else {
+                    PeerLookupResult.NetworkFailure(result.message)
+                }
+            }
+            is NetworkResult.Failure -> PeerLookupResult.NetworkFailure(result.message)
+        }
+    }
+
+    /**
+     * Verifies target user's 4-digit Chat PIN (when required) to unlock their profile and start chatting.
+     */
+    suspend fun authorizePeerWithChatPin(
+        context: Context,
+        targetIdentifier: String? = null,
+        qrToken: String? = null,
+        pin: String? = null
+    ): NetworkResult<PeerProfileResponse> = withContext(Dispatchers.IO) {
+        val cleanQrToken = qrToken?.let { extractQrInviteToken(it) ?: it.trim() }?.takeIf { it.isNotBlank() }
+        val cleanIdentifier = targetIdentifier?.trim()?.takeIf { it.isNotBlank() }
+        NetworkModule.execute(context) { api ->
+            api.authorizePeerWithChatPin(
+                request = app.platform.client.core.network.api.AuthorizeChatPinRequest(
+                    targetIdentifier = cleanIdentifier,
+                    qrToken = cleanQrToken,
+                    pin = pin?.trim()
+                )
+            )
+        }
+    }
+
+    private fun extractQrInviteToken(raw: String): String? {
+        val trimmed = raw.trim()
+        if (trimmed.isBlank()) return null
+        val stripped = if (trimmed.startsWith("LQQR1:", ignoreCase = true)) {
+            trimmed.substring(6).trim()
+        } else if (trimmed.startsWith("lithoq://", ignoreCase = true)) {
+            val uri = runCatching { android.net.Uri.parse(trimmed) }.getOrNull()
+            uri?.getQueryParameter("t")?.trim().orEmpty()
+        } else {
+            trimmed
+        }
+        return stripped.takeIf { it.length in 8..64 && !it.contains('/') && !it.contains('?') }
     }
 
     /**

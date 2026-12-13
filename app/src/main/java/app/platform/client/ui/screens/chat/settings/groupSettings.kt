@@ -27,7 +27,9 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.platform.client.core.database.dao.GroupPolicyRecord
+import app.platform.client.core.security.privacy.ConfidentialChatPolicy
 import app.platform.client.ui.screens.chat.components.SovereignCircularAvatar
+import app.platform.client.ui.screens.chat.components.TurnOffConfidentialConfirmationSheet
 import app.platform.client.ui.screens.chat.components.group.GroupMemberItem
 import app.platform.client.ui.screens.chat.components.group.GroupRole
 import app.platform.client.ui.theme.LithoqMetrics
@@ -43,6 +45,7 @@ fun GroupSettingsScreen(
     groupAvatarLocalPath: String? = null,
     members: List<GroupMemberItem> = emptyList(),
     policies: GroupPolicyRecord = GroupPolicyRecord(groupId = ""),
+    canManageConfidential: Boolean = true,
     onUpdatePolicies: (GroupPolicyRecord) -> Unit = {},
     onSaveAdmins: (Set<String>) -> Unit = {}
 ) {
@@ -79,6 +82,10 @@ fun GroupSettingsScreen(
         var editSettingsOption by remember(policies.editSettingsRole) {
             mutableStateOf(if (policies.editSettingsRole == "ALL") "All members" else "Only admins")
         }
+        var isConfidential by remember(policies.isConfidential) {
+            mutableStateOf(policies.isConfidential)
+        }
+        var showTurnOffConfidentialConfirm by remember { mutableStateOf(false) }
 
         // Group Admins Dialog State
         var isAdminSheetOpen by remember { mutableStateOf(false) }
@@ -256,6 +263,81 @@ fun GroupSettingsScreen(
                     HorizontalDivider(color = dividerSubtle)
                 }
 
+                // SECTION: Confidentiality
+                item {
+                    SettingsCategoryBlock(
+                        title = "PRIVACY",
+                        headerColor = textSecondary,
+                        horizontalPadding = metrics.screenPaddingH
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(enabled = canManageConfidential) {
+                                    if (isConfidential) {
+                                        showTurnOffConfidentialConfirm = true
+                                    } else {
+                                        isConfidential = true
+                                        onUpdatePolicies(policies.copy(isConfidential = true))
+                                    }
+                                }
+                                .padding(horizontal = metrics.screenPaddingH, vertical = 13.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Lock,
+                                    contentDescription = null,
+                                    tint = if (canManageConfidential) primaryTeal else textMuted,
+                                    modifier = Modifier.size(21.dp)
+                                )
+                                Spacer(modifier = Modifier.width(16.dp))
+                                Column {
+                                    Text(
+                                        text = "Confidential chat",
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = textPrimary
+                                    )
+                                    Text(
+                                        text = if (!canManageConfidential) {
+                                            "Only group admins can change this setting"
+                                        } else {
+                                            ConfidentialChatPolicy.formatSettingSubtitle(isConfidential)
+                                        },
+                                        fontSize = 12.sp,
+                                        color = if (isConfidential && canManageConfidential) primaryTeal else textSecondary
+                                    )
+                                }
+                            }
+                            Switch(
+                                checked = isConfidential,
+                                enabled = canManageConfidential,
+                                onCheckedChange = { checked ->
+                                    if (checked) {
+                                        isConfidential = true
+                                        onUpdatePolicies(policies.copy(isConfidential = true))
+                                    } else {
+                                        showTurnOffConfidentialConfirm = true
+                                    }
+                                },
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = Color.White,
+                                    checkedTrackColor = primaryTeal,
+                                    uncheckedThumbColor = Color.White,
+                                    uncheckedTrackColor = Color(0xFFCBD5E1),
+                                    uncheckedBorderColor = Color.Transparent
+                                )
+                            )
+                        }
+                    }
+                    HorizontalDivider(color = dividerSubtle)
+                }
+
                 // SECTION 3: Managing the group
                 item {
                     SettingsCategoryBlock(
@@ -289,6 +371,15 @@ fun GroupSettingsScreen(
                 }
             }
         }
+
+        TurnOffConfidentialConfirmationSheet(
+            isOpen = showTurnOffConfidentialConfirm,
+            onConfirmTurnOff = {
+                isConfidential = false
+                onUpdatePolicies(policies.copy(isConfidential = false))
+            },
+            onDismiss = { showTurnOffConfidentialConfirm = false }
+        )
 
         // Group Admins Selection Sheet
         if (isAdminSheetOpen) {

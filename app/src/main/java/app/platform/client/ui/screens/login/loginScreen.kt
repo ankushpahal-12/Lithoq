@@ -1,6 +1,7 @@
 package app.platform.client.ui.screens.login
 
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.foundation.background
@@ -43,6 +44,7 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import app.platform.client.core.crypto.vault.BackupStorageTarget
 import app.platform.client.core.network.NetworkEnvironmentConfig
 import app.platform.client.core.security.sim.SimBindingManager
 import app.platform.client.ui.theme.LithoqMetrics
@@ -79,6 +81,30 @@ fun LoginScreen(
         } else {
             viewModel.showSimPermissionRequiredModal()
         }
+    }
+
+    val driveConsentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        viewModel.onGoogleDriveConsentResult(context, result.resultCode, result.data)
+    }
+
+    val localRestoreLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        viewModel.onLocalRestoreUriSelected(context, uri)
+    }
+
+    LaunchedEffect(uiState.pendingDriveConsentIntent) {
+        val pending = uiState.pendingDriveConsentIntent ?: return@LaunchedEffect
+        viewModel.consumePendingDriveConsent()
+        driveConsentLauncher.launch(IntentSenderRequest.Builder(pending.intentSender).build())
+    }
+
+    LaunchedEffect(uiState.pendingLocalRestorePicker) {
+        if (!uiState.pendingLocalRestorePicker) return@LaunchedEffect
+        viewModel.consumePendingLocalRestorePicker()
+        localRestoreLauncher.launch(arrayOf("*/*"))
     }
 
     val runWithSimPermission: (() -> Unit) -> Unit = { action ->
@@ -596,9 +622,12 @@ fun LoginScreen(
                                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                             Text(
                                                 text = if (backupStatus != null) {
-                                                    "${backupStatus.conversationCount} chats • ${backupStatus.messageCount} messages"
+                                                    val src = BackupStorageTarget.fromWire(backupStatus.storageProvider).displayLabel
+                                                    val driveHint = backupStatus.maskedDriveEmail?.trim()?.takeIf { it.isNotEmpty() }
+                                                    val srcWithHint = if (driveHint != null) "$src ($driveHint)" else src
+                                                    "${backupStatus.conversationCount} chats • ${backupStatus.messageCount} messages • $srcWithHint"
                                                 } else {
-                                                    "Encrypted cloud chat backup found"
+                                                    "Encrypted chat backup found"
                                                 },
                                                 fontSize = 13.sp,
                                                 fontWeight = FontWeight.SemiBold,
@@ -613,6 +642,43 @@ fun LoginScreen(
                                     }
 
                                     Spacer(modifier = Modifier.height(16.dp))
+
+                                    if (uiState.showWebDavRestoreInputs ||
+                                        BackupStorageTarget.fromWire(backupStatus?.storageProvider) == BackupStorageTarget.BYO_WEBDAV
+                                    ) {
+                                        OutlinedTextField(
+                                            value = uiState.webDavUrlInput,
+                                            onValueChange = { viewModel.onWebDavUrlChanged(it) },
+                                            modifier = Modifier.fillMaxWidth(),
+                                            label = { Text("HTTPS WebDAV / Nextcloud URL") },
+                                            singleLine = true,
+                                            shape = RoundedCornerShape(12.dp)
+                                        )
+                                        Spacer(modifier = Modifier.height(8.dp))
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            OutlinedTextField(
+                                                value = uiState.webDavUsernameInput,
+                                                onValueChange = { viewModel.onWebDavUsernameChanged(it) },
+                                                modifier = Modifier.weight(1f),
+                                                label = { Text("Username") },
+                                                singleLine = true,
+                                                shape = RoundedCornerShape(12.dp)
+                                            )
+                                            OutlinedTextField(
+                                                value = uiState.webDavPasswordInput,
+                                                onValueChange = { viewModel.onWebDavPasswordChanged(it) },
+                                                modifier = Modifier.weight(1f),
+                                                label = { Text("App Password") },
+                                                singleLine = true,
+                                                visualTransformation = PasswordVisualTransformation(),
+                                                shape = RoundedCornerShape(12.dp)
+                                            )
+                                        }
+                                        Spacer(modifier = Modifier.height(14.dp))
+                                    }
 
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
@@ -717,6 +783,21 @@ fun LoginScreen(
                                             fontWeight = FontWeight.Bold,
                                             color = Color.White
                                         )
+                                    }
+                                    if (uiState.showSwitchDriveAccountButton) {
+                                        Spacer(modifier = Modifier.height(10.dp))
+                                        OutlinedButton(
+                                            onClick = { viewModel.switchGoogleAccountForChatRestore(context) },
+                                            modifier = Modifier.fillMaxWidth(),
+                                            shape = RoundedCornerShape(14.dp)
+                                        ) {
+                                            Text(
+                                                text = "Switch Google Account",
+                                                fontSize = 14.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = primaryTeal
+                                            )
+                                        }
                                     }
 
                                     Spacer(modifier = Modifier.height(8.dp))
