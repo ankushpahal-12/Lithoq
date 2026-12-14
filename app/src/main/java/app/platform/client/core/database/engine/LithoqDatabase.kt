@@ -31,7 +31,7 @@ class LithoqDatabase private constructor(
 
     companion object {
         const val DATABASE_NAME = "lithoq_sovereign_identity.db"
-        const val DATABASE_VERSION = 13
+        const val DATABASE_VERSION = 14
 
         @Volatile
         private var instance: LithoqDatabase? = null
@@ -82,7 +82,10 @@ class LithoqDatabase private constructor(
             (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
         }.getOrDefault(false)
         try {
-            TamperDetector.assertPristineForDatabaseMount(isDebuggableApp)
+            TamperDetector.assertPristineForDatabaseMount(
+                isDebuggableApp = isDebuggableApp,
+                context = context
+            )
         } catch (sec: SecurityException) {
             runCatching { close() }
             throw sec
@@ -549,6 +552,9 @@ class LithoqDatabase private constructor(
         if (oldVersion < 13) {
             applyConfidentialChatSchemaV13(db)
         }
+        if (oldVersion < 14) {
+            try { db.execSQL("ALTER TABLE peer_call_wakeup_tokens ADD COLUMN pq_call_push_key BLOB;") } catch (_: Exception) {}
+        }
     }
 
     private fun applyConfidentialChatSchemaV13(db: SQLiteDatabase) {
@@ -574,6 +580,7 @@ class LithoqDatabase private constructor(
                 issued_at INTEGER NOT NULL,
                 expires_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL,
+                pq_call_push_key BLOB,
                 PRIMARY KEY (peer_account_id, device_tag)
             );
             """.trimIndent()

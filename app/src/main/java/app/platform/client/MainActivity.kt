@@ -11,6 +11,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
@@ -31,6 +32,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -167,6 +169,8 @@ class MainActivity : FragmentActivity() {
                     var magicLoginToken by rememberSaveable { mutableStateOf<String?>(null) }
                     var emergencyDialogTitle by remember { mutableStateOf<String?>(null) }
                     var emergencyDialogMessage by remember { mutableStateOf<String?>(null) }
+                    var pendingSensitiveDeepLink by remember { mutableStateOf<Pair<DeepLinkAction, String>?>(null) }
+                    var isExecutingSensitiveDeepLink by remember { mutableStateOf(false) }
                     var showFullScreenCallPrompt by remember { mutableStateOf(false) }
                     val accountRepository = remember { AccountRepository() }
                     val coroutineScope = rememberCoroutineScope()
@@ -315,8 +319,15 @@ class MainActivity : FragmentActivity() {
                         onDispose { this@MainActivity.lifecycle.removeObserver(observer) }
                     }
 
-                    LaunchedEffect(pendingDeepLinkUri) {
+                    LaunchedEffect(pendingDeepLinkUri, isAppUnlocked, currentDestination) {
                         val uri = pendingDeepLinkUri ?: return@LaunchedEffect
+                        val sessionMgr = SessionManager.getInstance(this@MainActivity)
+                        val blockedByAppLock = !isAppUnlocked &&
+                            DuressSecurityManager.isAppLockEnabled(this@MainActivity) &&
+                            (currentDestination == AppDestination.MAIN || sessionMgr.isLoggedIn())
+                        if (blockedByAppLock) {
+                            return@LaunchedEffect
+                        }
                         pendingDeepLinkUri = null
                         val configuredHost = try {
                             java.net.URI(NetworkModule.baseUrl).host?.takeIf { it.isNotBlank() }
@@ -338,49 +349,32 @@ class MainActivity : FragmentActivity() {
                             )
                         } ?: return@LaunchedEffect
                         val token = validated.token
+                        val activeAuthenticatedSession = currentDestination == AppDestination.MAIN || sessionMgr.isLoggedIn()
 
                         when (validated.action) {
                             DeepLinkAction.MAGIC_VERIFY -> {
-                                magicVerifyToken = token
-                                currentDestination = AppDestination.CREATE_ACCOUNT
+                                if (activeAuthenticatedSession) {
+                                    emergencyDialogTitle = "Sign Out Required"
+                                    emergencyDialogMessage =
+                                        "Account verification links cannot override an active signed-in session. Sign out first before switching accounts."
+                                } else {
+                                    magicVerifyToken = token
+                                    currentDestination = AppDestination.CREATE_ACCOUNT
+                                }
                             }
                             DeepLinkAction.MAGIC_LOGIN -> {
-                                magicLoginToken = token
-                                currentDestination = AppDestination.LOGIN
-                            }
-                            DeepLinkAction.EMERGENCY_REVOKE -> {
-                                coroutineScope.launch {
-                                    when (val res = accountRepository.executeEmergencyRevokeToken(this@MainActivity, token)) {
-                                        is NetworkResult.Success -> {
-                                            emergencyDialogTitle = "Device Session Revoked"
-                                            emergencyDialogMessage = res.data.message.ifBlank {
-                                                "The unrecognized device session was immediately terminated."
-                                            }
-                                        }
-                                        is NetworkResult.Failure -> {
-                                            emergencyDialogTitle = "Emergency Revoke Failed"
-                                            emergencyDialogMessage = res.message
-                                        }
-                                    }
+                                if (activeAuthenticatedSession) {
+                                    emergencyDialogTitle = "Sign Out Required"
+                                    emergencyDialogMessage =
+                                        "Sign-in links cannot hijack an active signed-in session. Sign out first before signing into another account."
+                                } else {
+                                    magicLoginToken = token
+                                    currentDestination = AppDestination.LOGIN
                                 }
                             }
+                            DeepLinkAction.EMERGENCY_REVOKE,
                             DeepLinkAction.PANIC_LOCK -> {
-                                coroutineScope.launch {
-                                    when (val res = accountRepository.executeEmergencyPanicLockToken(this@MainActivity, token)) {
-                                        is NetworkResult.Success -> {
-                                            currentDestination = AppDestination.WELCOME
-                                            emergencyDialogTitle = "Emergency Panic Lock Activated"
-                                            emergencyDialogMessage = listOfNotNull(
-                                                res.data.message.takeIf { it.isNotBlank() },
-                                                res.data.unlockInstructions?.takeIf { it.isNotBlank() }
-                                            ).joinToString("\n\n")
-                                        }
-                                        is NetworkResult.Failure -> {
-                                            emergencyDialogTitle = "Panic Lock Failed"
-                                            emergencyDialogMessage = res.message
-                                        }
-                                    }
-                                }
+                                pendingSensitiveDeepLink = validated.action to token
                             }
                         }
                     }
@@ -519,6 +513,112 @@ class MainActivity : FragmentActivity() {
                                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1E758C))
                             ) {
                                 Text("Allow", color = Color.White, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+
+                    val activeSensitiveLink = pendingSensitiveDeepLink
+                    SettingsBottomSheet(
+                        isOpen = activeSensitiveLink != null,
+                        onDismiss = {
+                            if (!isExecutingSensitiveDeepLink) {
+                                pendingSensitiveDeepLink = null
+                            }
+                        },
+                        title = when (activeSensitiveLink?.first) {
+                            DeepLinkAction.PANIC_LOCK -> "Confirm Emergency Panic Lock?"
+                            DeepLinkAction.EMERGENCY_REVOKE -> "Confirm Emergency Session Revoke?"
+                            else -> ""
+                        },
+                        icon = Icons.Default.Security,
+                        iconTint = Color(0xFFDC2626),
+                        iconBgColor = Color(0xFFFEF2F2)
+                    ) {
+                        val action = activeSensitiveLink?.first
+                        val token = activeSensitiveLink?.second.orEmpty()
+                        Text(
+                            text = when (action) {
+                                DeepLinkAction.PANIC_LOCK ->
+                                    "This emergency link will immediately freeze your entire account across all devices until Sovereign Recovery is completed. Only proceed if you intentionally triggered this alert."
+                                DeepLinkAction.EMERGENCY_REVOKE ->
+                                    "This security link will terminate the unrecognized device session referenced by the alert token."
+                                else -> ""
+                            },
+                            color = Color(0xFF475569),
+                            fontSize = 13.sp,
+                            lineHeight = 19.sp
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = { pendingSensitiveDeepLink = null },
+                                enabled = !isExecutingSensitiveDeepLink,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = LithoqMetrics.smallButtonMinHeight),
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Text("Cancel", fontWeight = FontWeight.SemiBold)
+                            }
+                            Button(
+                                onClick = {
+                                    if (isExecutingSensitiveDeepLink || token.isBlank() || action == null) return@Button
+                                    isExecutingSensitiveDeepLink = true
+                                    coroutineScope.launch {
+                                        try {
+                                            when (action) {
+                                                DeepLinkAction.EMERGENCY_REVOKE -> {
+                                                    when (val res = accountRepository.executeEmergencyRevokeToken(this@MainActivity, token)) {
+                                                        is NetworkResult.Success -> {
+                                                            emergencyDialogTitle = "Device Session Revoked"
+                                                            emergencyDialogMessage = res.data.message.ifBlank {
+                                                                "The unrecognized device session was immediately terminated."
+                                                            }
+                                                        }
+                                                        is NetworkResult.Failure -> {
+                                                            emergencyDialogTitle = "Emergency Revoke Failed"
+                                                            emergencyDialogMessage = res.message
+                                                        }
+                                                    }
+                                                }
+                                                DeepLinkAction.PANIC_LOCK -> {
+                                                    when (val res = accountRepository.executeEmergencyPanicLockToken(this@MainActivity, token)) {
+                                                        is NetworkResult.Success -> {
+                                                            currentDestination = AppDestination.WELCOME
+                                                            emergencyDialogTitle = "Emergency Panic Lock Activated"
+                                                            emergencyDialogMessage = listOfNotNull(
+                                                                res.data.message.takeIf { it.isNotBlank() },
+                                                                res.data.unlockInstructions?.takeIf { it.isNotBlank() }
+                                                            ).joinToString("\n\n")
+                                                        }
+                                                        is NetworkResult.Failure -> {
+                                                            emergencyDialogTitle = "Panic Lock Failed"
+                                                            emergencyDialogMessage = res.message
+                                                        }
+                                                    }
+                                                }
+                                                else -> Unit
+                                            }
+                                        } finally {
+                                            isExecutingSensitiveDeepLink = false
+                                            pendingSensitiveDeepLink = null
+                                        }
+                                    }
+                                },
+                                enabled = !isExecutingSensitiveDeepLink,
+                                modifier = Modifier
+                                    .weight(1.3f)
+                                    .heightIn(min = LithoqMetrics.smallButtonMinHeight),
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626))
+                            ) {
+                                Text(
+                                    text = if (action == DeepLinkAction.PANIC_LOCK) "Lock Account" else "Revoke Session",
+                                    color = Color.White,
+                                    fontWeight = FontWeight.Bold
+                                )
                             }
                         }
                     }

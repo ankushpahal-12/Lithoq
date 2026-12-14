@@ -736,7 +736,7 @@ class ChatViewModel(
         ) {
             return
         }
-        val forwardedContent = SovereignChunkCrypto.anonymizeMediaDescriptor(message.text)
+        val baseForwardedContent = SovereignChunkCrypto.anonymizeMediaDescriptor(message.text)
         if (isUiTestMode(context)) {
             val now = System.currentTimeMillis()
             val timeStr = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date(now))
@@ -744,7 +744,7 @@ class ChatViewModel(
                 val existing = demoThreads.getOrPut(targetId) { DemoTestChatData.getInitialMessages(targetId, now) }
                 val fwdMsg = ChatMessage(
                     id = "demo_fwd_${UUID.randomUUID().toString().take(8)}",
-                    text = forwardedContent,
+                    text = baseForwardedContent,
                     senderName = "Me",
                     isFromMe = true,
                     timestamp = timeStr,
@@ -758,16 +758,35 @@ class ChatViewModel(
             return
         }
         viewModelScope.launch {
+            val signedForwardContent = try {
+                withContext(Dispatchers.IO) {
+                    messageRepository.prepareForwardedMediaContent(context, baseForwardedContent)
+                }
+            } catch (_: Exception) {
+                return@launch
+            }
             for (targetId in targetChatIds) {
                 try {
                     messageRepository.sendMessage(
                         context = context,
                         conversationId = targetId,
                         peerAccountId = targetId,
-                        text = forwardedContent
+                        text = signedForwardContent
                     )
                 } catch (_: Exception) {}
             }
+        }
+    }
+
+    private fun resolveExpectedMediaSender(context: Context, rawDescriptor: String): String? {
+        val matchingMsg = _uiState.value.messages.firstOrNull { it.text == rawDescriptor }
+            ?: _uiState.value.activeSingleViewerMessage?.takeIf { it.text == rawDescriptor }
+            ?: return null
+        return when {
+            matchingMsg.isFromMe -> SessionManager.getInstance(context).getAccountId()
+            matchingMsg.senderAccountId.isNotBlank() -> matchingMsg.senderAccountId
+            !_uiState.value.isGroup && _uiState.value.peerId.isNotBlank() -> _uiState.value.peerId
+            else -> null
         }
     }
 
@@ -1872,7 +1891,8 @@ class ChatViewModel(
                     targetFile = localFile,
                     onProgress = { progress ->
                         updateTransferProgress(progress.copy(fileName = displayNames.primaryName))
-                    }
+                    },
+                    expectedSenderAccountId = resolveExpectedMediaSender(context, rawDescriptor)
                 )
 
                 res.onSuccess { downloadedFile ->
@@ -2317,7 +2337,8 @@ class ChatViewModel(
                     targetFile = ephemFile,
                     onProgress = { progress ->
                         updateTransferProgress(progress.copy(fileName = labelName))
-                    }
+                    },
+                    expectedSenderAccountId = resolveExpectedMediaSender(context, rawDescriptor)
                 )
                 res.onSuccess { downloaded ->
                     lastTransferErrors.remove(ticketId)

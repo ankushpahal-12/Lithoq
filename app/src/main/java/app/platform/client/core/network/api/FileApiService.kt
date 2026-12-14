@@ -2,10 +2,19 @@ package app.platform.client.core.network.api
 
 import android.content.Context
 import app.platform.client.core.crypto.pow.HashcashSolver
+import app.platform.client.core.crypto.pqc.MlDsaEngine
+import app.platform.client.core.database.dao.IdentityKeyDao
+import app.platform.client.core.database.dao.PeerIdentityTrustDao
 import app.platform.client.core.network.NetworkModule
 import app.platform.client.core.network.transport.CensorshipResilientTransportManager
 import app.platform.client.core.network.transport.TransportMode
 import app.platform.client.core.security.antiforensic.SecureZeroizer
+import app.platform.client.core.security.storage.FailClosedEncryptedPrefs
+import app.platform.client.core.session.SessionManager
+import net.zetetic.database.sqlcipher.SQLiteDatabase
+import org.bouncycastle.crypto.digests.SHA3Digest
+import org.bouncycastle.crypto.macs.HMac
+import org.bouncycastle.crypto.params.KeyParameter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
@@ -34,6 +43,7 @@ import java.security.spec.X509EncodedKeySpec
 import java.time.Instant
 import java.util.Arrays
 import java.util.Base64
+import java.util.Locale
 import java.util.UUID
 import javax.crypto.Cipher
 import javax.crypto.KeyAgreement
@@ -314,7 +324,18 @@ data class EncryptedPointerEnvelope(
     val dur: Long = 0L,
     val wf: String = "",
     val vo: Boolean = false,
-    val fp: Boolean = false
+    val fp: Boolean = false,
+    val cr: String = "",
+    val cs: String = "",
+    val fw: String = "",
+    val fs: String = ""
+)
+
+data class MediaProvenanceResult(
+    val accepted: Boolean,
+    val reason: String = "",
+    val isSignedV3: Boolean = false,
+    val isForwarded: Boolean = false
 )
 
 data class ParsedMediaDescriptor(
@@ -718,17 +739,57 @@ object SovereignChunkCrypto {
         return bytesToHex(mac.doFinal())
     }
 
+    fun computeCommitTagHexV3(
+        fileMasterKey: ByteArray,
+        blobId: UUID,
+        realChunks: Int,
+        paddedChunks: Int,
+        totalPlainBytes: Long,
+        mimeType: String,
+        viewOnce: Boolean,
+        flattenPdf: Boolean,
+        merkleRootHex: String
+    ): String {
+        val vo01 = if (viewOnce) 1 else 0
+        val fp01 = if (flattenPdf) 1 else 0
+        val safeMime = mimeType.trim().replace(":", "_").lowercase(Locale.ROOT)
+        val canonical = "lithoq-commit-v3|${blobId.toString().lowercase(Locale.ROOT)}|" +
+            "$realChunks|$paddedChunks|$totalPlainBytes|$safeMime|$vo01|$fp01|" +
+            merkleRootHex.trim().lowercase(Locale.ROOT)
+        return hmacSha3_512Hex(fileMasterKey, canonical.toByteArray(StandardCharsets.UTF_8))
+    }
+
     fun verifyCommitTag(
         fileMasterKey: ByteArray,
         blobId: UUID,
         realChunks: Int,
         paddedChunks: Int,
         merkleRootHex: String,
-        expectedCommitTagHex: String
+        expectedCommitTagHex: String,
+        envelopeVersion: Int = 2,
+        totalPlainBytes: Long = 0L,
+        mimeType: String = "",
+        viewOnce: Boolean = false,
+        flattenPdf: Boolean = false
     ): Boolean {
-        val actual = computeCommitTagHex(fileMasterKey, blobId, realChunks, paddedChunks, merkleRootHex)
-            .toByteArray(StandardCharsets.UTF_8)
-        val expected = expectedCommitTagHex.trim().lowercase().toByteArray(StandardCharsets.UTF_8)
+        val actual = if (envelopeVersion >= 3) {
+            if (expectedCommitTagHex.trim().length != 128) return false
+            computeCommitTagHexV3(
+                fileMasterKey = fileMasterKey,
+                blobId = blobId,
+                realChunks = realChunks,
+                paddedChunks = paddedChunks,
+                totalPlainBytes = totalPlainBytes,
+                mimeType = mimeType,
+                viewOnce = viewOnce,
+                flattenPdf = flattenPdf,
+                merkleRootHex = merkleRootHex
+            ).toByteArray(StandardCharsets.UTF_8)
+        } else {
+            computeCommitTagHex(fileMasterKey, blobId, realChunks, paddedChunks, merkleRootHex)
+                .toByteArray(StandardCharsets.UTF_8)
+        }
+        val expected = expectedCommitTagHex.trim().lowercase(Locale.ROOT).toByteArray(StandardCharsets.UTF_8)
         return MessageDigest.isEqual(actual, expected)
     }
 
@@ -795,6 +856,44 @@ object SovereignChunkCrypto {
         initialLeafHashes: List<ByteArray> = emptyList(),
         onChunkVerified: (suspend (chunkIndex: Int, leafHashBytes: ByteArray, bytesDecryptedSoFar: Long) -> Unit)? = null,
         fetchChunk: suspend (chunkIndex: Int) -> ByteArray
+    ) = decryptChunksStreamingChecked(
+        blobId = blobId,
+        fileMasterKey = fileMasterKey,
+        baseNonce = baseNonce,
+        realChunks = realChunks,
+        paddedChunks = paddedChunks,
+        totalPlainBytes = totalPlainBytes,
+        merkleRootHex = merkleRootHex,
+        expectedCommitTagHex = expectedCommitTagHex,
+        envelopeVersion = 2,
+        mimeType = "",
+        viewOnce = false,
+        flattenPdf = false,
+        output = output,
+        startChunkIndex = startChunkIndex,
+        initialLeafHashes = initialLeafHashes,
+        onChunkVerified = onChunkVerified,
+        fetchChunk = fetchChunk
+    )
+
+    suspend fun decryptChunksStreamingChecked(
+        blobId: UUID,
+        fileMasterKey: ByteArray,
+        baseNonce: ByteArray,
+        realChunks: Int,
+        paddedChunks: Int,
+        totalPlainBytes: Long,
+        merkleRootHex: String,
+        expectedCommitTagHex: String,
+        envelopeVersion: Int,
+        mimeType: String,
+        viewOnce: Boolean,
+        flattenPdf: Boolean,
+        output: java.io.OutputStream,
+        startChunkIndex: Int = 0,
+        initialLeafHashes: List<ByteArray> = emptyList(),
+        onChunkVerified: (suspend (chunkIndex: Int, leafHashBytes: ByteArray, bytesDecryptedSoFar: Long) -> Unit)? = null,
+        fetchChunk: suspend (chunkIndex: Int) -> ByteArray
     ) {
         if (totalPlainBytes <= 0L || totalPlainBytes > MAX_FILE_BYTES) {
             throw FileTransferException(FileTransferFailureReason.SAFETY_CHECK_FAILED, "Invalid file length")
@@ -814,7 +913,20 @@ object SovereignChunkCrypto {
             throw FileTransferException(FileTransferFailureReason.SAFETY_CHECK_FAILED, "Chunk/size mismatch")
         }
 
-        if (!verifyCommitTag(fileMasterKey, blobId, realChunks, paddedChunks, merkleRootHex, expectedCommitTagHex)) {
+        if (!verifyCommitTag(
+                fileMasterKey = fileMasterKey,
+                blobId = blobId,
+                realChunks = realChunks,
+                paddedChunks = paddedChunks,
+                merkleRootHex = merkleRootHex,
+                expectedCommitTagHex = expectedCommitTagHex,
+                envelopeVersion = envelopeVersion,
+                totalPlainBytes = totalPlainBytes,
+                mimeType = mimeType,
+                viewOnce = viewOnce,
+                flattenPdf = flattenPdf
+            )
+        ) {
             throw FileTransferException(FileTransferFailureReason.SAFETY_CHECK_FAILED, "Commit verification failed")
         }
 
@@ -980,7 +1092,7 @@ object SovereignChunkCrypto {
         val extra = if (parts.size > 6) parts.subList(6, parts.size).joinToString(":") else ""
 
         val parsedEnvelope = tryDecodeEnvelope(extra)
-        return if (parsedEnvelope != null && parsedEnvelope.v == 2) {
+        return if (parsedEnvelope != null && parsedEnvelope.v >= 2) {
             ParsedMediaDescriptor(
                 isV2 = true,
                 mimeType = mimeType,
@@ -1063,6 +1175,340 @@ object SovereignChunkCrypto {
     }
 
     fun sha256Hex(bytes: ByteArray): String = bytesToHex(MessageDigest.getInstance("SHA-256").digest(bytes))
+
+    fun sha3_256Hex(bytes: ByteArray): String {
+        val digest = SHA3Digest(256)
+        digest.update(bytes, 0, bytes.size)
+        val out = ByteArray(32)
+        digest.doFinal(out, 0)
+        return bytesToHex(out)
+    }
+
+    private fun hmacSha3_512Hex(key: ByteArray, message: ByteArray): String {
+        val hmac = HMac(SHA3Digest(512))
+        hmac.init(KeyParameter(key))
+        hmac.update(message, 0, message.size)
+        val out = ByteArray(64)
+        hmac.doFinal(out, 0)
+        return bytesToHex(out)
+    }
+
+    private const val MEDIA_PROVENANCE_PIN_PREFS = "lithoq_media_provenance_pins"
+    private const val PIN_KEY_PREFIX = "v3_pin_"
+
+    fun isPeerSignedMediaPinned(context: Context, peerAccountId: String): Boolean {
+        val normalized = peerAccountId.trim().lowercase(Locale.ROOT)
+        if (normalized.isBlank()) return false
+        return try {
+            FailClosedEncryptedPrefs.open(context, MEDIA_PROVENANCE_PIN_PREFS)
+                .getBoolean("$PIN_KEY_PREFIX$normalized", false)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun markPeerSignedMediaPinned(context: Context, peerAccountId: String) {
+        val normalized = peerAccountId.trim().lowercase(Locale.ROOT)
+        if (normalized.isBlank()) return
+        try {
+            val prefs = FailClosedEncryptedPrefs.open(context, MEDIA_PROVENANCE_PIN_PREFS)
+            val key = "$PIN_KEY_PREFIX$normalized"
+            if (!prefs.getBoolean(key, false)) {
+                prefs.edit().putBoolean(key, true).apply()
+            }
+        } catch (_: Exception) {
+            // Best effort inside encrypted storage; never downgrade verification fail behavior.
+        }
+    }
+
+    fun buildCreatorManifestBytes(
+        creatorAccountId: String,
+        blobId: String,
+        mimeType: String,
+        merkleRootHex: String,
+        envelope: EncryptedPointerEnvelope
+    ): ByteArray {
+        val crUpper = creatorAccountId.trim().uppercase(Locale.ROOT)
+        val blobLower = blobId.trim().lowercase(Locale.ROOT)
+        val mimeLower = mimeType.trim().replace(":", "_").lowercase(Locale.ROOT)
+        val merkleLower = merkleRootHex.trim().lowercase(Locale.ROOT)
+        val ctLower = envelope.ct.trim().lowercase(Locale.ROOT)
+        val ivTrim = envelope.iv.trim()
+        val vo01 = if (envelope.vo) 1 else 0
+        val fp01 = if (envelope.fp) 1 else 0
+        val tbHash = sha3_256Hex(envelope.tb.trim().toByteArray(StandardCharsets.UTF_8))
+        val wfHash = sha3_256Hex(envelope.wf.trim().toByteArray(StandardCharsets.UTF_8))
+        val canonical = "LITHOQ_MEDIA_MANIFEST_V1|$crUpper|$blobLower|$mimeLower|$merkleLower|$ctLower|" +
+            "${envelope.n}|${envelope.p}|${envelope.sz}|$ivTrim|${envelope.dur}|$vo01|$fp01|$tbHash|$wfHash"
+        return canonical.toByteArray(StandardCharsets.UTF_8)
+    }
+
+    fun signCreatorEnvelopeV3(
+        creatorAccountId: String,
+        blobId: String,
+        mimeType: String,
+        merkleRootHex: String,
+        envelope: EncryptedPointerEnvelope,
+        mldsaPrivateKey: ByteArray,
+        mldsaPublicKey: ByteArray? = null
+    ): EncryptedPointerEnvelope {
+        val crNorm = creatorAccountId.trim()
+        require(crNorm.isNotBlank()) { "Creator account ID required for v3 media provenance" }
+        val baseV3 = envelope.copy(v = 3, cr = crNorm, fw = "", fs = "")
+        val manifest = buildCreatorManifestBytes(crNorm, blobId, mimeType, merkleRootHex, baseV3)
+        val sigBytes = MlDsaEngine.sign(manifest, mldsaPrivateKey, mldsaPublicKey)
+        val sigB64 = Base64.getUrlEncoder().withoutPadding().encodeToString(sigBytes)
+        return baseV3.copy(cs = sigB64)
+    }
+
+    fun buildForwarderManifestBytes(
+        forwarderAccountId: String,
+        creatorAccountId: String,
+        blobId: String,
+        commitTagHex: String,
+        merkleRootHex: String,
+        creatorSigB64Url: String
+    ): ByteArray {
+        val fwUpper = forwarderAccountId.trim().uppercase(Locale.ROOT)
+        val crUpper = creatorAccountId.trim().uppercase(Locale.ROOT)
+        val blobLower = blobId.trim().lowercase(Locale.ROOT)
+        val ctLower = commitTagHex.trim().lowercase(Locale.ROOT)
+        val merkleLower = merkleRootHex.trim().lowercase(Locale.ROOT)
+        val csHash = sha3_256Hex(creatorSigB64Url.trim().toByteArray(StandardCharsets.UTF_8))
+        val canonical = "LITHOQ_MEDIA_FWD_V1|$fwUpper|$crUpper|$blobLower|$ctLower|$merkleLower|$csHash"
+        return canonical.toByteArray(StandardCharsets.UTF_8)
+    }
+
+    fun signForwardDescriptorV3(
+        rawDescriptor: String,
+        forwarderAccountId: String,
+        mldsaPrivateKey: ByteArray,
+        mldsaPublicKey: ByteArray? = null
+    ): String {
+        val parsed = decodeDescriptor(rawDescriptor) ?: return rawDescriptor
+        val env = parsed.envelope ?: return rawDescriptor
+        if (!parsed.isV2) return rawDescriptor
+        if (env.vo) {
+            throw IllegalStateException("View-once media cannot be forwarded")
+        }
+        val fwNorm = forwarderAccountId.trim()
+        require(fwNorm.isNotBlank()) { "Forwarder account ID required" }
+
+        val manifest = buildForwarderManifestBytes(
+            forwarderAccountId = fwNorm,
+            creatorAccountId = env.cr,
+            blobId = parsed.blobId,
+            commitTagHex = env.ct,
+            merkleRootHex = parsed.merkleRootHex,
+            creatorSigB64Url = env.cs
+        )
+        val sigBytes = MlDsaEngine.sign(manifest, mldsaPrivateKey, mldsaPublicKey)
+        val sigB64 = Base64.getUrlEncoder().withoutPadding().encodeToString(sigBytes)
+        val updatedEnv = env.copy(fw = fwNorm, fs = sigB64)
+
+        val masterKeyBytes = decodeBase64Flexible(parsed.fileMasterKeyB64)
+        return try {
+            encodeV2ChatPointer(
+                mimeType = parsed.mimeType,
+                blobId = parsed.blobId,
+                downloadToken = parsed.downloadToken,
+                fileMasterKey = masterKeyBytes,
+                merkleRootHex = parsed.merkleRootHex,
+                fileName = parsed.fileName,
+                envelope = updatedEnv
+            )
+        } finally {
+            SecureZeroizer.wipe(masterKeyBytes)
+        }
+    }
+
+    fun verifyMediaDescriptorProvenance(
+        context: Context,
+        db: SQLiteDatabase,
+        expectedSenderAccountId: String?,
+        rawText: String,
+        checkAntiDowngradePin: Boolean = true
+    ): MediaProvenanceResult {
+        if (!rawText.startsWith("[MEDIA:")) {
+            return MediaProvenanceResult(accepted = true)
+        }
+        val parsed = decodeDescriptor(rawText)
+            ?: return MediaProvenanceResult(accepted = false, reason = "Malformed media descriptor")
+
+        val expectedSender = expectedSenderAccountId?.trim()?.takeIf { it.isNotBlank() }
+        val ownAccountId = try {
+            SessionManager.getInstance(context).getAccountId()?.trim()?.takeIf { it.isNotBlank() }
+        } catch (_: Exception) {
+            null
+        }
+        val ownMldsaPublicKey = try {
+            IdentityKeyDao(db).getIdentityKeys()?.mldsaPublicKey
+        } catch (_: Exception) {
+            null
+        }
+        val isSelfSender = expectedSender != null && ownAccountId != null &&
+            expectedSender.equals(ownAccountId, ignoreCase = true)
+
+        val peerTrustDao = PeerIdentityTrustDao(db)
+        fun resolveTrustedMldsaKey(accountId: String): ByteArray? {
+            val clean = accountId.trim()
+            if (clean.isBlank()) return null
+            if (ownAccountId != null && clean.equals(ownAccountId, ignoreCase = true)) {
+                if (ownMldsaPublicKey != null && ownMldsaPublicKey.isNotEmpty()) {
+                    return ownMldsaPublicKey
+                }
+            }
+            val trust = peerTrustDao.getPeerTrust(clean)
+                ?: peerTrustDao.getPeerTrust(clean.lowercase(Locale.ROOT))
+                ?: peerTrustDao.getPeerTrust(clean.uppercase(Locale.ROOT))
+            return trust?.pqcIdentityKeyPublic?.takeIf { it.isNotEmpty() }
+        }
+
+        val env = parsed.envelope
+        if (!parsed.isV2 || env == null) {
+            if (checkAntiDowngradePin && expectedSender != null && !isSelfSender &&
+                isPeerSignedMediaPinned(context, expectedSender)
+            ) {
+                return MediaProvenanceResult(
+                    accepted = false,
+                    reason = "Blocked media descriptor downgrade to v1 from pinned peer"
+                )
+            }
+            return MediaProvenanceResult(accepted = true)
+        }
+
+        if (env.ct.isBlank() || env.iv.isBlank()) {
+            return MediaProvenanceResult(accepted = false, reason = "Missing media key commitment or IV")
+        }
+
+        val isForwarded = env.fw.isNotBlank() ||
+            env.fs.isNotBlank() ||
+            (expectedSender != null && env.cr.isNotBlank() && !env.cr.equals(expectedSender, ignoreCase = true))
+
+        if (env.v >= 3) {
+            try {
+                UUID.fromString(parsed.blobId.trim())
+            } catch (_: Exception) {
+                return MediaProvenanceResult(accepted = false, reason = "Invalid v3 media blob ID")
+            }
+            val ctClean = env.ct.trim().lowercase(Locale.ROOT)
+            if (ctClean.length != 128 || !ctClean.all { it in '0'..'9' || it in 'a'..'f' }) {
+                return MediaProvenanceResult(accepted = false, reason = "Invalid v3 HmacSHA3-512 commit tag")
+            }
+            if (env.cr.isBlank() || env.cs.isBlank()) {
+                return MediaProvenanceResult(accepted = false, reason = "Missing v3 creator provenance signature")
+            }
+            val csBytes = try {
+                decodeBase64Flexible(env.cs)
+            } catch (_: Exception) {
+                return MediaProvenanceResult(accepted = false, reason = "Invalid v3 creator signature encoding")
+            }
+            if (csBytes.size != 2420) {
+                return MediaProvenanceResult(accepted = false, reason = "Invalid v3 creator signature length")
+            }
+            val crManifest = buildCreatorManifestBytes(env.cr, parsed.blobId, parsed.mimeType, parsed.merkleRootHex, env)
+
+            if (isForwarded) {
+                if (env.vo) {
+                    return MediaProvenanceResult(accepted = false, reason = "View-once media cannot be forwarded")
+                }
+                if (env.fw.isBlank() || env.fs.isBlank()) {
+                    return MediaProvenanceResult(accepted = false, reason = "Missing v3 forwarder provenance signature")
+                }
+                if (expectedSender != null && !env.fw.equals(expectedSender, ignoreCase = true)) {
+                    return MediaProvenanceResult(accepted = false, reason = "Forwarder identity mismatch")
+                }
+                val fwKey = resolveTrustedMldsaKey(env.fw)
+                    ?: return MediaProvenanceResult(accepted = false, reason = "Missing pinned ML-DSA-44 key for forwarder")
+                val fsBytes = try {
+                    decodeBase64Flexible(env.fs)
+                } catch (_: Exception) {
+                    return MediaProvenanceResult(accepted = false, reason = "Invalid v3 forwarder signature encoding")
+                }
+                val fwManifest = buildForwarderManifestBytes(
+                    forwarderAccountId = env.fw,
+                    creatorAccountId = env.cr,
+                    blobId = parsed.blobId,
+                    commitTagHex = env.ct,
+                    merkleRootHex = parsed.merkleRootHex,
+                    creatorSigB64Url = env.cs
+                )
+                if (!MlDsaEngine.verify(fwManifest, fsBytes, fwKey)) {
+                    return MediaProvenanceResult(accepted = false, reason = "Invalid v3 forwarder ML-DSA-44 signature")
+                }
+                // Verify original creator locally if already in trust store (no :8081 lookup)
+                val crKey = resolveTrustedMldsaKey(env.cr)
+                if (crKey != null && !MlDsaEngine.verify(crManifest, csBytes, crKey)) {
+                    return MediaProvenanceResult(
+                        accepted = false,
+                        reason = "Invalid creator ML-DSA-44 signature on forwarded media"
+                    )
+                }
+            } else {
+                if (expectedSender != null && !env.cr.equals(expectedSender, ignoreCase = true)) {
+                    return MediaProvenanceResult(accepted = false, reason = "Creator identity mismatch")
+                }
+                val crKey = resolveTrustedMldsaKey(env.cr)
+                    ?: return MediaProvenanceResult(accepted = false, reason = "Missing pinned ML-DSA-44 key for creator")
+                if (!MlDsaEngine.verify(crManifest, csBytes, crKey)) {
+                    return MediaProvenanceResult(accepted = false, reason = "Invalid v3 creator ML-DSA-44 signature")
+                }
+            }
+
+            if (expectedSender != null && !isSelfSender) {
+                markPeerSignedMediaPinned(context, expectedSender)
+            }
+            return MediaProvenanceResult(accepted = true, isSignedV3 = true, isForwarded = isForwarded)
+        }
+
+        // Legacy v2 handling: block stripped v3 fields, verify v2 forwarder provenance if present,
+        // and block unforwarded/unsigned downgrades from v3+ pinned peers.
+        if (env.cr.isNotBlank() || env.cs.isNotBlank() || env.ct.trim().length == 128) {
+            return MediaProvenanceResult(accepted = false, reason = "Inconsistent legacy media envelope fields")
+        }
+
+        if (env.fw.isNotBlank() || env.fs.isNotBlank()) {
+            if (env.vo) {
+                return MediaProvenanceResult(accepted = false, reason = "View-once media cannot be forwarded")
+            }
+            if (env.fw.isBlank() || env.fs.isBlank()) {
+                return MediaProvenanceResult(accepted = false, reason = "Incomplete forwarder provenance on v2 media")
+            }
+            if (expectedSender != null && !env.fw.equals(expectedSender, ignoreCase = true)) {
+                return MediaProvenanceResult(accepted = false, reason = "Forwarder identity mismatch on v2 media")
+            }
+            val fwKey = resolveTrustedMldsaKey(env.fw)
+                ?: return MediaProvenanceResult(accepted = false, reason = "Missing pinned ML-DSA-44 key for v2 forwarder")
+            val fsBytes = try {
+                decodeBase64Flexible(env.fs)
+            } catch (_: Exception) {
+                return MediaProvenanceResult(accepted = false, reason = "Invalid v2 forwarder signature encoding")
+            }
+            val fwManifest = buildForwarderManifestBytes(
+                forwarderAccountId = env.fw,
+                creatorAccountId = env.cr,
+                blobId = parsed.blobId,
+                commitTagHex = env.ct,
+                merkleRootHex = parsed.merkleRootHex,
+                creatorSigB64Url = env.cs
+            )
+            if (!MlDsaEngine.verify(fwManifest, fsBytes, fwKey)) {
+                return MediaProvenanceResult(accepted = false, reason = "Invalid forwarder ML-DSA-44 signature on v2 media")
+            }
+            return MediaProvenanceResult(accepted = true, isSignedV3 = false, isForwarded = true)
+        }
+
+        if (checkAntiDowngradePin && expectedSender != null && !isSelfSender &&
+            isPeerSignedMediaPinned(context, expectedSender)
+        ) {
+            return MediaProvenanceResult(
+                accepted = false,
+                reason = "Blocked media descriptor downgrade to v${env.v} from pinned peer"
+            )
+        }
+
+        return MediaProvenanceResult(accepted = true, isSignedV3 = false, isForwarded = false)
+    }
 
     private fun tryDecodeEnvelope(raw: String): EncryptedPointerEnvelope? {
         if (raw.isBlank() || raw.startsWith("http", ignoreCase = true)) return null

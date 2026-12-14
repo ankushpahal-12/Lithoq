@@ -681,9 +681,7 @@ object PushNotificationCoordinator {
                         return
                     }
                 }
-            } else if (mode == app.platform.client.core.call.service.CallMode.GROUP_SFU_TREEKEM &&
-                !event.sealedInvite.isNullOrBlank()
-            ) {
+            } else if (mode == app.platform.client.core.call.service.CallMode.GROUP_SFU_TREEKEM) {
                 val groupRes = app.platform.client.core.call.crypto.GroupCallTreeKemCoordinator
                     .verifyCompactGroupInvite(context, event.sealedInvite)
                 when {
@@ -693,6 +691,10 @@ object PushNotificationCoordinator {
                     }
                     groupRes.invite != null -> {
                         val inv = groupRes.invite
+                        if (!event.groupId.isNullOrBlank() && inv.groupId != event.groupId) {
+                            Log.w(TAG, "Suppressed GROUP_SFU_TREEKEM invite with mismatched groupId ($callId).")
+                            return
+                        }
                         resolvedGroupId = inv.groupId
                         resolvedPeerAccountId = inv.hostAccountId
                         resolvedCandidateName = inv.groupTitle.ifBlank { resolvedCandidateName }

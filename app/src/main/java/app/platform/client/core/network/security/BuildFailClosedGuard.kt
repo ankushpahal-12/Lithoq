@@ -58,6 +58,8 @@ object BuildFailClosedGuard {
         val hasRealPins = cfg.spkiPins.isNotEmpty() && !SovereignCertificatePinner.containsPlaceholderPins(cfg.spkiPins)
         val hasManifestPins = SignedManifestVerifier.resolveConfiguredPins(context).isComplete()
         val playIntegrityConfigured = PlayIntegrityAttestor.readConfiguredCloudProjectNumber(context) != null
+        val apkSigningCertConfigured = app.platform.client.core.security.tamper.TamperDetector
+            .hasConfiguredApkSigningCertDigest(context)
         val tamperClean = try {
             TamperDetector.evaluateIntegrity().isClean
         } catch (_: Throwable) {
@@ -83,6 +85,16 @@ object BuildFailClosedGuard {
             }
             if (!playIntegrityConfigured) {
                 violations.add("Google Play Integrity project number (LITHOQ_PLAY_CLOUD_PROJECT_NUMBER) is required in release builds")
+            }
+            if (!apkSigningCertConfigured) {
+                violations.add("APK signing certificate SHA-256 digest (LITHOQ_APK_SIGNING_CERT_SHA256) is required in release builds")
+            } else {
+                val apkCertError = runCatching {
+                    app.platform.client.core.security.tamper.TamperDetector.verifyApkSigningCertificate(context)
+                }.exceptionOrNull()
+                if (apkCertError != null) {
+                    violations.add(apkCertError.message ?: "APK signing certificate SHA-256 verification failed")
+                }
             }
             if (TamperDetector.isDebugBypassEnabled || DeviceEnvironmentGuard.isDebugBypassEnabled) {
                 violations.add("Runtime debug bypasses must be disabled in release builds")

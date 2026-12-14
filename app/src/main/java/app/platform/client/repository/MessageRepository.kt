@@ -2815,11 +2815,15 @@ class MessageRepository(
                 )
             }
             val merkleRootHex = SovereignChunkCrypto.computeMerkleRootHex(merkleLeaves)
-            val commitTagHex = SovereignChunkCrypto.computeCommitTagHex(
-                fileMasterKey = secrets.fileMasterKey,
-                blobId = secrets.blobId,
+            val commitTagHex = computeSignedMediaCommitTag(
+                context = context,
+                secrets = secrets,
                 realChunks = realChunks,
                 paddedChunks = paddedChunks,
+                totalPlainBytes = totalPlainBytes,
+                mimeType = mimeType,
+                viewOnce = viewOnce,
+                strictFlattenPdf = strictFlattenPdf,
                 merkleRootHex = merkleRootHex
             )
 
@@ -2893,18 +2897,21 @@ class MessageRepository(
             }
 
             val baseNonceB64Url = Base64.getUrlEncoder().withoutPadding().encodeToString(secrets.baseNonce)
-            val envelope = EncryptedPointerEnvelope(
-                v = 2,
-                n = realChunks,
-                p = paddedChunks,
-                sz = totalPlainBytes,
-                iv = baseNonceB64Url,
-                ct = commitTagHex,
-                tb = if (viewOnce) "" else blurredThumbB64Url,
-                dur = durationMs.coerceAtLeast(0L),
-                wf = if (viewOnce) "" else waveformB64Url,
-                vo = viewOnce,
-                fp = strictFlattenPdf
+            val envelope = buildSignedMediaEnvelope(
+                context = context,
+                blobId = blobIdStr,
+                mimeType = mimeType,
+                merkleRootHex = merkleRootHex,
+                realChunks = realChunks,
+                paddedChunks = paddedChunks,
+                totalPlainBytes = totalPlainBytes,
+                baseNonceB64Url = baseNonceB64Url,
+                commitTagHex = commitTagHex,
+                blurredThumbB64Url = if (viewOnce) "" else blurredThumbB64Url,
+                durationMs = durationMs.coerceAtLeast(0L),
+                waveformB64Url = if (viewOnce) "" else waveformB64Url,
+                viewOnce = viewOnce,
+                strictFlattenPdf = strictFlattenPdf
             )
             val mediaDescriptor = SovereignChunkCrypto.encodeV2ChatPointer(
                 mimeType = mimeType,
@@ -3150,11 +3157,15 @@ class MessageRepository(
 
             val merkleLeaves = leafHashes.map { it ?: throw IllegalStateException("Missing chunk leaf hash.") }
             val merkleRootHex = SovereignChunkCrypto.computeMerkleRootHex(merkleLeaves)
-            val commitTagHex = SovereignChunkCrypto.computeCommitTagHex(
-                fileMasterKey = secrets.fileMasterKey,
-                blobId = secrets.blobId,
+            val commitTagHex = computeSignedMediaCommitTag(
+                context = context,
+                secrets = secrets,
                 realChunks = realChunks,
                 paddedChunks = paddedChunks,
+                totalPlainBytes = totalPlainBytes,
+                mimeType = mimeType,
+                viewOnce = viewOnce,
+                strictFlattenPdf = strictFlattenPdf,
                 merkleRootHex = merkleRootHex
             )
 
@@ -3168,18 +3179,21 @@ class MessageRepository(
             }
 
             val baseNonceB64Url = Base64.getUrlEncoder().withoutPadding().encodeToString(secrets.baseNonce)
-            val envelope = EncryptedPointerEnvelope(
-                v = 2,
-                n = realChunks,
-                p = paddedChunks,
-                sz = totalPlainBytes,
-                iv = baseNonceB64Url,
-                ct = commitTagHex,
-                tb = if (viewOnce) "" else blurredThumbB64Url,
-                dur = durationMs.coerceAtLeast(0L),
-                wf = if (viewOnce) "" else waveformB64Url,
-                vo = viewOnce,
-                fp = strictFlattenPdf
+            val envelope = buildSignedMediaEnvelope(
+                context = context,
+                blobId = blobIdStr,
+                mimeType = mimeType,
+                merkleRootHex = merkleRootHex,
+                realChunks = realChunks,
+                paddedChunks = paddedChunks,
+                totalPlainBytes = totalPlainBytes,
+                baseNonceB64Url = baseNonceB64Url,
+                commitTagHex = commitTagHex,
+                blurredThumbB64Url = if (viewOnce) "" else blurredThumbB64Url,
+                durationMs = durationMs.coerceAtLeast(0L),
+                waveformB64Url = if (viewOnce) "" else waveformB64Url,
+                viewOnce = viewOnce,
+                strictFlattenPdf = strictFlattenPdf
             )
             val mediaDescriptor = SovereignChunkCrypto.encodeV2ChatPointer(
                 mimeType = mimeType,
@@ -3228,12 +3242,39 @@ class MessageRepository(
         context: Context,
         rawDescriptor: String,
         targetFile: java.io.File,
-        onProgress: ((MediaTransferProgress) -> Unit)? = null
+        onProgress: ((MediaTransferProgress) -> Unit)? = null,
+        expectedSenderAccountId: String? = null
     ): Result<java.io.File> = withContext(Dispatchers.IO) {
         val parsed = SovereignChunkCrypto.decodeDescriptor(rawDescriptor)
             ?: return@withContext Result.failure(
                 FileTransferException(FileTransferFailureReason.SAFETY_CHECK_FAILED, "Invalid media descriptor")
             )
+        val provenance = try {
+            val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
+            SovereignChunkCrypto.verifyMediaDescriptorProvenance(
+                context = context,
+                db = db,
+                expectedSenderAccountId = expectedSenderAccountId,
+                rawText = rawDescriptor,
+                checkAntiDowngradePin = false
+            )
+        } catch (e: Exception) {
+            return@withContext Result.failure(
+                FileTransferException(
+                    FileTransferFailureReason.SAFETY_CHECK_FAILED,
+                    "Unable to verify media provenance",
+                    cause = e
+                )
+            )
+        }
+        if (!provenance.accepted) {
+            return@withContext Result.failure(
+                FileTransferException(
+                    FileTransferFailureReason.SAFETY_CHECK_FAILED,
+                    provenance.reason.ifBlank { "Media provenance verification failed" }
+                )
+            )
+        }
 
         val (partFile, leavesFile) = ChatFileHelper.resolveDownloadPartFiles(context, parsed.blobId)
         val isVolatileViewOnce = parsed.envelope?.vo == true || targetFile.canonicalPath.contains("view_once_ephemeral")
@@ -3385,6 +3426,10 @@ class MessageRepository(
                             totalPlainBytes = env.sz,
                             merkleRootHex = parsed.merkleRootHex,
                             expectedCommitTagHex = env.ct,
+                            envelopeVersion = env.v,
+                            mimeType = parsed.mimeType,
+                            viewOnce = env.vo,
+                            flattenPdf = env.fp,
                             output = outStream,
                             startChunkIndex = startChunkIndex,
                             initialLeafHashes = initialLeaves,
@@ -3688,7 +3733,7 @@ class MessageRepository(
         sequenceNumber: Long,
         now: Long,
         existingConv: ConversationRecord?
-    ): ChatMessage {
+    ): ChatMessage? {
         val conversationDao = ConversationDao(db)
         val messageDao = MessageDao(db)
         val unwrapped = ConfidentialChatPolicy.unwrapInboundContent(rawDecryptedText)
@@ -3732,6 +3777,16 @@ class MessageRepository(
         }
 
         val cleanText = unwrapped.cleanContent
+        val mediaProvenance = SovereignChunkCrypto.verifyMediaDescriptorProvenance(
+            context = context,
+            db = db,
+            expectedSenderAccountId = peerAccountId,
+            rawText = cleanText,
+            checkAntiDowngradePin = true
+        )
+        if (!mediaProvenance.accepted) {
+            return null
+        }
         val convLocked = existingConv?.isConfidential == true || conversationDao.isConfidential(conversationId)
         val msgIsConfidential = unwrapped.isTaggedConfidential || convLocked
         conversationDao.updateLastMessage(conversationId, cleanText, now, incrementUnread = true)
@@ -3959,7 +4014,7 @@ class MessageRepository(
                 sequenceNumber = sequenceNumber,
                 now = now,
                 existingConv = conv
-            )
+            ) ?: return@withContext null
             BlindCallTokenManager.sendOwnCallTokenToPeerAsync(context, senderAccountId)
             inboundChatMsg
         } catch (_: Exception) {
@@ -4438,6 +4493,16 @@ class MessageRepository(
         }
 
         val cleanGroupContent = unwrappedGroup.cleanContent
+        val groupMediaProvenance = SovereignChunkCrypto.verifyMediaDescriptorProvenance(
+            context = context,
+            db = db,
+            expectedSenderAccountId = storedSenderAccountId,
+            rawText = cleanGroupContent,
+            checkAntiDowngradePin = true
+        )
+        if (!groupMediaProvenance.accepted) {
+            return GroupInboundOutcome(message = null, shouldAck = true)
+        }
         val groupLocked = conversationDao.isConfidential(conversationId) ||
             GroupPolicyDao(db).getPolicies(conversationId).isConfidential
         val msgIsConfidential = unwrappedGroup.isTaggedConfidential || groupLocked
@@ -4713,7 +4778,9 @@ class MessageRepository(
                                 getMessagingService(context).submitDeliveryReceipt(receiptReq)
                             } catch (_: Exception) {}
 
-                            emit(inboundChatMsg)
+                            if (inboundChatMsg != null) {
+                                emit(inboundChatMsg)
+                            }
                             break
                         }
                     }
@@ -4941,7 +5008,9 @@ class MessageRepository(
                         now = now,
                         existingConv = convRecord
                     )
-                    newMessages.add(inboundChatMsg)
+                    if (inboundChatMsg != null) {
+                        newMessages.add(inboundChatMsg)
+                    }
 
                     // Pop-and-shred delivery ACK + OTR Plausible Deniability MAC disclosure (sealed metadata)
                     try {
@@ -6246,6 +6315,11 @@ class MessageRepository(
     suspend fun broadcastCallTokenSync(
         context: Context,
         payloadBytes: ByteArray
+    ): Int = broadcastPerPeerCallTokenSync(context) { payloadBytes }
+
+    suspend fun broadcastPerPeerCallTokenSync(
+        context: Context,
+        payloadForPeer: (peerAccountId: String) -> ByteArray
     ): Int = withContext(Dispatchers.IO) {
         val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
         val myAccountId = SessionManager.getInstance(context).getAccountId()
@@ -6279,17 +6353,19 @@ class MessageRepository(
 
         var deliveredPeers = 0
         for (peerId in candidatePeers) {
+            val peerPayload = runCatching { payloadForPeer(peerId) }.getOrNull() ?: continue
             val ok = runCatching {
                 sendSealedAvatarDescriptorToPeer(
                     context = context,
                     db = db,
                     recipientAccountId = peerId,
                     frameType = FrameType.PROFILE_KEY_SYNC,
-                    descriptorBytes = payloadBytes,
+                    descriptorBytes = peerPayload,
                     myKeys = myKeys
                 )
                 true
             }.getOrDefault(false)
+            SecureZeroizer.wipe(peerPayload)
             if (ok) deliveredPeers++
         }
         deliveredPeers
@@ -6564,6 +6640,123 @@ class MessageRepository(
             }
         } catch (_: Exception) {
             emptyList()
+        }
+    }
+
+    private fun resolveLocalMediaSigner(context: Context): Triple<String, ByteArray, ByteArray?>? {
+        return try {
+            val accountId = SessionManager.getInstance(context).getAccountId()?.trim()
+                ?.takeIf { it.isNotBlank() } ?: return null
+            val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
+            val idKeys = IdentityKeyDao(db).getIdentityKeys() ?: return null
+            val mldsaPriv = idKeys.mldsaPrivateKey?.takeIf { it.isNotEmpty() } ?: return null
+            Triple(accountId, mldsaPriv, idKeys.mldsaPublicKey)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun computeSignedMediaCommitTag(
+        context: Context,
+        secrets: SovereignChunkCrypto.FileSessionSecrets,
+        realChunks: Int,
+        paddedChunks: Int,
+        totalPlainBytes: Long,
+        mimeType: String,
+        viewOnce: Boolean,
+        strictFlattenPdf: Boolean,
+        merkleRootHex: String
+    ): String {
+        val signer = resolveLocalMediaSigner(context)
+        return try {
+            if (signer != null) {
+                SovereignChunkCrypto.computeCommitTagHexV3(
+                    fileMasterKey = secrets.fileMasterKey,
+                    blobId = secrets.blobId,
+                    realChunks = realChunks,
+                    paddedChunks = paddedChunks,
+                    totalPlainBytes = totalPlainBytes,
+                    mimeType = mimeType,
+                    viewOnce = viewOnce,
+                    flattenPdf = strictFlattenPdf,
+                    merkleRootHex = merkleRootHex
+                )
+            } else {
+                SovereignChunkCrypto.computeCommitTagHex(
+                    fileMasterKey = secrets.fileMasterKey,
+                    blobId = secrets.blobId,
+                    realChunks = realChunks,
+                    paddedChunks = paddedChunks,
+                    merkleRootHex = merkleRootHex
+                )
+            }
+        } finally {
+            signer?.second?.let { SecureZeroizer.wipe(it) }
+        }
+    }
+
+    private fun buildSignedMediaEnvelope(
+        context: Context,
+        blobId: String,
+        mimeType: String,
+        merkleRootHex: String,
+        realChunks: Int,
+        paddedChunks: Int,
+        totalPlainBytes: Long,
+        baseNonceB64Url: String,
+        commitTagHex: String,
+        blurredThumbB64Url: String,
+        durationMs: Long,
+        waveformB64Url: String,
+        viewOnce: Boolean,
+        strictFlattenPdf: Boolean
+    ): EncryptedPointerEnvelope {
+        val baseEnvelope = EncryptedPointerEnvelope(
+            v = 2,
+            n = realChunks,
+            p = paddedChunks,
+            sz = totalPlainBytes,
+            iv = baseNonceB64Url,
+            ct = commitTagHex,
+            tb = blurredThumbB64Url,
+            dur = durationMs,
+            wf = waveformB64Url,
+            vo = viewOnce,
+            fp = strictFlattenPdf
+        )
+        val signer = resolveLocalMediaSigner(context) ?: return baseEnvelope
+        return try {
+            if (commitTagHex.trim().length != 128) {
+                baseEnvelope
+            } else {
+                SovereignChunkCrypto.signCreatorEnvelopeV3(
+                    creatorAccountId = signer.first,
+                    blobId = blobId,
+                    mimeType = mimeType,
+                    merkleRootHex = merkleRootHex,
+                    envelope = baseEnvelope,
+                    mldsaPrivateKey = signer.second,
+                    mldsaPublicKey = signer.third
+                )
+            }
+        } finally {
+            SecureZeroizer.wipe(signer.second)
+        }
+    }
+
+    fun prepareForwardedMediaContent(context: Context, rawText: String): String {
+        val anonymized = SovereignChunkCrypto.anonymizeMediaDescriptor(rawText)
+        if (!anonymized.startsWith("[MEDIA:")) return anonymized
+        val signer = resolveLocalMediaSigner(context) ?: return anonymized
+        return try {
+            SovereignChunkCrypto.signForwardDescriptorV3(
+                rawDescriptor = anonymized,
+                forwarderAccountId = signer.first,
+                mldsaPrivateKey = signer.second,
+                mldsaPublicKey = signer.third
+            )
+        } finally {
+            SecureZeroizer.wipe(signer.second)
         }
     }
 

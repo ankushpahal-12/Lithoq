@@ -73,6 +73,7 @@ class SettingsViewModel(
     private var loadedForAccountId: String? = null
     private var pendingUploadPin: String? = null
     private var pendingUploadZeroFriction: Boolean = false
+    private var pendingActionAfterStorageConnect: PendingBackupAction? = null
     private var pendingPinChangeCurrentPin: String? = null
     private var pendingPinChangeNewPin: String? = null
     private var pendingPinChangeInProgress: Boolean = false
@@ -81,6 +82,7 @@ class SettingsViewModel(
     override fun onCleared() {
         super.onCleared()
         pendingUploadPin = null
+        pendingActionAfterStorageConnect = null
         pendingPinChangeCurrentPin = null
         pendingPinChangeNewPin = null
         pendingPinChangeInProgress = false
@@ -755,6 +757,7 @@ class SettingsViewModel(
     }
 
     fun setChatBackupViewMode(mode: ChatBackupViewMode) {
+        pendingActionAfterStorageConnect = null
         _uiState.update {
             it.copy(
                 chatBackupError = null,
@@ -764,6 +767,7 @@ class SettingsViewModel(
     }
 
     fun dismissChatBackupSheet() {
+        pendingActionAfterStorageConnect = null
         _uiState.update {
             it.copy(
                 chatBackupPinInput = "",
@@ -783,6 +787,7 @@ class SettingsViewModel(
     }
 
     fun openStoragePickerSheet() {
+        pendingActionAfterStorageConnect = null
         _uiState.update {
             it.copy(
                 chatBackupError = null,
@@ -792,12 +797,19 @@ class SettingsViewModel(
     }
 
     fun selectLocalBackupTargetDirect(context: Context) {
+        val resumeAction = pendingActionAfterStorageConnect
+        pendingActionAfterStorageConnect = null
         selectBackupStorageTarget(context, BackupStorageTarget.LOCAL_FILE)
         _uiState.update {
             it.copy(
                 feedbackMessage = "Storage set to Local .lqb3 file on this phone.",
                 chatBackup = it.chatBackup.copy(activeSheet = ChatBackupSheet.NONE)
             )
+        }
+        when (resumeAction) {
+            PendingBackupAction.UPLOAD -> onChatBackupUploadTapped(context)
+            PendingBackupAction.RESTORE -> onChatBackupRestoreTapped()
+            null -> Unit
         }
     }
 
@@ -811,6 +823,7 @@ class SettingsViewModel(
             webDavPass = state.webDavPasswordInput
         )
         if (!storageReady) {
+            pendingActionAfterStorageConnect = PendingBackupAction.UPLOAD
             _uiState.update {
                 it.copy(
                     chatBackupError = null,
@@ -822,6 +835,7 @@ class SettingsViewModel(
             }
             return
         }
+        pendingActionAfterStorageConnect = null
 
         val hasCloudBackup = ChatBackupFormatters.hasActiveCloudBackup(state.chatBackupStatus)
         val armed = state.isCustodySplitArmedLocally
@@ -871,6 +885,7 @@ class SettingsViewModel(
             webDavPass = state.webDavPasswordInput
         )
         if (!storageReady) {
+            pendingActionAfterStorageConnect = PendingBackupAction.RESTORE
             _uiState.update {
                 it.copy(
                     chatBackupError = null,
@@ -882,6 +897,7 @@ class SettingsViewModel(
             }
             return
         }
+        pendingActionAfterStorageConnect = null
         _uiState.update {
             it.copy(
                 chatRestorePinInput = "",
@@ -1194,6 +1210,11 @@ class SettingsViewModel(
 
         val hasCloudBackup = ChatBackupFormatters.hasActiveCloudBackup(state.chatBackupStatus)
         if (!hasCloudBackup || state.isDemoMode) {
+            val staged = pendingUploadPin
+            if (staged != null && cur != staged) {
+                _uiState.update { it.copy(chatBackupError = "Current 6-digit PIN does not match.") }
+                return
+            }
             pendingUploadPin = next
             pendingPinChangeCurrentPin = null
             pendingPinChangeNewPin = null
@@ -1343,6 +1364,7 @@ class SettingsViewModel(
         activeTransferJob?.cancel()
         activeTransferJob = null
         pendingUploadPin = null
+        pendingActionAfterStorageConnect = null
         pendingPinChangeCurrentPin = null
         pendingPinChangeNewPin = null
         pendingPinChangeInProgress = false
@@ -1445,13 +1467,26 @@ class SettingsViewModel(
         val state = _uiState.value
         if (state.isConnectingGoogleDrive || state.isDemoMode) return
         val resumeRestore = switchAccount && state.chatRestorePinInput.length == 6
-        _uiState.update { it.copy(isConnectingGoogleDrive = true, chatBackupError = null) }
+        val resumeAction = if (!switchAccount && !resumeRestore) pendingActionAfterStorageConnect else null
+        _uiState.update {
+            it.copy(
+                isConnectingGoogleDrive = true,
+                chatBackupError = null,
+                chatBackup = if (it.chatBackup.activeSheet == ChatBackupSheet.NOT_CONNECTED_ERROR) {
+                    it.chatBackup.copy(activeSheet = ChatBackupSheet.NONE)
+                } else {
+                    it.chatBackup
+                }
+            )
+        }
         viewModelScope.launch {
             when (val auth = GoogleDriveAuthManager.authorizeDriveAppData(context, forceAccountPicker = switchAccount)) {
                 is GoogleDriveAuthManager.DriveAuthOutcome.Authorized -> {
+                    pendingActionAfterStorageConnect = null
                     val accountId = SessionManager.getInstance(context).getAccountId().orEmpty()
                     if (accountId.isNotBlank()) {
                         BackupStoragePreferences.markDriveConnected(context, accountId, true)
+                        BackupStoragePreferences.saveSelectedTarget(context, accountId, BackupStorageTarget.GOOGLE_DRIVE_APPDATA)
                         BackupStoragePreferences.clearBackupAttention(context)
                     }
                     val maskedHint = chatBackupRepository.refreshDriveMaskedEmailHint(context, auth.accessToken)
@@ -1471,8 +1506,10 @@ class SettingsViewModel(
                             }
                         )
                     }
-                    if (resumeRestore) {
-                        downloadAndDecryptChats(context, driveAccessToken = auth.accessToken)
+                    when {
+                        resumeRestore -> downloadAndDecryptChats(context, driveAccessToken = auth.accessToken)
+                        resumeAction == PendingBackupAction.UPLOAD -> onChatBackupUploadTapped(context)
+                        resumeAction == PendingBackupAction.RESTORE -> onChatBackupRestoreTapped()
                     }
                 }
                 is GoogleDriveAuthManager.DriveAuthOutcome.ResolutionRequired -> {
@@ -1485,6 +1522,7 @@ class SettingsViewModel(
                     }
                 }
                 is GoogleDriveAuthManager.DriveAuthOutcome.Unavailable -> {
+                    pendingActionAfterStorageConnect = null
                     _uiState.update {
                         it.copy(
                             isConnectingGoogleDrive = false,
@@ -1526,6 +1564,8 @@ class SettingsViewModel(
     fun onGoogleDriveConsentActivityResult(context: Context, resultCode: Int, data: Intent?) {
         val resumeUpload = _uiState.value.pendingDriveUploadAfterConsent
         val resumeRestore = _uiState.value.pendingDriveRestoreAfterConsent
+        val resumeBlockedAction = pendingActionAfterStorageConnect
+        pendingActionAfterStorageConnect = null
         _uiState.update {
             it.copy(
                 pendingDriveConsentIntent = null,
@@ -1547,6 +1587,22 @@ class SettingsViewModel(
         viewModelScope.launch {
             GoogleDriveAuthManager.parseResolutionResult(context, data).fold(
                 onSuccess = { token ->
+                    val accountId = SessionManager.getInstance(context).getAccountId().orEmpty()
+                    if (accountId.isNotBlank()) {
+                        BackupStoragePreferences.markDriveConnected(context, accountId, true)
+                        BackupStoragePreferences.saveSelectedTarget(context, accountId, BackupStorageTarget.GOOGLE_DRIVE_APPDATA)
+                        BackupStoragePreferences.clearBackupAttention(context)
+                    }
+                    val maskedHint = chatBackupRepository.refreshDriveMaskedEmailHint(context, token)
+                    _uiState.update {
+                        it.copy(
+                            isDriveConnected = true,
+                            driveMaskedEmailHint = maskedHint ?: it.driveMaskedEmailHint,
+                            backupAttention = null,
+                            showDriveAccountMismatchSwitch = false,
+                            selectedBackupStorageTarget = BackupStorageTarget.GOOGLE_DRIVE_APPDATA
+                        )
+                    }
                     when {
                         resumeUpload && pendingPinChangeInProgress -> submitChangeUnifiedPin(context, driveAccessToken = token)
                         resumeUpload -> uploadEncryptedChatsInternal(
@@ -1558,19 +1614,8 @@ class SettingsViewModel(
                         )
                         resumeRestore -> downloadAndDecryptChats(context, driveAccessToken = token)
                         else -> {
-                            val accountId = SessionManager.getInstance(context).getAccountId().orEmpty()
-                            if (accountId.isNotBlank()) {
-                                BackupStoragePreferences.markDriveConnected(context, accountId, true)
-                                BackupStoragePreferences.saveSelectedTarget(context, accountId, BackupStorageTarget.GOOGLE_DRIVE_APPDATA)
-                                BackupStoragePreferences.clearBackupAttention(context)
-                            }
-                            val maskedHint = chatBackupRepository.refreshDriveMaskedEmailHint(context, token)
                             _uiState.update {
                                 it.copy(
-                                    isDriveConnected = true,
-                                    driveMaskedEmailHint = maskedHint ?: it.driveMaskedEmailHint,
-                                    backupAttention = null,
-                                    selectedBackupStorageTarget = BackupStorageTarget.GOOGLE_DRIVE_APPDATA,
                                     feedbackMessage = "Google Drive App Folder connected.",
                                     chatBackup = if (it.chatBackup.activeSheet == ChatBackupSheet.STORAGE_PICKER) {
                                         it.chatBackup.copy(activeSheet = ChatBackupSheet.NONE)
@@ -1578,6 +1623,11 @@ class SettingsViewModel(
                                         it.chatBackup
                                     }
                                 )
+                            }
+                            when (resumeBlockedAction) {
+                                PendingBackupAction.UPLOAD -> onChatBackupUploadTapped(context)
+                                PendingBackupAction.RESTORE -> onChatBackupRestoreTapped()
+                                null -> Unit
                             }
                         }
                     }
@@ -1893,6 +1943,7 @@ class SettingsViewModel(
                     )
                 }
                 refreshLocalBackupEstimate(context)
+                refreshChatBackupStatus(context)
             }.onFailure { err ->
                 when (err) {
                     is ChatBackupConsentRequiredException -> {

@@ -8,6 +8,8 @@ import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.ClearTokenRequest
 import com.google.android.gms.auth.api.identity.Identity
 import com.google.android.gms.auth.api.identity.RevokeAccessRequest
+import com.google.android.gms.common.api.ApiException
+import com.google.android.gms.common.api.CommonStatusCodes
 import com.google.android.gms.common.api.Scope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -61,9 +63,7 @@ object GoogleDriveAuthManager {
                 .addOnFailureListener { e ->
                     if (!cont.isActive) return@addOnFailureListener
                     cont.resume(
-                        DriveAuthOutcome.Unavailable(
-                            e.message ?: "Google Play Services Drive authorization failed."
-                        )
+                        DriveAuthOutcome.Unavailable(formatPlayServicesAuthError(e))
                     )
                 }
         }
@@ -137,6 +137,24 @@ object GoogleDriveAuthManager {
             }
         } catch (_: Exception) {
             false
+        }
+    }
+
+    internal fun formatPlayServicesAuthError(error: Throwable?): String {
+        val apiEx = error as? ApiException
+        return when (apiEx?.statusCode) {
+            CommonStatusCodes.DEVELOPER_ERROR ->
+                "Google Drive OAuth client is not configured for this APK signing SHA-1 yet. Register the Android OAuth client in Google Cloud Console or choose Local .lqb3."
+            CommonStatusCodes.NETWORK_ERROR ->
+                "Network error while contacting Google Play Services for Drive authorization. Check your connection and retry."
+            CommonStatusCodes.CANCELED ->
+                "Google Drive authorization was cancelled."
+            CommonStatusCodes.SIGN_IN_REQUIRED ->
+                "Please sign into a Google account on this device to connect Google Drive."
+            CommonStatusCodes.TIMEOUT ->
+                "Google Play Services timed out waiting for Drive authorization. Please retry."
+            else -> error?.message?.takeIf { it.isNotBlank() }
+                ?: "Google Play Services Drive authorization failed."
         }
     }
 }

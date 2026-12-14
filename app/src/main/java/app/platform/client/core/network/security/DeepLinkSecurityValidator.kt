@@ -68,8 +68,12 @@ object DeepLinkSecurityValidator {
 
         val action: DeepLinkAction? = when (scheme) {
             "lithoq" -> {
-                val path = normalizePath(parsed.path)
-                if (path.isNotEmpty() && path != "/") null else CUSTOM_HOST_TO_ACTION[host]
+                if (!isDebugBuild) {
+                    null
+                } else {
+                    val path = normalizePath(parsed.path)
+                    if (path.isNotEmpty() && path != "/") null else CUSTOM_HOST_TO_ACTION[host]
+                }
             }
             "https" -> {
                 val expectedHost = normalizeHost(allowedProductionHost)

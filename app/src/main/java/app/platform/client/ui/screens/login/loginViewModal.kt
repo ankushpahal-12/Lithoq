@@ -734,13 +734,33 @@ class LoginViewModel(
             }
             return
         }
+        val deviceId = SessionManager.getInstance(context).getDeviceId()
+        val attestationBundle = app.platform.client.core.crypto.attestation.StrongBoxAttestor
+            .collectPostSignupAttestation(
+                context = context,
+                bindingMaterial = deviceId,
+                fallbackIntegrityMaterial = "login:$deviceId",
+                nonceFetcher = {
+                    val chalRes = runCatching {
+                        service.getAttestationChallenge(authHeader = "Bearer $loginToken")
+                    }.getOrNull()
+                    if (chalRes != null && chalRes.isSuccessful) {
+                        chalRes.body()?.attestationNonce
+                    } else {
+                        null
+                    }
+                }
+            )
         val loginRes = service.login(
             authHeader = "Bearer $loginToken",
             pinHeader = pin,
             request = LoginRequest(
                 loginToken = loginToken,
                 pin = pin,
-                simBinding = simSnapshot.toApiPayload()
+                simBinding = simSnapshot.toApiPayload(),
+                attestationCertificateChain = attestationBundle.certificateChainBase64.takeIf { it.isNotEmpty() },
+                attestationNonce = attestationBundle.attestationNonce,
+                playIntegrityToken = attestationBundle.playIntegrityToken
             )
         )
 

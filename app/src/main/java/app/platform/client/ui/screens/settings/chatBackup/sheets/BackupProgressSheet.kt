@@ -59,7 +59,7 @@ fun BackupProgressSheet(
     }
 
     val pct = chatBackup.transferPercent.coerceIn(0, 100)
-    val hasDeterminateBytes = chatBackup.transferBytesTotal > 0L && pct > 0
+    val hasDeterminatePercent = pct > 0
     val countsText = if (isUpload) {
         "${chatBackup.localChatsCount} chats • ${chatBackup.localMessagesCount} msgs"
     } else {
@@ -96,7 +96,7 @@ fun BackupProgressSheet(
                     modifier = Modifier.weight(1f)
                 )
                 Text(
-                    text = if (hasDeterminateBytes) "$pct%" else "Working...",
+                    text = if (hasDeterminatePercent) "$pct%" else "Working...",
                     fontSize = 12.5.sp,
                     fontWeight = FontWeight.Bold,
                     fontFamily = FontFamily.Monospace,
@@ -104,7 +104,7 @@ fun BackupProgressSheet(
                 )
             }
 
-            if (hasDeterminateBytes) {
+            if (hasDeterminatePercent) {
                 LinearProgressIndicator(
                     progress = { pct / 100f },
                     modifier = Modifier
@@ -134,6 +134,8 @@ fun BackupProgressSheet(
             ) {
                 val byteLabel = if (chatBackup.transferBytesTotal > 0L) {
                     "${ChatBackupFormatters.formatBytes(chatBackup.transferBytesCurrent)} / ${ChatBackupFormatters.formatBytes(chatBackup.transferBytesTotal)}"
+                } else if (isUpload && chatBackup.estimatedPayloadBytes > 0L) {
+                    "~${ChatBackupFormatters.formatBytes(chatBackup.estimatedPayloadBytes)}"
                 } else {
                     "Preparing archive..."
                 }

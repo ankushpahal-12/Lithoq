@@ -20,6 +20,15 @@
                 <data android:scheme="http" android:host="127.0.0.1" android:pathPrefix="/api/v1/auth/emergency-revoke" />
                 <data android:scheme="http" android:host="127.0.0.1" android:pathPrefix="/api/v1/auth/panic-lock" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="lithoq" android:host="magic-verify" />
+                <data android:scheme="lithoq" android:host="magic-login" />
+                <data android:scheme="lithoq" android:host="emergency-revoke" />
+                <data android:scheme="lithoq" android:host="panic-lock" />
+            </intent-filter>
         </activity>
     </application>
 

@@ -1,12 +1,19 @@
 package app.platform.client.core.crypto.shared
 
+import app.platform.client.core.crypto.pqc.Curve25519Engine
+import app.platform.client.core.crypto.pqc.MlDsaEngine
 import app.platform.client.core.crypto.ratchet.CryptoFramePadder
 import app.platform.client.core.crypto.ratchet.FrameType
 import app.platform.client.core.crypto.ratchet.PqTreeKemEngine
 import app.platform.client.core.security.antiforensic.SecureZeroizer
+import org.bouncycastle.crypto.digests.SHA3Digest
+import java.io.ByteArrayOutputStream
+import java.io.DataOutputStream
+import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.Locale
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -181,5 +188,240 @@ object SharedCryptoCore {
         cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(syncKey32, "AES"), GCMParameterSpec(128, iv))
         cipher.updateAAD(aad)
         return cipher.doFinal(ciphertext)
+    }
+
+    const val SYNC_ENVELOPE_VERSION_V1: Int = 1
+    const val SYNC_ENVELOPE_VERSION_V2: Int = 2
+    private const val ED25519_PUB_LEN = 32
+    private const val ED25519_SIG_LEN = 64
+
+    data class ParsedSyncV2Frame(
+        val iv: ByteArray,
+        val ciphertextWithTag: ByteArray,
+        val ed25519Signature: ByteArray,
+        val mldsaSignature: ByteArray
+    )
+
+    fun parseSyncEnvelopeVersion(wire: ByteArray): Int {
+        if (wire.size < 5 || wire[0] != SYNC_MAGIC[0] || wire[1] != SYNC_MAGIC[1]
+            || wire[2] != SYNC_MAGIC[2] || wire[3] != SYNC_MAGIC[3]
+        ) {
+            throw SecurityException("Encrypted sync payload missing canonical LQSY envelope magic.")
+        }
+        return wire[4].toInt() and 0xFF
+    }
+
+    fun sha3_512Hex(input: ByteArray): String {
+        val digest = SHA3Digest(512)
+        digest.update(input, 0, input.size)
+        val out = ByteArray(64)
+        digest.doFinal(out, 0)
+        val hexChars = "0123456789abcdef"
+        val sb = StringBuilder(out.size * 2)
+        for (b in out) {
+            val v = b.toInt() and 0xFF
+            sb.append(hexChars[v ushr 4])
+            sb.append(hexChars[v and 0x0F])
+        }
+        return sb.toString()
+    }
+
+    fun computeCompanionSigningKeyHash(
+        mldsaPublicKey: ByteArray,
+        ed25519PublicKey: ByteArray
+    ): ByteArray {
+        require(mldsaPublicKey.isNotEmpty() && ed25519PublicKey.size == ED25519_PUB_LEN) {
+            "Valid ML-DSA-44 and 32-byte Ed25519 public keys are required."
+        }
+        val md = MessageDigest.getInstance("SHA-256")
+        md.update(mldsaPublicKey)
+        md.update(ed25519PublicKey)
+        return md.digest()
+    }
+
+    fun buildSyncEnvelopeV2Transcript(
+        accountId: String,
+        senderDeviceId: String,
+        envelopeType: String,
+        syncEpoch: Long,
+        iv: ByteArray,
+        ciphertextWithTag: ByteArray
+    ): ByteArray {
+        require(iv.size == GCM_IV_LEN) { "IV must be 12 bytes." }
+        val prefix = "LITHOQ_LQSY_SIG_V2|" +
+            "${accountId.trim().uppercase(Locale.ROOT)}|" +
+            "${senderDeviceId.trim()}|" +
+            "${envelopeType.trim().uppercase(Locale.ROOT)}|" +
+            "$syncEpoch|"
+        return ByteArrayOutputStream().use { baos ->
+            DataOutputStream(baos).use { dos ->
+                dos.write(prefix.toByteArray(StandardCharsets.UTF_8))
+                dos.write(iv)
+                dos.writeInt(ciphertextWithTag.size)
+                dos.write(ciphertextWithTag)
+                dos.flush()
+            }
+            baos.toByteArray()
+        }
+    }
+
+    private fun buildSyncV2Aad(
+        accountId: String,
+        senderDeviceId: String,
+        envelopeType: String,
+        syncEpoch: Long
+    ): ByteArray {
+        return ("LITHOQ-SYNC-V2|" +
+            "${accountId.trim().uppercase(Locale.ROOT)}|" +
+            "${senderDeviceId.trim()}|" +
+            "${envelopeType.trim().uppercase(Locale.ROOT)}|" +
+            "$syncEpoch")
+            .toByteArray(StandardCharsets.UTF_8)
+    }
+
+    fun parseSyncEnvelopeV2Frame(wire: ByteArray): ParsedSyncV2Frame {
+        val ver = parseSyncEnvelopeVersion(wire)
+        if (ver != SYNC_ENVELOPE_VERSION_V2) {
+            throw SecurityException("Expected LQSY version 2 envelope, got version=$ver")
+        }
+        // Header(5) + IV(12) + ctLen(4) + minCt(tag+1=17) + edSig(64) + mldsaLen(2) + minMldsa(1)
+        if (wire.size < 5 + GCM_IV_LEN + 4 + GCM_TAG_LEN_BYTES + 1 + ED25519_SIG_LEN + 2 + 1) {
+            throw SecurityException("Truncated LQSY v2 envelope.")
+        }
+        val buf = ByteBuffer.wrap(wire)
+        buf.position(5)
+        val iv = ByteArray(GCM_IV_LEN)
+        buf.get(iv)
+        val ctLen = buf.getInt()
+        if (ctLen <= GCM_TAG_LEN_BYTES || ctLen > buf.remaining() - ED25519_SIG_LEN - 2) {
+            throw SecurityException("Invalid LQSY v2 ciphertext length field.")
+        }
+        val ciphertextWithTag = ByteArray(ctLen)
+        buf.get(ciphertextWithTag)
+        val edSig = ByteArray(ED25519_SIG_LEN)
+        buf.get(edSig)
+        val mldsaSigLen = buf.getShort().toInt() and 0xFFFF
+        if (mldsaSigLen <= 0 || mldsaSigLen != buf.remaining()) {
+            throw SecurityException("Invalid LQSY v2 ML-DSA-44 signature length field.")
+        }
+        val mldsaSig = ByteArray(mldsaSigLen)
+        buf.get(mldsaSig)
+        return ParsedSyncV2Frame(iv, ciphertextWithTag, edSig, mldsaSig)
+    }
+
+    fun sealSyncEnvelopeV2(
+        syncKey32: ByteArray,
+        accountId: String,
+        senderDeviceId: String,
+        envelopeType: String,
+        syncEpoch: Long,
+        plaintext: ByteArray,
+        senderEd25519PrivateKey: ByteArray,
+        senderMldsaPrivateKey: ByteArray,
+        senderMldsaPublicKey: ByteArray? = null
+    ): ByteArray {
+        require(syncKey32.size == 32) { "Sync key must be strictly 32 bytes" }
+        require(senderEd25519PrivateKey.size == ED25519_PUB_LEN) {
+            "Sender Ed25519 private key must be strictly 32 bytes"
+        }
+        require(senderMldsaPrivateKey.isNotEmpty()) {
+            "Sender ML-DSA-44 private key is required"
+        }
+        val iv = ByteArray(GCM_IV_LEN).also { CSPRNG.nextBytes(it) }
+        val aad = buildSyncV2Aad(accountId, senderDeviceId, envelopeType, syncEpoch)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(syncKey32, "AES"), GCMParameterSpec(128, iv))
+        cipher.updateAAD(aad)
+        val ciphertextWithTag = cipher.doFinal(plaintext)
+
+        val transcript = buildSyncEnvelopeV2Transcript(
+            accountId = accountId,
+            senderDeviceId = senderDeviceId,
+            envelopeType = envelopeType,
+            syncEpoch = syncEpoch,
+            iv = iv,
+            ciphertextWithTag = ciphertextWithTag
+        )
+        val edSig = Curve25519Engine.signEd25519(transcript, senderEd25519PrivateKey)
+        require(edSig.size == ED25519_SIG_LEN) { "Expected 64-byte Ed25519 signature." }
+        val mldsaSig = MlDsaEngine.sign(transcript, senderMldsaPrivateKey, senderMldsaPublicKey)
+        require(mldsaSig.isNotEmpty() && mldsaSig.size <= 0xFFFF) {
+            "Invalid ML-DSA-44 signature length: ${mldsaSig.size}"
+        }
+
+        return ByteArrayOutputStream().use { baos ->
+            DataOutputStream(baos).use { dos ->
+                dos.write(SYNC_MAGIC)
+                dos.writeByte(SYNC_ENVELOPE_VERSION_V2)
+                dos.write(iv)
+                dos.writeInt(ciphertextWithTag.size)
+                dos.write(ciphertextWithTag)
+                dos.write(edSig)
+                dos.writeShort(mldsaSig.size)
+                dos.write(mldsaSig)
+                dos.flush()
+            }
+            baos.toByteArray()
+        }
+    }
+
+    fun verifySyncEnvelopeV2Signatures(
+        accountId: String,
+        senderDeviceId: String,
+        envelopeType: String,
+        syncEpoch: Long,
+        wire: ByteArray,
+        senderEd25519PublicKey: ByteArray,
+        senderMldsaPublicKey: ByteArray
+    ): ParsedSyncV2Frame {
+        if (senderEd25519PublicKey.size != ED25519_PUB_LEN) {
+            throw SecurityException("Missing or invalid pinned Ed25519 sync signing key.")
+        }
+        if (senderMldsaPublicKey.isEmpty()) {
+            throw SecurityException("Missing pinned ML-DSA-44 sync signing key.")
+        }
+        val frame = parseSyncEnvelopeV2Frame(wire)
+        val transcript = buildSyncEnvelopeV2Transcript(
+            accountId = accountId,
+            senderDeviceId = senderDeviceId,
+            envelopeType = envelopeType,
+            syncEpoch = syncEpoch,
+            iv = frame.iv,
+            ciphertextWithTag = frame.ciphertextWithTag
+        )
+        if (!Curve25519Engine.verifyEd25519(transcript, frame.ed25519Signature, senderEd25519PublicKey)) {
+            throw SecurityException("Invalid LQSY v2 Ed25519 device signature.")
+        }
+        if (!MlDsaEngine.verify(transcript, frame.mldsaSignature, senderMldsaPublicKey)) {
+            throw SecurityException("Invalid LQSY v2 ML-DSA-44 post-quantum device signature.")
+        }
+        return frame
+    }
+
+    fun verifyAndOpenSyncEnvelopeV2(
+        syncKey32: ByteArray,
+        accountId: String,
+        senderDeviceId: String,
+        envelopeType: String,
+        syncEpoch: Long,
+        wire: ByteArray,
+        senderEd25519PublicKey: ByteArray,
+        senderMldsaPublicKey: ByteArray
+    ): ByteArray {
+        require(syncKey32.size == 32) { "Sync key must be strictly 32 bytes" }
+        val frame = verifySyncEnvelopeV2Signatures(
+            accountId = accountId,
+            senderDeviceId = senderDeviceId,
+            envelopeType = envelopeType,
+            syncEpoch = syncEpoch,
+            wire = wire,
+            senderEd25519PublicKey = senderEd25519PublicKey,
+            senderMldsaPublicKey = senderMldsaPublicKey
+        )
+        val aad = buildSyncV2Aad(accountId, senderDeviceId, envelopeType, syncEpoch)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(syncKey32, "AES"), GCMParameterSpec(128, frame.iv))
+        cipher.updateAAD(aad)
+        return cipher.doFinal(frame.ciphertextWithTag)
     }
 }

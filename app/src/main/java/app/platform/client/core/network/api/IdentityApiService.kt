@@ -806,7 +806,8 @@ data class SovereignRecoveryRequest(
     val newDevicePqcIdentityKeyPublic: String? = null,
     val newDeviceSignedPrekeyPqcSignature: String? = null,
     val newDeviceKyberSignedPrekeyPqcSignature: String? = null,
-    val simBinding: SimAttestationPayload? = null
+    val simBinding: SimAttestationPayload? = null,
+    val playIntegrityToken: String? = null
 )
 
 @Serializable
@@ -847,7 +848,10 @@ data class SignedPrekeyRotationRequest(
     val kyberSignedPrekeyPublicBase64: String,
     val kyberSignatureBase64: String? = null,
     val signedPrekeyPqcSignatureBase64: String? = null,
-    val kyberSignedPrekeyPqcSignatureBase64: String? = null
+    val kyberSignedPrekeyPqcSignatureBase64: String? = null,
+    val attestationCertificateChain: List<String>? = null,
+    val attestationNonce: String? = null,
+    val playIntegrityToken: String? = null
 )
 
 @Serializable
@@ -1453,7 +1457,10 @@ data class LoginRequest(
     val otp: String? = null,
     val recoveryPin: String? = null,
     val pin: String? = null,
-    val simBinding: SimAttestationPayload? = null
+    val simBinding: SimAttestationPayload? = null,
+    val attestationCertificateChain: List<String>? = null,
+    val attestationNonce: String? = null,
+    val playIntegrityToken: String? = null
 )
 
 @Serializable
@@ -1615,7 +1622,10 @@ data class ApproveCompanionLinkRequest(
     val companionDeviceId: String,
     val companionPlatform: String,
     val companionDeviceName: String? = null,
-    val wrappedProvisioningBundleBase64: String
+    val wrappedProvisioningBundleBase64: String,
+    val companionSigKeyHashBase64: String? = null,
+    val primaryEd25519PublicKeyBase64: String? = null,
+    val primaryMldsaPublicKeyBase64: String? = null
 )
 
 @Serializable
@@ -1630,7 +1640,9 @@ data class ApproveCompanionLinkResponse(
 @Serializable
 data class CompleteCompanionLinkRequest(
     val linkId: String,
-    val pairingSecretBase64: String
+    val pairingSecretBase64: String,
+    val companionEd25519PublicKeyBase64: String? = null,
+    val companionMldsaPublicKeyBase64: String? = null
 )
 
 @Serializable
@@ -1638,7 +1650,9 @@ data class CompanionLinkCompleteResponse(
     val session: AuthSessionResponse,
     val wrappedProvisioningBundleBase64: String,
     val approvedByDeviceId: String = "",
-    val approvedAt: String? = null
+    val approvedAt: String? = null,
+    val primaryEd25519PublicKeyBase64: String? = null,
+    val primaryMldsaPublicKeyBase64: String? = null
 )
 
 @Serializable
@@ -1646,7 +1660,9 @@ data class DeviceSyncPushRequest(
     val targetDeviceId: String? = null,
     val envelopeType: String,
     val syncEpoch: Long,
-    val encryptedPayloadBase64: String
+    val encryptedPayloadBase64: String,
+    val formatVersion: Int? = null,
+    val payloadSha3512: String? = null
 )
 
 @Serializable
@@ -1660,7 +1676,13 @@ data class DeviceSyncEnvelopeResponse(
     val encryptedPayloadBase64: String,
     val payloadSha256: String = "",
     val createdAt: String? = null,
-    val expiresAt: String? = null
+    val expiresAt: String? = null,
+    val formatVersion: Int = 1,
+    val payloadSha3512: String? = null,
+    val signatureVerified: Boolean = false,
+    val senderDeviceRole: String? = null,
+    val senderEd25519PublicKeyBase64: String? = null,
+    val senderMldsaPublicKeyBase64: String? = null
 )
 
 @Serializable

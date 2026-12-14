@@ -166,11 +166,133 @@ object TamperDetector {
      * Release builds ALWAYS enforce fail-closed checks (even if manifest flags were repackaged
      * with FLAG_DEBUGGABLE). Debug builds still enforce when [isDebuggableApp] is false.
      */
-    fun assertPristineForDatabaseMount(isDebuggableApp: Boolean = false) {
+    fun assertPristineForDatabaseMount(
+        isDebuggableApp: Boolean = false,
+        context: android.content.Context? = null
+    ) {
         if (NetworkEnvironmentConfig.isDebugBuild && isDebuggableApp) {
             return
         }
         assertPristineEnvironment()
+        if (context != null) {
+            verifyApkSigningCertificate(context)
+        }
+    }
+
+    fun hasConfiguredApkSigningCertDigest(context: android.content.Context): Boolean =
+        readConfiguredApkSigningCertDigests(context) != null
+
+    fun readConfiguredApkSigningCertDigests(context: android.content.Context): String? {
+        val raw = runCatching {
+            context.getString(app.platform.client.R.string.lithoq_apk_signing_cert_sha256).trim()
+        }.getOrNull().orEmpty()
+        if (raw.isBlank()) return null
+        val parsed = parseNormalizedSha256Digests(raw)
+        if (parsed.isEmpty()) return null
+        val allZero = ByteArray(32)
+        if (parsed.any { java.security.MessageDigest.isEqual(it, allZero) }) return null
+        return raw
+    }
+
+    fun verifyApkSigningCertificate(
+        context: android.content.Context,
+        expectedDigestsCsvOverride: String? = null
+    ) {
+        val isOverrideSupplied = expectedDigestsCsvOverride != null
+        val configuredCsv = if (isOverrideSupplied) {
+            expectedDigestsCsvOverride?.trim().orEmpty()
+        } else {
+            readConfiguredApkSigningCertDigests(context).orEmpty()
+        }
+
+        if (configuredCsv.isBlank()) {
+            if (!NetworkEnvironmentConfig.isDebugBuild || isOverrideSupplied) {
+                throw SecurityException(
+                    "Release build is missing pinned APK signing certificate SHA-256 digest (LITHOQ_APK_SIGNING_CERT_SHA256)."
+                )
+            }
+            return
+        }
+
+        if (NetworkEnvironmentConfig.isDebugBuild && !isOverrideSupplied) {
+            // Debug/preview builds use a developer keystore even when release cert pins exist in gradle.properties.
+            return
+        }
+
+        val pm = context.packageManager
+        val pkgName = context.packageName
+        val packageInfo = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+            pm.getPackageInfo(
+                pkgName,
+                android.content.pm.PackageManager.PackageInfoFlags.of(
+                    android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES.toLong()
+                )
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            pm.getPackageInfo(pkgName, android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES)
+        }
+        val signingInfo = packageInfo.signingInfo
+            ?: throw SecurityException("APK SigningInfo is unavailable; refusing untrusted binary.")
+        if (signingInfo.hasMultipleSigners()) {
+            throw SecurityException("APK carries multiple active signers; refusing untrusted binary.")
+        }
+        val signers = signingInfo.apkContentsSigners
+        if (signers.isNullOrEmpty()) {
+            throw SecurityException("No APK signing certificate present; refusing untrusted binary.")
+        }
+        val actualDigest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(signers[0].toByteArray())
+        if (!isApkCertDigestMatching(actualDigest, configuredCsv)) {
+            val actualHex = actualDigest.joinToString("") { "%02x".format(it) }
+            throw SecurityException(
+                "APK signing certificate SHA-256 mismatch ($actualHex). Possible repackaged or unsigned binary."
+            )
+        }
+    }
+
+    internal fun isApkCertDigestMatching(
+        actualCertSha256Bytes: ByteArray,
+        expectedDigestsCsv: String?
+    ): Boolean {
+        if (actualCertSha256Bytes.size != 32) return false
+        val expected = parseNormalizedSha256Digests(expectedDigestsCsv)
+        if (expected.isEmpty()) return false
+        var matched = false
+        for (candidate in expected) {
+            if (java.security.MessageDigest.isEqual(actualCertSha256Bytes, candidate)) {
+                matched = true
+            }
+        }
+        return matched
+    }
+
+    internal fun parseNormalizedSha256Digests(csv: String?): List<ByteArray> {
+        if (csv.isNullOrBlank()) return emptyList()
+        return csv.split(',', ';', ' ', '\n', '\t')
+            .mapNotNull { normalizeSha256DigestToken(it) }
+    }
+
+    internal fun normalizeSha256DigestToken(token: String?): ByteArray? {
+        val raw = token?.trim().orEmpty()
+        if (raw.isBlank()) return null
+        val hexCandidate = raw.replace(":", "")
+        if (hexCandidate.length == 64 && hexCandidate.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
+            return ByteArray(32) { idx ->
+                val hi = Character.digit(hexCandidate[idx * 2], 16)
+                val lo = Character.digit(hexCandidate[idx * 2 + 1], 16)
+                ((hi shl 4) or lo).toByte()
+            }
+        }
+        val decoded = runCatching {
+            val decoder = if (raw.contains('-') || raw.contains('_')) {
+                java.util.Base64.getUrlDecoder()
+            } else {
+                java.util.Base64.getDecoder()
+            }
+            decoder.decode(raw)
+        }.getOrNull() ?: return null
+        return decoded.takeIf { it.size == 32 }
     }
 
     private fun checkDebuggerAttached(): Boolean {

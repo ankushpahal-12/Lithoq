@@ -141,6 +141,15 @@ fun ChatBackupHubContent(
                 )
             }
 
+            uiState.chatBackupError?.let { err ->
+                SettingsCalloutBanner(
+                    message = err,
+                    containerColor = crimsonBg,
+                    borderColor = Color(0xFFFECACA),
+                    textColor = crimson
+                )
+            }
+
             // Flat Borderless Backup Status Section
             Column(
                 modifier = Modifier.fillMaxWidth(),
@@ -258,7 +267,8 @@ fun ChatBackupHubContent(
                             isDriveConnected = uiState.isDriveConnected,
                             webDavUrl = uiState.webDavUrlInput,
                             webDavUser = uiState.webDavUsernameInput,
-                            webDavPass = uiState.webDavPasswordInput
+                            webDavPass = uiState.webDavPasswordInput,
+                            maskedDriveEmail = uiState.driveMaskedEmailHint ?: status?.maskedDriveEmail
                         ),
                         labelColor = textSecondary,
                         valueColor = destColor
@@ -293,8 +303,14 @@ fun ChatBackupHubContent(
                 BackupStorageTarget.BYO_WEBDAV -> "WebDAV"
                 BackupStorageTarget.POSTGRES_INLINE -> "Connect Drive"
             }
+            val maskedEmail = (uiState.driveMaskedEmailHint ?: status?.maskedDriveEmail)
+                ?.trim()?.takeIf { it.isNotEmpty() }
             val connectSub = when (target) {
-                BackupStorageTarget.GOOGLE_DRIVE_APPDATA -> if (uiState.isDriveConnected) "Connected • Switch" else "Pick Google account"
+                BackupStorageTarget.GOOGLE_DRIVE_APPDATA -> if (uiState.isDriveConnected) {
+                    if (maskedEmail != null) "$maskedEmail • Switch" else "Connected • Switch"
+                } else {
+                    "Pick Google account"
+                }
                 BackupStorageTarget.LOCAL_FILE -> "Save on phone"
                 BackupStorageTarget.BYO_WEBDAV -> if (storageReady) "Server connected" else "Configure WebDAV"
                 BackupStorageTarget.POSTGRES_INLINE -> "Pick storage"

@@ -9,7 +9,8 @@ data class PeerCallWakeupTokenRecord(
     val wakeupToken: String,
     val issuedAtEpochMs: Long,
     val expiresAtEpochMs: Long,
-    val updatedAtEpochMs: Long
+    val updatedAtEpochMs: Long,
+    val pqCallPushKey: ByteArray? = null
 )
 
 class PeerCallWakeupTokenDao(private val db: SQLiteDatabase) {
@@ -32,6 +33,11 @@ class PeerCallWakeupTokenDao(private val db: SQLiteDatabase) {
             put("issued_at", record.issuedAtEpochMs)
             put("expires_at", record.expiresAtEpochMs)
             put("updated_at", record.updatedAtEpochMs)
+            if (record.pqCallPushKey != null && record.pqCallPushKey.size == 32) {
+                put("pq_call_push_key", record.pqCallPushKey)
+            } else {
+                putNull("pq_call_push_key")
+            }
         }
         db.insertWithOnConflict(
             "peer_call_wakeup_tokens",
@@ -83,6 +89,40 @@ class PeerCallWakeupTokenDao(private val db: SQLiteDatabase) {
             }
         }
         return tokens.toList()
+    }
+
+    fun getLatestPqCallPushKeyForPeer(
+        peerAccountId: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): ByteArray? {
+        return db.rawQuery(
+            """
+            SELECT pq_call_push_key FROM peer_call_wakeup_tokens
+            WHERE peer_account_id = ? AND expires_at >= ? AND pq_call_push_key IS NOT NULL
+            ORDER BY issued_at DESC, updated_at DESC
+            LIMIT 1
+            """.trimIndent(),
+            arrayOf(peerAccountId, nowMs.toString())
+        ).use { cursor ->
+            if (cursor.moveToFirst() && !cursor.isNull(0)) {
+                cursor.getBlob(0)?.takeIf { it.size == 32 }
+            } else null
+        }
+    }
+
+    fun hasDevicePqCallPushKey(
+        peerAccountId: String,
+        deviceTag: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        return db.rawQuery(
+            """
+            SELECT 1 FROM peer_call_wakeup_tokens
+            WHERE peer_account_id = ? AND device_tag = ? AND expires_at >= ? AND pq_call_push_key IS NOT NULL
+            LIMIT 1
+            """.trimIndent(),
+            arrayOf(peerAccountId, deviceTag, nowMs.toString())
+        ).use { cursor -> cursor.moveToFirst() }
     }
 
     fun countDistinctPeersWithValidTokens(nowMs: Long = System.currentTimeMillis()): Int {

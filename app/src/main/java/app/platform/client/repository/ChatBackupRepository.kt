@@ -499,10 +499,17 @@ class ChatBackupRepository(
                             uploadedDriveFileId = driveUpload.fileId
                             externalFileRef = driveUpload.fileId
                             encryptedSizeBytes = driveUpload.sizeBytes
-                            driveMaskedEmailHint = BackupStoragePreferences.getDriveMaskedEmailHint(context, accountId)
-                                ?: driveDriver.fetchMaskedAccountEmailHint(activeDriveToken!!)?.also { hint ->
+                            val refreshedDriveHint = if (!driveAccessToken.isNullOrBlank()) {
+                                driveDriver.fetchMaskedAccountEmailHint(activeDriveToken!!)?.also { hint ->
                                     BackupStoragePreferences.saveDriveMaskedEmailHint(context, accountId, hint)
-                                }
+                                } ?: BackupStoragePreferences.getDriveMaskedEmailHint(context, accountId)
+                            } else {
+                                BackupStoragePreferences.getDriveMaskedEmailHint(context, accountId)
+                                    ?: driveDriver.fetchMaskedAccountEmailHint(activeDriveToken!!)?.also { hint ->
+                                        BackupStoragePreferences.saveDriveMaskedEmailHint(context, accountId, hint)
+                                    }
+                            }
+                            driveMaskedEmailHint = refreshedDriveHint
                         }
                         BackupStorageTarget.LOCAL_FILE -> {
                             val targetUri = localExportUri

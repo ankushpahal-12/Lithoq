@@ -234,10 +234,15 @@ internal object ChatBackupFormatters {
         isDriveConnected: Boolean,
         webDavUrl: String,
         webDavUser: String,
-        webDavPass: String
+        webDavPass: String,
+        maskedDriveEmail: String? = null
     ): String = when (target) {
-        BackupStorageTarget.GOOGLE_DRIVE_APPDATA ->
-            if (isDriveConnected) "Google Drive (Hidden App Folder)" else "Google Drive (Not connected)"
+        BackupStorageTarget.GOOGLE_DRIVE_APPDATA -> if (isDriveConnected) {
+            val cleanHint = maskedDriveEmail?.trim()?.takeIf { it.isNotEmpty() }
+            if (cleanHint != null) "Google Drive ($cleanHint)" else "Google Drive (Hidden App Folder)"
+        } else {
+            "Google Drive (Not connected)"
+        }
         BackupStorageTarget.LOCAL_FILE -> "Local .lqb3 file on phone"
         BackupStorageTarget.BYO_WEBDAV -> {
             val configured = isStorageConfiguredForAction(target, isDriveConnected, webDavUrl, webDavUser, webDavPass)

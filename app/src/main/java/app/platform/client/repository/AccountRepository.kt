@@ -1662,6 +1662,22 @@ class AccountRepository(
             )
             val b64 = Base64.getEncoder()
             val simSnapshot = SimBindingManager.getSnapshot(context, forceRefresh = true)
+            val recoveryChallengeBytes = app.platform.client.core.crypto.attestation.StrongBoxAttestor
+                .decodeHexNonceOrNull(challenge.challengeNonce)
+            if (!app.platform.client.core.network.NetworkEnvironmentConfig.isDebugBuild && recoveryChallengeBytes == null) {
+                return@withContext Result.failure(
+                    SecurityException("Malformed ephemeral recovery challengeNonce received from server.")
+                )
+            }
+            val attestationBundle = app.platform.client.core.crypto.attestation.StrongBoxAttestor
+                .collectPostSignupAttestation(
+                    context = context,
+                    bindingMaterial = deviceId,
+                    fallbackIntegrityMaterial = "recovery:$canonicalAccountId:$deviceId",
+                    serverNonce = challenge.challengeNonce,
+                    explicitChallengeBytes = recoveryChallengeBytes
+                        ?: challenge.challengeNonce.trim().toByteArray(Charsets.UTF_8)
+                )
 
             val recoverRes = service.authenticateSovereign(
                 SovereignRecoveryRequest(
@@ -1680,11 +1696,13 @@ class AccountRepository(
                     newDeviceKyberSignedPrekeyPublic = b64Bundle.kyberSignedPrekeyPublic,
                     newDeviceKyberSignedPrekeySignature = b64Bundle.kyberSignedPrekeySignature,
                     newDeviceOneTimePrekeys = networkPrekeys,
+                    hardwareAttestationStatement = attestationBundle.attestationStatementCsv,
                     newDeviceContinuitySignature = continuitySigB64,
                     newDevicePqcIdentityKeyPublic = b64Bundle.pqcIdentityKeyPublic,
                     newDeviceSignedPrekeyPqcSignature = b64Bundle.signedPrekeyPqcSignature,
                     newDeviceKyberSignedPrekeyPqcSignature = b64Bundle.kyberSignedPrekeyPqcSignature,
-                    simBinding = simSnapshot.toApiPayload()
+                    simBinding = simSnapshot.toApiPayload(),
+                    playIntegrityToken = attestationBundle.playIntegrityToken
                 )
             )
 

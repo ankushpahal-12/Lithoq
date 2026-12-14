@@ -84,6 +84,7 @@ fun ChatBackupScreen(
     BackupNotConnectedSheet(
         isOpen = chatBackup.activeSheet == ChatBackupSheet.NOT_CONNECTED_ERROR,
         blockedAction = chatBackup.pendingBlockedAction,
+        selectedTarget = uiState.selectedBackupStorageTarget,
         onConnectGoogleDrive = { callbacks.onConnectGoogleDrive(false) },
         onUseLocalFile = callbacks.onSelectLocalTargetDirect,
         onOpenSettings = {

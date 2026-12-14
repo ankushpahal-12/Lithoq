@@ -11,6 +11,7 @@ import app.platform.client.core.crypto.ratchet.PqTreeKemEngine
 import app.platform.client.core.crypto.ratchet.TreeKemMemberKeys
 import app.platform.client.core.crypto.ratchet.TreeKemNode
 import app.platform.client.core.crypto.ratchet.TreeKemTree
+import app.platform.client.core.call.service.CallPrivacyPreferencesManager
 import app.platform.client.core.database.dao.GroupTreeKemDao
 import app.platform.client.core.database.dao.PeerIdentityTrustDao
 import app.platform.client.core.database.engine.LithoqDatabase
@@ -56,8 +57,11 @@ class GroupCallTreeKemCoordinator(
     companion object {
         private val CSPRNG = SecureRandom()
         private const val INVITE_MAGIC = "LQGI"
-        private const val INVITE_VERSION: Byte = 1
+        private const val INVITE_VERSION_V1: Byte = 1
+        private const val INVITE_VERSION_V2: Byte = 2
         private const val INVITE_MAX_SKEW_MS = 180_000L
+        private const val INVITE_MAX_B64_CHARS = 3680
+        private val INVITE_V2_SIG_DOMAIN = "LITHOQ_GROUP_INVITE_V2|".toByteArray(StandardCharsets.UTF_8)
 
         private val JSON = Json {
             ignoreUnknownKeys = true
@@ -66,8 +70,9 @@ class GroupCallTreeKemCoordinator(
         }
 
         /**
-         * Creates a compact (< 300 Base64URL chars) Ed25519-signed Group Call Invite `"LQGI"`
-         * safe for FCM 4 KB `data` payloads while full ML-KEM/ML-DSA TreeKEM runs over `/ws/calls`.
+         * Creates an Ed25519 + ML-DSA-44 dual-signed Group Call Invite `"LQGI"` v2 (~3,510 Base64URL chars,
+         * fitting under FCM's 4,096-byte JSON cap with tight 32-byte UTF-8 groupTitle cap).
+         * Falls back to v1 only when no ML-DSA-44 private key is provided.
          */
         fun buildSignedCompactGroupInvite(
             callId: String,
@@ -76,34 +81,68 @@ class GroupCallTreeKemCoordinator(
             groupTitle: String,
             isVideo: Boolean,
             ed25519PrivateKey: ByteArray,
-            issuedAtMs: Long = System.currentTimeMillis()
+            issuedAtMs: Long = System.currentTimeMillis(),
+            mldsaPrivateKey: ByteArray? = null,
+            mldsaPublicKey: ByteArray? = null
         ): String {
+            val useV2 = mldsaPrivateKey != null && mldsaPrivateKey.isNotEmpty()
+            val version = if (useV2) INVITE_VERSION_V2 else INVITE_VERSION_V1
+            val safeTitle = SealedCallInviteCrypto.truncateUtf8(groupTitle, 32)
             val baos = ByteArrayOutputStream()
             val dos = DataOutputStream(baos)
-            dos.writeByte(INVITE_VERSION.toInt())
-            dos.writeUTF(callId.trim())
-            dos.writeUTF(groupId.trim())
-            dos.writeUTF(hostAccountId.trim())
-            dos.writeUTF(groupTitle.trim().take(40))
+            dos.writeByte(version.toInt())
+            dos.writeUTF(callId.trim().take(64))
+            dos.writeUTF(groupId.trim().take(64))
+            dos.writeUTF(hostAccountId.trim().take(64))
+            dos.writeUTF(safeTitle)
             dos.writeBoolean(isVideo)
             dos.writeLong(issuedAtMs)
             dos.flush()
             val body = baos.toByteArray()
 
-            val sigInput = ByteArray(INVITE_MAGIC.length + body.size)
-            System.arraycopy(INVITE_MAGIC.toByteArray(StandardCharsets.UTF_8), 0, sigInput, 0, INVITE_MAGIC.length)
-            System.arraycopy(body, 0, sigInput, INVITE_MAGIC.length, body.size)
-            val sig = Curve25519Engine.signEd25519(sigInput, ed25519PrivateKey)
+            val sigInput = if (useV2) {
+                ByteArray(INVITE_V2_SIG_DOMAIN.size + body.size).also {
+                    System.arraycopy(INVITE_V2_SIG_DOMAIN, 0, it, 0, INVITE_V2_SIG_DOMAIN.size)
+                    System.arraycopy(body, 0, it, INVITE_V2_SIG_DOMAIN.size, body.size)
+                }
+            } else {
+                ByteArray(INVITE_MAGIC.length + body.size).also {
+                    System.arraycopy(INVITE_MAGIC.toByteArray(StandardCharsets.UTF_8), 0, it, 0, INVITE_MAGIC.length)
+                    System.arraycopy(body, 0, it, INVITE_MAGIC.length, body.size)
+                }
+            }
+
+            val edSig = try {
+                Curve25519Engine.signEd25519(sigInput, ed25519PrivateKey)
+            } catch (e: Exception) {
+                SecureZeroizer.wipe(sigInput)
+                throw e
+            }
+            val mldsaSig = try {
+                if (useV2) {
+                    MlDsaEngine.sign(sigInput, mldsaPrivateKey!!, mldsaPublicKey)
+                } else null
+            } finally {
+                SecureZeroizer.wipe(sigInput)
+            }
 
             val out = ByteArrayOutputStream()
             val outDos = DataOutputStream(out)
             outDos.writeBytes(INVITE_MAGIC)
             outDos.writeInt(body.size)
             outDos.write(body)
-            outDos.writeInt(sig.size)
-            outDos.write(sig)
+            outDos.writeInt(edSig.size)
+            outDos.write(edSig)
+            if (mldsaSig != null) {
+                outDos.writeInt(mldsaSig.size)
+                outDos.write(mldsaSig)
+            }
             outDos.flush()
-            return Base64.getUrlEncoder().withoutPadding().encodeToString(out.toByteArray())
+            val encoded = Base64.getUrlEncoder().withoutPadding().encodeToString(out.toByteArray())
+            check(encoded.length <= INVITE_MAX_B64_CHARS) {
+                "Group invite exceeds safe FCM 4 KB transport budget (${encoded.length} chars)."
+            }
+            return encoded
         }
 
         data class VerifiedGroupInvite(
@@ -134,33 +173,61 @@ class GroupCallTreeKemCoordinator(
                 if (bodyLen <= 0 || bodyLen > 2048) return GroupInviteResolution()
                 val body = ByteArray(bodyLen)
                 dis.readFully(body)
-                val sigLen = dis.readInt()
-                if (sigLen != 64) return GroupInviteResolution()
-                val sig = ByteArray(sigLen)
-                dis.readFully(sig)
+                val edSigLen = dis.readInt()
+                if (edSigLen != 64) return GroupInviteResolution()
+                val edSig = ByteArray(edSigLen)
+                dis.readFully(edSig)
 
                 val inner = DataInputStream(ByteArrayInputStream(body))
                 val ver = inner.readByte()
-                if (ver != INVITE_VERSION) return GroupInviteResolution()
+                if (ver != INVITE_VERSION_V1 && ver != INVITE_VERSION_V2) return GroupInviteResolution()
                 val callId = inner.readUTF()
                 val groupId = inner.readUTF()
                 val hostAccountId = inner.readUTF()
                 val groupTitle = inner.readUTF()
                 val isVideo = inner.readBoolean()
                 val issuedAtMs = inner.readLong()
+                if (inner.available() != 0) return GroupInviteResolution()
                 if (kotlin.math.abs(System.currentTimeMillis() - issuedAtMs) > INVITE_MAX_SKEW_MS) {
                     return GroupInviteResolution()
                 }
 
+                val mldsaSig = if (ver == INVITE_VERSION_V2) {
+                    val mldsaLen = dis.readInt()
+                    if (mldsaLen <= 0 || mldsaLen > 8192) return GroupInviteResolution()
+                    ByteArray(mldsaLen).also { dis.readFully(it) }
+                } else null
+                if (dis.available() != 0) return GroupInviteResolution()
+
                 val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
-                val peerEd25519 = PeerIdentityTrustDao(db).getPeerTrust(hostAccountId)?.identityKeyPublic
+                val peerTrust = PeerIdentityTrustDao(db).getPeerTrust(hostAccountId)
+                    ?: return GroupInviteResolution()
+                val peerEd25519 = peerTrust.identityKeyPublic.takeIf { it.size == 32 }
                     ?: return GroupInviteResolution()
 
-                val sigInput = ByteArray(INVITE_MAGIC.length + body.size)
-                System.arraycopy(INVITE_MAGIC.toByteArray(StandardCharsets.UTF_8), 0, sigInput, 0, INVITE_MAGIC.length)
-                System.arraycopy(body, 0, sigInput, INVITE_MAGIC.length, body.size)
-                val sigOk = Curve25519Engine.verifyEd25519(sigInput, sig, peerEd25519)
-                if (!sigOk) return GroupInviteResolution()
+                if (ver == INVITE_VERSION_V2) {
+                    val peerMldsa = peerTrust.pqcIdentityKeyPublic?.takeIf { it.isNotEmpty() }
+                        ?: return GroupInviteResolution()
+                    val sigInput = ByteArray(INVITE_V2_SIG_DOMAIN.size + body.size)
+                    System.arraycopy(INVITE_V2_SIG_DOMAIN, 0, sigInput, 0, INVITE_V2_SIG_DOMAIN.size)
+                    System.arraycopy(body, 0, sigInput, INVITE_V2_SIG_DOMAIN.size, body.size)
+                    val edOk = Curve25519Engine.verifyEd25519(sigInput, edSig, peerEd25519)
+                    val pqcOk = edOk && mldsaSig != null && MlDsaEngine.verify(sigInput, mldsaSig, peerMldsa)
+                    SecureZeroizer.wipe(sigInput)
+                    if (!pqcOk) return GroupInviteResolution()
+                    CallPrivacyPreferencesManager.markPeerV2GroupHostPinned(context, hostAccountId)
+                } else {
+                    // Reject V1 downgrade once this host has sent a verified ML-DSA-44 LQGI v2 invite
+                    if (CallPrivacyPreferencesManager.isPeerV2GroupHostPinned(context, hostAccountId)) {
+                        return GroupInviteResolution()
+                    }
+                    val sigInput = ByteArray(INVITE_MAGIC.length + body.size)
+                    System.arraycopy(INVITE_MAGIC.toByteArray(StandardCharsets.UTF_8), 0, sigInput, 0, INVITE_MAGIC.length)
+                    System.arraycopy(body, 0, sigInput, INVITE_MAGIC.length, body.size)
+                    val sigOk = Curve25519Engine.verifyEd25519(sigInput, edSig, peerEd25519)
+                    SecureZeroizer.wipe(sigInput)
+                    if (!sigOk) return GroupInviteResolution()
+                }
 
                 GroupInviteResolution(
                     invite = VerifiedGroupInvite(

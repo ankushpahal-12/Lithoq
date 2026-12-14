@@ -110,9 +110,11 @@ fun StorageConnectPickerSheet(
                     fontWeight = FontWeight.Bold,
                     color = textPrimary
                 )
+                val maskedHint = (uiState.driveMaskedEmailHint ?: uiState.chatBackupStatus?.maskedDriveEmail)
+                    ?.trim()?.takeIf { it.isNotEmpty() }
                 Text(
                     text = if (uiState.isDriveConnected) {
-                        "Tap to switch Google account"
+                        if (maskedHint != null) "$maskedHint • Tap to switch account" else "Tap to switch Google account"
                     } else {
                         "Hidden App Folder • Recommended"
                     },

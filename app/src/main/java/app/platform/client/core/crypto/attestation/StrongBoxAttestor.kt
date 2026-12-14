@@ -30,9 +30,135 @@ class StrongBoxAttestor {
         val securityMessage: String
     )
 
+    data class PostSignupAttestationBundle(
+        val attestationNonce: String?,
+        val certificateChainBase64: List<String>,
+        val playIntegrityToken: String?
+    ) {
+        val attestationStatementCsv: String?
+            get() = certificateChainBase64.takeIf { it.isNotEmpty() }?.joinToString(",")
+    }
+
     companion object {
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val ATTESTATION_KEY_ALIAS = "sovereign_hardware_attestation_key"
+
+        /**
+         * Derives the deterministic 32-byte Keymaster attestation challenge expected by
+         * backend [MobileAttestationVerifier.computeExpectedChallenge].
+         */
+        internal fun deriveAttestationChallengeBytes(
+            serverNonce: String?,
+            dpopJkt: String?,
+            bindingMaterial: String
+        ): ByteArray {
+            val cleanBinding = bindingMaterial.trim()
+            if (!serverNonce.isNullOrBlank()) {
+                val cleanDpop = dpopJkt?.trim().orEmpty()
+                val composite = "${serverNonce.trim()}:$cleanDpop:$cleanBinding"
+                return MessageDigest.getInstance("SHA-256")
+                    .digest(composite.toByteArray(Charsets.UTF_8))
+            }
+            return cleanBinding.toByteArray(Charsets.UTF_8)
+        }
+
+        internal fun decodeHexNonceOrNull(hexNonce: String?): ByteArray? {
+            val clean = hexNonce?.trim().orEmpty()
+            if (clean.isEmpty() || clean.length % 2 != 0) return null
+            if (!clean.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) return null
+            return ByteArray(clean.length / 2) { idx ->
+                val hi = Character.digit(clean[idx * 2], 16)
+                val lo = Character.digit(clean[idx * 2 + 1], 16)
+                ((hi shl 4) or lo).toByte()
+            }
+        }
+
+        /**
+         * Collects an ephemeral Hardware KeyStore attestation certificate chain + Play Integrity
+         * verdict for high-risk post-signup events (login, sovereign recovery, signed prekey rotation).
+         */
+        suspend fun collectPostSignupAttestation(
+            context: Context? = null,
+            bindingMaterial: String,
+            fallbackIntegrityMaterial: String,
+            serverNonce: String? = null,
+            nonceFetcher: (suspend () -> String?)? = null,
+            explicitChallengeBytes: ByteArray? = null,
+            isDebugBuild: Boolean = app.platform.client.core.network.NetworkEnvironmentConfig.isDebugBuild,
+            dpopJktProvider: () -> String? = {
+                try {
+                    app.platform.client.core.network.dpop.DPoPProofSigner.getJwkThumbprint()
+                } catch (_: Exception) {
+                    null
+                }
+            },
+            attestationFactory: (ByteArray, Context?) -> List<String> = { challengeBytes, ctx ->
+                StrongBoxAttestor().generateAttestation(
+                    challengeNonce = challengeBytes,
+                    context = ctx
+                ).certificateChainBase64
+            },
+            integrityRequester: suspend (Context?, String?, String) -> PlayIntegrityAttestationResult = { ctx, nonce, fallback ->
+                val nonNullCtx = ctx
+                    ?: throw IllegalStateException("Android Context is required for Play Integrity verification.")
+                PlayIntegrityAttestor.requestIntegrityVerdict(
+                    context = nonNullCtx,
+                    serverNonce = nonce,
+                    fallbackMaterial = fallback
+                )
+            }
+        ): PostSignupAttestationBundle {
+            val effectiveNonce = serverNonce?.trim()?.takeIf { it.isNotBlank() }
+                ?: runCatching { nonceFetcher?.invoke()?.trim()?.takeIf { it.isNotBlank() } }.getOrNull()
+
+            if (!isDebugBuild && effectiveNonce.isNullOrBlank()) {
+                throw SecurityException(
+                    "FAIL-CLOSED RELEASE POLICY: Ephemeral server attestation nonce is required."
+                )
+            }
+
+            val challengeBytes = explicitChallengeBytes ?: deriveAttestationChallengeBytes(
+                serverNonce = effectiveNonce,
+                dpopJkt = dpopJktProvider(),
+                bindingMaterial = bindingMaterial
+            )
+
+            val certChain = try {
+                attestationFactory(challengeBytes, context)
+            } catch (e: Exception) {
+                if (!isDebugBuild) {
+                    throw SecurityException(
+                        "FAIL-CLOSED RELEASE POLICY: Hardware KeyStore attestation is required (${e.message}).",
+                        e
+                    )
+                }
+                emptyList()
+            }
+
+            if (!isDebugBuild && certChain.isEmpty()) {
+                throw SecurityException(
+                    "FAIL-CLOSED RELEASE POLICY: StrongBox/TEE certificate chain cannot be empty."
+                )
+            }
+
+            val integrityResult = integrityRequester(
+                context,
+                effectiveNonce,
+                fallbackIntegrityMaterial
+            )
+            if (!isDebugBuild && integrityResult.token.isNullOrBlank()) {
+                throw SecurityException(
+                    integrityResult.failureReason
+                        ?: "FAIL-CLOSED RELEASE POLICY: Valid Google Play Integrity token is required."
+                )
+            }
+
+            return PostSignupAttestationBundle(
+                attestationNonce = effectiveNonce,
+                certificateChainBase64 = certChain,
+                playIntegrityToken = integrityResult.token
+            )
+        }
 
         /**
          * Inspects whether the host Android device enforces physical screen lock & biometrics.

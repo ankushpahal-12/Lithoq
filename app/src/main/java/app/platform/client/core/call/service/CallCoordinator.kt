@@ -33,6 +33,7 @@ import app.platform.client.core.network.api.SphinxFileTunnelClient
 import app.platform.client.core.network.model.NetworkResult
 import app.platform.client.core.network.websocket.CallSignalingWebSocketClient
 import app.platform.client.core.network.websocket.WebSocketConnectionState
+import app.platform.client.core.security.antiforensic.SecureZeroizer
 import app.platform.client.core.session.SessionManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -509,7 +510,7 @@ class CallCoordinator private constructor(context: Context) {
         var effectiveIsVideo = current.isVideo
         var effectiveGroupId = current.groupId
 
-        if (current.mode == CallMode.GROUP_SFU_TREEKEM && !pendingSealedInvite.isNullOrBlank()) {
+        if (current.mode == CallMode.GROUP_SFU_TREEKEM) {
             val groupRes = GroupCallTreeKemCoordinator.verifyCompactGroupInvite(appContext, pendingSealedInvite)
             when {
                 groupRes.lockedUntilUnlock -> {
@@ -518,7 +519,7 @@ class CallCoordinator private constructor(context: Context) {
                     }
                     return false
                 }
-                groupRes.invite == null -> {
+                groupRes.invite == null || (!current.groupId.isNullOrBlank() && groupRes.invite.groupId != current.groupId) -> {
                     finishCallLocked("SECURITY_TERMINATED", "Unable to verify group call invite", DisconnectCause.RESTRICTED)
                     return false
                 }
@@ -729,15 +730,23 @@ class CallCoordinator private constructor(context: Context) {
             callStartedAtMs = System.currentTimeMillis()
             val (dsaPriv, dsaPub) = loadLocalSigningKeyPair()
             val ed25519Priv = loadLocalEd25519PrivateKey()
-            val compactInvite = ed25519Priv?.let { priv ->
-                GroupCallTreeKemCoordinator.buildSignedCompactGroupInvite(
-                    callId = cleanGroupId,
-                    groupId = cleanGroupId,
-                    hostAccountId = myAccountId,
-                    groupTitle = groupDisplayName.ifBlank { "Encrypted Group" },
-                    isVideo = isVideo,
-                    ed25519PrivateKey = priv
-                )
+            val persistentDsaPair = loadLocalPersistentMldsaKeyPair()
+            val compactInvite = try {
+                ed25519Priv?.let { priv ->
+                    GroupCallTreeKemCoordinator.buildSignedCompactGroupInvite(
+                        callId = cleanGroupId,
+                        groupId = cleanGroupId,
+                        hostAccountId = myAccountId,
+                        groupTitle = groupDisplayName.ifBlank { "Encrypted Group" },
+                        isVideo = isVideo,
+                        ed25519PrivateKey = priv,
+                        mldsaPrivateKey = persistentDsaPair?.first,
+                        mldsaPublicKey = persistentDsaPair?.second
+                    )
+                }
+            } finally {
+                ed25519Priv?.let { SecureZeroizer.wipe(it) }
+                persistentDsaPair?.first?.let { SecureZeroizer.wipe(it) }
             }
 
             cachedIceServers = fetchIceServers(anonymous = false)
@@ -1678,6 +1687,18 @@ class CallCoordinator private constructor(context: Context) {
         return try {
             val db = LithoqDatabase.getInstance(appContext).openWritableDatabase(appContext)
             IdentityKeyDao(db).getIdentityKeys()?.ed25519PrivateKey?.takeIf { it.isNotEmpty() }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun loadLocalPersistentMldsaKeyPair(): Pair<ByteArray, ByteArray>? {
+        return try {
+            val db = LithoqDatabase.getInstance(appContext).openWritableDatabase(appContext)
+            val record = IdentityKeyDao(db).getIdentityKeys() ?: return null
+            val priv = record.mldsaPrivateKey?.takeIf { it.isNotEmpty() } ?: return null
+            val pub = record.mldsaPublicKey?.takeIf { it.isNotEmpty() } ?: return null
+            priv to pub
         } catch (_: Exception) {
             null
         }

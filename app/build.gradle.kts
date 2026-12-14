@@ -61,6 +61,10 @@ android {
             ?.trim()
             ?.replace("\"", "")
             .orEmpty()
+        val apkSigningCertSha256 = (project.findProperty("LITHOQ_APK_SIGNING_CERT_SHA256") as? String)
+            ?.trim()
+            ?.replace("\"", "")
+            .orEmpty()
         val explicitAppLinkHost = (project.findProperty("LITHOQ_APP_LINK_HOST") as? String)
             ?.trim()
             ?.replace("\"", "")
@@ -106,6 +110,7 @@ android {
         resValue("string", "lithoq_fronting_host", frontingHostOverride)
         resValue("string", "lithoq_bridge_urls", bridgeUrlsOverride)
         resValue("string", "lithoq_play_cloud_project_number", playCloudProjectNumber)
+        resValue("string", "lithoq_apk_signing_cert_sha256", apkSigningCertSha256)
     }
 
     buildTypes {

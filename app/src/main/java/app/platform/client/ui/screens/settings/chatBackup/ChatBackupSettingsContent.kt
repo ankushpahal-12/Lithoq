@@ -72,6 +72,16 @@ fun ChatBackupSettingsContent(
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Column(modifier = Modifier.responsiveMaxWidth(metrics.maxFormWidth)) {
+            uiState.chatBackupError?.let { err ->
+                Spacer(modifier = Modifier.height(6.dp))
+                SettingsCalloutBanner(
+                    message = err,
+                    containerColor = crimsonBg,
+                    borderColor = Color(0xFFFECACA),
+                    textColor = crimson
+                )
+            }
+
             // 1. Storage Destination (Flat)
             FlatSettingsSection(label = "STORAGE DESTINATION") {
                 Row(

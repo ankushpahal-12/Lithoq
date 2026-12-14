@@ -5,13 +5,16 @@ import android.content.SharedPreferences
 import android.net.Uri
 import android.os.Build
 import app.platform.client.core.crypto.pqc.Curve25519Engine
+import app.platform.client.core.crypto.pqc.MlDsaEngine
 import app.platform.client.core.crypto.pqc.MlKemEngine
 import app.platform.client.core.crypto.shared.SharedCryptoCore
+import app.platform.client.core.crypto.transparency.ContinuityAndGossipCodec
 import app.platform.client.core.database.dao.AccountDao
 import app.platform.client.core.database.dao.CallLogDao
 import app.platform.client.core.database.dao.CallLogEntity
 import app.platform.client.core.database.dao.ConversationDao
 import app.platform.client.core.database.dao.ConversationRecord
+import app.platform.client.core.database.dao.IdentityKeyDao
 import app.platform.client.core.database.dao.MessageDao
 import app.platform.client.core.database.dao.MessageRecord
 import app.platform.client.core.database.engine.LithoqDatabase
@@ -21,6 +24,7 @@ import app.platform.client.core.network.api.ApproveCompanionLinkResponse
 import app.platform.client.core.network.api.CompleteCompanionLinkRequest
 import app.platform.client.core.network.api.CompanionLinkCompleteResponse
 import app.platform.client.core.network.api.DeviceSyncAckRequest
+import app.platform.client.core.network.api.DeviceSyncEnvelopeResponse
 import app.platform.client.core.network.api.DeviceSyncPushRequest
 import app.platform.client.core.network.model.NetworkResult
 import app.platform.client.core.security.antiforensic.SecureZeroizer
@@ -34,6 +38,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import net.zetetic.database.sqlcipher.SQLiteDatabase
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
@@ -42,6 +47,7 @@ import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
+import java.util.Locale
 import java.util.UUID
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
@@ -70,6 +76,12 @@ object CompanionDeviceSyncManager {
     private const val KEY_LAST_PULL_SEQ = "last_pull_seq_"
     private const val KEY_LAST_PUSH_EPOCH = "last_push_epoch_"
     private const val KEY_PENDING_PAIRING_PREFIX = "pending_pairing_"
+    private const val KEY_LOCAL_SYNC_SIGNING_KEYS = "local_sync_signing_keys_"
+    private const val KEY_PINNED_PEER_SYNC_KEY = "pinned_peer_sync_key_"
+    private const val KEY_PINNED_SENDER_EPOCH = "pinned_sender_epoch_"
+    private const val KEY_PINNED_PRIMARY_DEVICE_ID = "pinned_primary_device_id_"
+
+    private val PRIVILEGED_PRIMARY_ENVELOPES = setOf("ZERO_HISTORY_PURGE", "KEY_SYNC")
 
     private val BUNDLE_MAGIC = byteArrayOf('L'.code.toByte(), 'Q'.code.toByte(), 'C'.code.toByte(), 'P'.code.toByte())
     private const val BUNDLE_VERSION: Byte = 1
@@ -99,6 +111,7 @@ object CompanionDeviceSyncManager {
         val companionDeviceName: String,
         val companionX25519Pub: ByteArray,
         val companionMlKemPub: ByteArray,
+        val companionSigKeyHashBase64: String? = null,
         val verificationCode: String
     )
 
@@ -121,7 +134,11 @@ object CompanionDeviceSyncManager {
         val approvedByDeviceId: String,
         val syncSeedBase64: String,
         val syncCallsEnabled: Boolean = true,
-        val issuedAtEpochMs: Long = System.currentTimeMillis()
+        val issuedAtEpochMs: Long = System.currentTimeMillis(),
+        val primaryEd25519PublicKeyBase64: String? = null,
+        val primaryMldsaPublicKeyBase64: String? = null,
+        val primaryKyberPublicKeyBase64: String? = null,
+        val primaryContinuitySignatureBase64: String? = null
     )
 
     @Serializable
@@ -201,6 +218,54 @@ object CompanionDeviceSyncManager {
         val mlKemPrivateB64: String
     )
 
+    @Serializable
+    private data class StoredLocalSyncSigningKeys(
+        val ed25519PublicB64: String,
+        val ed25519PrivateB64: String,
+        val mldsaPublicB64: String,
+        val mldsaPrivateB64: String
+    )
+
+    @Serializable
+    private data class StoredPinnedPeerSyncKey(
+        val deviceId: String,
+        val role: String,
+        val ed25519PublicB64: String? = null,
+        val mldsaPublicB64: String? = null,
+        val companionSigKeyHashB64: String? = null
+    )
+
+    private data class LocalSyncSigningKeyMaterial(
+        val ed25519PublicKey: ByteArray,
+        val ed25519PrivateKey: ByteArray,
+        val mldsaPublicKey: ByteArray,
+        val mldsaPrivateKey: ByteArray,
+        val kyberPublicKey: ByteArray? = null,
+        val continuitySignature: ByteArray? = null
+    ) {
+        fun wipePrivate() {
+            SecureZeroizer.wipe(ed25519PrivateKey)
+            SecureZeroizer.wipe(mldsaPrivateKey)
+        }
+    }
+
+    internal data class PinnedSyncPeerKeys(
+        val deviceId: String,
+        val role: String,
+        val ed25519PublicKey: ByteArray? = null,
+        val mldsaPublicKey: ByteArray? = null,
+        val companionSigKeyHash: ByteArray? = null,
+        val lastSeenEpoch: Long = 0L
+    )
+
+    internal data class VerifiedPulledEnvelopeResult(
+        val plaintext: ByteArray,
+        val resolvedRole: String,
+        val resolvedEd25519PublicKey: ByteArray?,
+        val resolvedMldsaPublicKey: ByteArray?,
+        val newlyPromotedCompanionKeys: Boolean
+    )
+
     private fun prefs(context: Context): SharedPreferences =
         FailClosedEncryptedPrefs.open(context.applicationContext ?: context, PREFS_FILE)
 
@@ -247,6 +312,17 @@ object CompanionDeviceSyncManager {
         val xPubB64 = Base64.getUrlEncoder().withoutPadding().encodeToString(dhKp.publicKey)
         val kemPubB64 = Base64.getUrlEncoder().withoutPadding().encodeToString(kemKp.publicKey)
 
+        val signingKeys = getOrCreatePrefsSyncSigningKeys(context, companionDeviceId)
+        val companionSigKeyHash = try {
+            SharedCryptoCore.computeCompanionSigningKeyHash(
+                mldsaPublicKey = signingKeys.mldsaPublicKey,
+                ed25519PublicKey = signingKeys.ed25519PublicKey
+            )
+        } finally {
+            signingKeys.wipePrivate()
+        }
+        val sigKeyHashB64 = Base64.getUrlEncoder().withoutPadding().encodeToString(companionSigKeyHash)
+
         val uri = Uri.Builder()
             .scheme("lithoq")
             .authority("link")
@@ -257,6 +333,7 @@ object CompanionDeviceSyncManager {
             .appendQueryParameter("name", resolvedName)
             .appendQueryParameter("xk", xPubB64)
             .appendQueryParameter("mk", kemPubB64)
+            .appendQueryParameter("ds", sigKeyHashB64)
             .build()
             .toString()
 
@@ -264,7 +341,8 @@ object CompanionDeviceSyncManager {
             linkId = linkId,
             challengeHash = challengeHash,
             xPub = dhKp.publicKey,
-            kemPub = kemKp.publicKey
+            kemPub = kemKp.publicKey,
+            companionSigKeyHash = companionSigKeyHash
         )
 
         return CompanionPairingSession(
@@ -307,8 +385,14 @@ object CompanionDeviceSyncManager {
         require(xPub.size == 32) { "Companion X25519 public key must be 32 bytes." }
         val kemPub = decodeB64Flexible(kemPubB64)
         require(kemPub.size == 1568) { "Companion ML-KEM-1024 public key must be 1568 bytes." }
+        val dsB64 = uri.getQueryParameter("ds")?.trim()?.takeIf { it.isNotBlank() }
+        val companionSigKeyHash = dsB64?.let {
+            val decoded = decodeB64Flexible(it)
+            require(decoded.size == 32) { "Companion signing key hash (ds) must be 32 bytes." }
+            decoded
+        }
 
-        val code = computeVerificationCode(linkId, challengeHash, xPub, kemPub)
+        val code = computeVerificationCode(linkId, challengeHash, xPub, kemPub, companionSigKeyHash)
         return ParsedCompanionLinkUri(
             linkId = linkId,
             challengeHashBase64 = Base64.getEncoder().encodeToString(challengeHash),
@@ -317,6 +401,7 @@ object CompanionDeviceSyncManager {
             companionDeviceName = companionName,
             companionX25519Pub = xPub,
             companionMlKemPub = kemPub,
+            companionSigKeyHashBase64 = companionSigKeyHash?.let { Base64.getEncoder().encodeToString(it) },
             verificationCode = code
         )
     }
@@ -340,15 +425,31 @@ object CompanionDeviceSyncManager {
                 throw IllegalArgumentException("Cannot pair this primary phone with its own deviceId.")
             }
 
+            val primaryKeys = resolveLocalSyncSigningKeys(
+                context = context,
+                deviceId = primaryDeviceId,
+                db = db
+            )
+            val primaryEdPubB64 = Base64.getEncoder().encodeToString(primaryKeys.ed25519PublicKey)
+            val primaryMldsaPubB64 = Base64.getEncoder().encodeToString(primaryKeys.mldsaPublicKey)
+            val primaryKyberPubB64 = primaryKeys.kyberPublicKey?.let { Base64.getEncoder().encodeToString(it) }
+            val primaryContinuitySigB64 = primaryKeys.continuitySignature?.let { Base64.getEncoder().encodeToString(it) }
+            primaryKeys.wipePrivate()
+
             val syncSeed = getOrCreateAccountSyncSeed32(context, accountId)
             val bundleBytes = try {
                 val bundle = ProvisionedAccountBundle(
+                    version = 2,
                     accountId = accountId,
                     username = username,
                     displayName = displayName,
                     approvedByDeviceId = primaryDeviceId,
                     syncSeedBase64 = Base64.getEncoder().encodeToString(syncSeed),
-                    syncCallsEnabled = CallHistoryRepository.getInstance(context).isLocalHistoryEnabled()
+                    syncCallsEnabled = CallHistoryRepository.getInstance(context).isLocalHistoryEnabled(),
+                    primaryEd25519PublicKeyBase64 = primaryEdPubB64,
+                    primaryMldsaPublicKeyBase64 = primaryMldsaPubB64,
+                    primaryKyberPublicKeyBase64 = primaryKyberPubB64,
+                    primaryContinuitySignatureBase64 = primaryContinuitySigB64
                 )
                 json.encodeToString(bundle).toByteArray(StandardCharsets.UTF_8)
             } finally {
@@ -374,7 +475,10 @@ object CompanionDeviceSyncManager {
                 companionDeviceId = parsed.companionDeviceId,
                 companionPlatform = parsed.companionPlatform,
                 companionDeviceName = parsed.companionDeviceName,
-                wrappedProvisioningBundleBase64 = Base64.getEncoder().encodeToString(wrappedBundle)
+                wrappedProvisioningBundleBase64 = Base64.getEncoder().encodeToString(wrappedBundle),
+                companionSigKeyHashBase64 = parsed.companionSigKeyHashBase64,
+                primaryEd25519PublicKeyBase64 = primaryEdPubB64,
+                primaryMldsaPublicKeyBase64 = primaryMldsaPubB64
             )
 
             val res = NetworkModule.execute(context) { api ->
@@ -382,6 +486,21 @@ object CompanionDeviceSyncManager {
             }
             when (res) {
                 is NetworkResult.Success -> {
+                    val securePrefs = prefs(context)
+                    securePrefs.edit()
+                        .putString(KEY_PINNED_PRIMARY_DEVICE_ID + accountId, primaryDeviceId)
+                        .apply()
+                    if (!parsed.companionSigKeyHashBase64.isNullOrBlank()) {
+                        savePinnedPeerSyncKey(
+                            securePrefs = securePrefs,
+                            accountId = accountId,
+                            peer = StoredPinnedPeerSyncKey(
+                                deviceId = parsed.companionDeviceId,
+                                role = "COMPANION",
+                                companionSigKeyHashB64 = parsed.companionSigKeyHashBase64
+                            )
+                        )
+                    }
                     // Push an initial E2EE delta targeted specifically for the newly approved companion
                     runCatching {
                         pushEncryptedHistoryAndCallSync(
@@ -409,6 +528,11 @@ object CompanionDeviceSyncManager {
                 ?: throw IllegalStateException("No local companion pairing state found for linkId.")
             val stored = json.decodeFromString<StoredCompanionEphemeralKeys>(rawStored)
 
+            val companionKeys = getOrCreatePrefsSyncSigningKeys(context, stored.companionDeviceId)
+            val companionEdPubB64 = Base64.getEncoder().encodeToString(companionKeys.ed25519PublicKey)
+            val companionMldsaPubB64 = Base64.getEncoder().encodeToString(companionKeys.mldsaPublicKey)
+            companionKeys.wipePrivate()
+
             val res = NetworkModule.execute(context) { api ->
                 api.completeCompanionLink(
                     platform = stored.companionPlatform,
@@ -417,7 +541,9 @@ object CompanionDeviceSyncManager {
                     dpopHeader = null,
                     request = CompleteCompanionLinkRequest(
                         linkId = stored.linkId,
-                        pairingSecretBase64 = stored.pairingSecretB64
+                        pairingSecretBase64 = stored.pairingSecretB64,
+                        companionEd25519PublicKeyBase64 = companionEdPubB64,
+                        companionMldsaPublicKeyBase64 = companionMldsaPubB64
                     )
                 )
             }
@@ -445,6 +571,34 @@ object CompanionDeviceSyncManager {
                         json.decodeFromString<ProvisionedAccountBundle>(String(bundleBytes, StandardCharsets.UTF_8))
                     } finally {
                         SecureZeroizer.wipe(bundleBytes)
+                    }
+                    require(bundle.accountId.equals(complete.session.accountId, ignoreCase = true)) {
+                        "Provisioning bundle accountId mismatch."
+                    }
+
+                    val masterRecoveryPub = runCatching {
+                        val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
+                        AccountDao(db).getAccount()?.masterRecoveryPublicKey
+                    }.getOrNull()
+                    val verifiedPrimaryKeys = verifyPrimaryProvisioningKeys(
+                        bundle = bundle,
+                        response = complete,
+                        masterRecoveryPublicKey = masterRecoveryPub
+                    )
+                    if (verifiedPrimaryKeys != null && bundle.approvedByDeviceId.isNotBlank()) {
+                        savePinnedPeerSyncKey(
+                            securePrefs = securePrefs,
+                            accountId = bundle.accountId,
+                            peer = StoredPinnedPeerSyncKey(
+                                deviceId = bundle.approvedByDeviceId,
+                                role = "PRIMARY",
+                                ed25519PublicB64 = Base64.getEncoder().encodeToString(verifiedPrimaryKeys.first),
+                                mldsaPublicB64 = Base64.getEncoder().encodeToString(verifiedPrimaryKeys.second)
+                            )
+                        )
+                        securePrefs.edit()
+                            .putString(KEY_PINNED_PRIMARY_DEVICE_ID + bundle.accountId, bundle.approvedByDeviceId)
+                            .apply()
                     }
 
                     val syncSeed = decodeB64Flexible(bundle.syncSeedBase64)
@@ -552,6 +706,11 @@ object CompanionDeviceSyncManager {
                     SecureZeroizer.wipe(syncSeed)
                 }
 
+                val signingKeys = resolveLocalSyncSigningKeys(
+                    context = context,
+                    deviceId = senderDeviceId,
+                    db = db
+                )
                 try {
                     val epoch1 = nextPushEpoch(context, accountId)
                     val historyBytes = json.encodeToString(
@@ -560,25 +719,20 @@ object CompanionDeviceSyncManager {
                             messages = messages
                         )
                     ).toByteArray(StandardCharsets.UTF_8)
-                    val sealedHistory = SharedCryptoCore.sealSyncEnvelope(
-                        syncKey32 = syncKey,
-                        accountId = accountId,
-                        senderDeviceId = senderDeviceId,
-                        envelopeType = "HISTORY_DELTA",
-                        syncEpoch = epoch1,
-                        plaintext = historyBytes
-                    )
-                    SecureZeroizer.wipe(historyBytes)
-
-                    val histRes = NetworkModule.execute(context) { api ->
-                        api.pushDeviceSyncEnvelope(
-                            request = DeviceSyncPushRequest(
-                                targetDeviceId = targetDeviceId,
-                                envelopeType = "HISTORY_DELTA",
-                                syncEpoch = epoch1,
-                                encryptedPayloadBase64 = Base64.getEncoder().encodeToString(sealedHistory)
-                            )
+                    val histRes = try {
+                        pushSignedV2Envelope(
+                            context = context,
+                            syncKey = syncKey,
+                            accountId = accountId,
+                            senderDeviceId = senderDeviceId,
+                            targetDeviceId = targetDeviceId,
+                            envelopeType = "HISTORY_DELTA",
+                            syncEpoch = epoch1,
+                            plaintext = historyBytes,
+                            signingKeys = signingKeys
                         )
+                    } finally {
+                        SecureZeroizer.wipe(historyBytes)
                     }
                     if (histRes is NetworkResult.Failure) {
                         return@withLock Result.failure(IllegalStateException(histRes.message))
@@ -590,24 +744,20 @@ object CompanionDeviceSyncManager {
                         val epoch2 = nextPushEpoch(context, accountId)
                         val callBytes = json.encodeToString(SyncCallDeltaPayload(calls = calls))
                             .toByteArray(StandardCharsets.UTF_8)
-                        val sealedCalls = SharedCryptoCore.sealSyncEnvelope(
-                            syncKey32 = syncKey,
-                            accountId = accountId,
-                            senderDeviceId = senderDeviceId,
-                            envelopeType = "CALL_HISTORY_DELTA",
-                            syncEpoch = epoch2,
-                            plaintext = callBytes
-                        )
-                        SecureZeroizer.wipe(callBytes)
-                        val callRes = NetworkModule.execute(context) { api ->
-                            api.pushDeviceSyncEnvelope(
-                                request = DeviceSyncPushRequest(
-                                    targetDeviceId = targetDeviceId,
-                                    envelopeType = "CALL_HISTORY_DELTA",
-                                    syncEpoch = epoch2,
-                                    encryptedPayloadBase64 = Base64.getEncoder().encodeToString(sealedCalls)
-                                )
+                        val callRes = try {
+                            pushSignedV2Envelope(
+                                context = context,
+                                syncKey = syncKey,
+                                accountId = accountId,
+                                senderDeviceId = senderDeviceId,
+                                targetDeviceId = targetDeviceId,
+                                envelopeType = "CALL_HISTORY_DELTA",
+                                syncEpoch = epoch2,
+                                plaintext = callBytes,
+                                signingKeys = signingKeys
                             )
+                        } finally {
+                            SecureZeroizer.wipe(callBytes)
                         }
                         if (callRes is NetworkResult.Failure) {
                             return@withLock Result.failure(IllegalStateException(callRes.message))
@@ -616,23 +766,20 @@ object CompanionDeviceSyncManager {
                         finalEpoch = epoch2
                     } else if (!historyEnabled) {
                         val epoch2 = nextPushEpoch(context, accountId)
-                        val purgeWire = SharedCryptoCore.sealSyncEnvelope(
-                            syncKey32 = syncKey,
+                        val purgeBytes = "{\"zeroHistory\":true}".toByteArray(StandardCharsets.UTF_8)
+                        val purgeRes = pushSignedV2Envelope(
+                            context = context,
+                            syncKey = syncKey,
                             accountId = accountId,
                             senderDeviceId = senderDeviceId,
+                            targetDeviceId = targetDeviceId,
                             envelopeType = "ZERO_HISTORY_PURGE",
                             syncEpoch = epoch2,
-                            plaintext = "{\"zeroHistory\":true}".toByteArray(StandardCharsets.UTF_8)
+                            plaintext = purgeBytes,
+                            signingKeys = signingKeys
                         )
-                        NetworkModule.execute(context) { api ->
-                            api.pushDeviceSyncEnvelope(
-                                request = DeviceSyncPushRequest(
-                                    targetDeviceId = targetDeviceId,
-                                    envelopeType = "ZERO_HISTORY_PURGE",
-                                    syncEpoch = epoch2,
-                                    encryptedPayloadBase64 = Base64.getEncoder().encodeToString(purgeWire)
-                                )
-                            )
+                        if (purgeRes is NetworkResult.Failure) {
+                            return@withLock Result.failure(IllegalStateException(purgeRes.message))
                         }
                         finalEpoch = epoch2
                     }
@@ -649,6 +796,7 @@ object CompanionDeviceSyncManager {
                         )
                     )
                 } finally {
+                    signingKeys.wipePrivate()
                     SecureZeroizer.wipe(syncKey)
                 }
             } catch (e: Exception) {
@@ -708,27 +856,50 @@ object CompanionDeviceSyncManager {
                     val callDao = CallLogDao(db)
                     val localHistoryEnabled = CallHistoryRepository.getInstance(context).isLocalHistoryEnabled()
 
+                    val pinnedPrimaryDeviceId = securePrefs.getString(KEY_PINNED_PRIMARY_DEVICE_ID + accountId, null)
                     for (env in envelopes) {
-                        val wire = runCatching { decodeB64Flexible(env.encryptedPayloadBase64) }.getOrNull()
-                        val pt = if (wire != null) {
-                            runCatching {
-                                SharedCryptoCore.openSyncEnvelope(
-                                    syncKey32 = syncKey,
-                                    accountId = accountId,
-                                    senderDeviceId = env.senderDeviceId,
-                                    envelopeType = env.envelopeType,
-                                    syncEpoch = env.syncEpoch,
-                                    wire = wire
-                                )
-                            }.getOrNull()
-                        } else null
+                        val pinnedPeer = loadPinnedPeerSyncKey(securePrefs, accountId, env.senderDeviceId)
+                        val verified = runCatching {
+                            verifyAndOpenPulledEnvelope(
+                                syncKey32 = syncKey,
+                                accountId = accountId,
+                                envelope = env,
+                                pinnedPeer = pinnedPeer,
+                                pinnedPrimaryDeviceId = pinnedPrimaryDeviceId
+                            )
+                        }.getOrNull()
 
-                        if (pt == null) {
-                            // Quarantine/skip malformed or rotated-seed envelope so valid subsequent envelopes still sync.
+                        if (verified == null) {
+                            // Quarantine/skip tampered, unauthenticated, downgraded, or rotated-seed envelope.
                             ackIds.add(env.envelopeId)
                             if (env.serverSeq > maxSeq) maxSeq = env.serverSeq
                             continue
                         }
+
+                        if (verified.newlyPromotedCompanionKeys
+                            && verified.resolvedEd25519PublicKey != null
+                            && verified.resolvedMldsaPublicKey != null
+                        ) {
+                            savePinnedPeerSyncKey(
+                                securePrefs = securePrefs,
+                                accountId = accountId,
+                                peer = StoredPinnedPeerSyncKey(
+                                    deviceId = env.senderDeviceId,
+                                    role = verified.resolvedRole,
+                                    ed25519PublicB64 = Base64.getEncoder().encodeToString(verified.resolvedEd25519PublicKey),
+                                    mldsaPublicB64 = Base64.getEncoder().encodeToString(verified.resolvedMldsaPublicKey),
+                                    companionSigKeyHashB64 = pinnedPeer?.companionSigKeyHash
+                                        ?.let { Base64.getEncoder().encodeToString(it) }
+                                )
+                            )
+                        }
+                        if (env.syncEpoch > (pinnedPeer?.lastSeenEpoch ?: 0L)) {
+                            securePrefs.edit()
+                                .putLong(KEY_PINNED_SENDER_EPOCH + accountId + "_" + env.senderDeviceId, env.syncEpoch)
+                                .apply()
+                        }
+
+                        val pt = verified.plaintext
 
                         try {
                             when (env.envelopeType.uppercase()) {
@@ -992,6 +1163,314 @@ object CompanionDeviceSyncManager {
             .apply()
     }
 
+    internal fun verifyPrimaryProvisioningKeys(
+        bundle: ProvisionedAccountBundle,
+        response: CompanionLinkCompleteResponse,
+        masterRecoveryPublicKey: ByteArray?
+    ): Pair<ByteArray, ByteArray>? {
+        val bundleEd = bundle.primaryEd25519PublicKeyBase64?.takeIf { it.isNotBlank() }?.let { decodeB64Flexible(it) }
+        val bundleMldsa = bundle.primaryMldsaPublicKeyBase64?.takeIf { it.isNotBlank() }?.let { decodeB64Flexible(it) }
+        val respEd = response.primaryEd25519PublicKeyBase64?.takeIf { it.isNotBlank() }?.let { decodeB64Flexible(it) }
+        val respMldsa = response.primaryMldsaPublicKeyBase64?.takeIf { it.isNotBlank() }?.let { decodeB64Flexible(it) }
+
+        if (bundleEd != null && respEd != null && !bundleEd.contentEquals(respEd)) {
+            throw SecurityException("Server response primary Ed25519 key conflicts with E2EE provisioning bundle.")
+        }
+        if (bundleMldsa != null && respMldsa != null && !bundleMldsa.contentEquals(respMldsa)) {
+            throw SecurityException("Server response primary ML-DSA-44 key conflicts with E2EE provisioning bundle.")
+        }
+
+        val effectiveEd = bundleEd ?: respEd ?: return null
+        val effectiveMldsa = bundleMldsa ?: respMldsa ?: return null
+        require(effectiveEd.size == 32) { "Primary Ed25519 signing key must be 32 bytes." }
+
+        if (masterRecoveryPublicKey != null && masterRecoveryPublicKey.isNotEmpty()
+            && !bundle.primaryContinuitySignatureBase64.isNullOrBlank()
+            && !bundle.primaryKyberPublicKeyBase64.isNullOrBlank()
+        ) {
+            val kyberPub = decodeB64Flexible(bundle.primaryKyberPublicKeyBase64)
+            val continuityOk = ContinuityAndGossipCodec.verifyDeviceContinuity(
+                accountId = bundle.accountId,
+                deviceId = bundle.approvedByDeviceId,
+                identityKeyPublic = effectiveEd,
+                kyberIdentityKeyPublic = kyberPub,
+                continuitySignatureBase64 = bundle.primaryContinuitySignatureBase64,
+                masterRecoveryPublicKey = masterRecoveryPublicKey,
+                pqcIdentityKeyPublic = effectiveMldsa
+            )
+            if (!continuityOk) {
+                throw SecurityException("Primary device ML-DSA-44 continuity signature failed verification.")
+            }
+        }
+        return effectiveEd to effectiveMldsa
+    }
+
+    internal fun verifyAndOpenPulledEnvelope(
+        syncKey32: ByteArray,
+        accountId: String,
+        envelope: DeviceSyncEnvelopeResponse,
+        pinnedPeer: PinnedSyncPeerKeys?,
+        pinnedPrimaryDeviceId: String? = null
+    ): VerifiedPulledEnvelopeResult {
+        val wire = decodeB64Flexible(envelope.encryptedPayloadBase64)
+        val normalizedType = envelope.envelopeType.trim().uppercase(Locale.ROOT)
+        val detectedVer = SharedCryptoCore.parseSyncEnvelopeVersion(wire)
+
+        val respEd = envelope.senderEd25519PublicKeyBase64?.takeIf { it.isNotBlank() }?.let { decodeB64Flexible(it) }
+        val respMldsa = envelope.senderMldsaPublicKeyBase64?.takeIf { it.isNotBlank() }?.let { decodeB64Flexible(it) }
+
+        val effectiveEd: ByteArray?
+        val effectiveMldsa: ByteArray?
+        val effectiveRole: String
+        var newlyPromoted = false
+
+        if (pinnedPeer?.ed25519PublicKey != null && pinnedPeer.mldsaPublicKey != null) {
+            if (respEd != null && !respEd.contentEquals(pinnedPeer.ed25519PublicKey)) {
+                throw SecurityException("Sender Ed25519 signing key mismatch against locally pinned key.")
+            }
+            if (respMldsa != null && !respMldsa.contentEquals(pinnedPeer.mldsaPublicKey)) {
+                throw SecurityException("Sender ML-DSA-44 signing key mismatch against locally pinned key.")
+            }
+            effectiveEd = pinnedPeer.ed25519PublicKey
+            effectiveMldsa = pinnedPeer.mldsaPublicKey
+            effectiveRole = pinnedPeer.role.uppercase(Locale.ROOT)
+        } else if (pinnedPeer?.companionSigKeyHash != null) {
+            if (respEd == null || respMldsa == null) {
+                throw SecurityException("Missing companion Ed25519 or ML-DSA-44 public key for QR-pinned peer.")
+            }
+            val computedHash = SharedCryptoCore.computeCompanionSigningKeyHash(respMldsa, respEd)
+            if (!MessageDigest.isEqual(computedHash, pinnedPeer.companionSigKeyHash)) {
+                throw SecurityException("Companion signing keys do not match QR commitment hash.")
+            }
+            effectiveEd = respEd
+            effectiveMldsa = respMldsa
+            effectiveRole = pinnedPeer.role.uppercase(Locale.ROOT)
+            newlyPromoted = true
+        } else {
+            effectiveEd = respEd
+            effectiveMldsa = respMldsa
+            effectiveRole = envelope.senderDeviceRole?.trim()?.uppercase(Locale.ROOT) ?: "COMPANION"
+        }
+
+        if (normalizedType in PRIVILEGED_PRIMARY_ENVELOPES) {
+            val respRole = envelope.senderDeviceRole?.trim()?.uppercase(Locale.ROOT)
+            val matchesPinnedPrimary = pinnedPrimaryDeviceId == null || pinnedPrimaryDeviceId == envelope.senderDeviceId.trim()
+            if (effectiveRole != "PRIMARY" || respRole != "PRIMARY" || !matchesPinnedPrimary) {
+                throw SecurityException("Only an authenticated PRIMARY device may publish $normalizedType envelopes.")
+            }
+        }
+
+        val lastEpoch = pinnedPeer?.lastSeenEpoch ?: 0L
+        if (lastEpoch > 0L && envelope.syncEpoch <= lastEpoch) {
+            throw SecurityException("Sync epoch replay or rollback detected for sender ${envelope.senderDeviceId}.")
+        }
+
+        if (envelope.formatVersion >= SharedCryptoCore.SYNC_ENVELOPE_VERSION_V2
+            && detectedVer != SharedCryptoCore.SYNC_ENVELOPE_VERSION_V2
+        ) {
+            throw SecurityException("Mismatched LQSY envelope formatVersion metadata.")
+        }
+
+        if (detectedVer == SharedCryptoCore.SYNC_ENVELOPE_VERSION_V1) {
+            val hasV2PinOrKey = pinnedPeer?.ed25519PublicKey != null
+                || pinnedPeer?.companionSigKeyHash != null
+                || respEd != null
+                || respMldsa != null
+                || envelope.formatVersion >= SharedCryptoCore.SYNC_ENVELOPE_VERSION_V2
+            if (hasV2PinOrKey) {
+                throw SecurityException("Unsigned LQSY v1 downgrade rejected; LQSY v2 signature required.")
+            }
+            val plaintext = SharedCryptoCore.openSyncEnvelope(
+                syncKey32 = syncKey32,
+                accountId = accountId,
+                senderDeviceId = envelope.senderDeviceId,
+                envelopeType = envelope.envelopeType,
+                syncEpoch = envelope.syncEpoch,
+                wire = wire
+            )
+            return VerifiedPulledEnvelopeResult(
+                plaintext = plaintext,
+                resolvedRole = effectiveRole,
+                resolvedEd25519PublicKey = effectiveEd,
+                resolvedMldsaPublicKey = effectiveMldsa,
+                newlyPromotedCompanionKeys = newlyPromoted
+            )
+        }
+
+        if (detectedVer != SharedCryptoCore.SYNC_ENVELOPE_VERSION_V2) {
+            throw SecurityException("Unsupported LQSY envelope version: $detectedVer")
+        }
+
+        if (!envelope.payloadSha3512.isNullOrBlank()) {
+            val actualDigest = SharedCryptoCore.sha3_512Hex(wire)
+                .lowercase(Locale.ROOT)
+                .toByteArray(StandardCharsets.UTF_8)
+            val expectedDigest = envelope.payloadSha3512.trim()
+                .lowercase(Locale.ROOT)
+                .toByteArray(StandardCharsets.UTF_8)
+            if (!MessageDigest.isEqual(actualDigest, expectedDigest)) {
+                throw SecurityException("LQSY v2 SHA3-512 integrity digest mismatch.")
+            }
+        }
+
+        if (effectiveEd == null || effectiveMldsa == null) {
+            throw SecurityException("Missing pinned or verified signing keys for LQSY v2 envelope.")
+        }
+
+        val plaintext = SharedCryptoCore.verifyAndOpenSyncEnvelopeV2(
+            syncKey32 = syncKey32,
+            accountId = accountId,
+            senderDeviceId = envelope.senderDeviceId,
+            envelopeType = normalizedType,
+            syncEpoch = envelope.syncEpoch,
+            wire = wire,
+            senderEd25519PublicKey = effectiveEd,
+            senderMldsaPublicKey = effectiveMldsa
+        )
+        return VerifiedPulledEnvelopeResult(
+            plaintext = plaintext,
+            resolvedRole = effectiveRole,
+            resolvedEd25519PublicKey = effectiveEd,
+            resolvedMldsaPublicKey = effectiveMldsa,
+            newlyPromotedCompanionKeys = newlyPromoted
+        )
+    }
+
+    private suspend fun pushSignedV2Envelope(
+        context: Context,
+        syncKey: ByteArray,
+        accountId: String,
+        senderDeviceId: String,
+        targetDeviceId: String?,
+        envelopeType: String,
+        syncEpoch: Long,
+        plaintext: ByteArray,
+        signingKeys: LocalSyncSigningKeyMaterial
+    ): NetworkResult<DeviceSyncEnvelopeResponse> {
+        val sealedWire = SharedCryptoCore.sealSyncEnvelopeV2(
+            syncKey32 = syncKey,
+            accountId = accountId,
+            senderDeviceId = senderDeviceId,
+            envelopeType = envelopeType,
+            syncEpoch = syncEpoch,
+            plaintext = plaintext,
+            senderEd25519PrivateKey = signingKeys.ed25519PrivateKey,
+            senderMldsaPrivateKey = signingKeys.mldsaPrivateKey,
+            senderMldsaPublicKey = signingKeys.mldsaPublicKey
+        )
+        val sha3512 = SharedCryptoCore.sha3_512Hex(sealedWire)
+        return NetworkModule.execute(context) { api ->
+            api.pushDeviceSyncEnvelope(
+                request = DeviceSyncPushRequest(
+                    targetDeviceId = targetDeviceId,
+                    envelopeType = envelopeType,
+                    syncEpoch = syncEpoch,
+                    encryptedPayloadBase64 = Base64.getEncoder().encodeToString(sealedWire),
+                    formatVersion = SharedCryptoCore.SYNC_ENVELOPE_VERSION_V2,
+                    payloadSha3512 = sha3512
+                )
+            )
+        }
+    }
+
+    private fun resolveLocalSyncSigningKeys(
+        context: Context,
+        deviceId: String,
+        db: SQLiteDatabase?
+    ): LocalSyncSigningKeyMaterial {
+        val ik = db?.let { runCatching { IdentityKeyDao(it).getIdentityKeys() }.getOrNull() }
+        if (ik != null
+            && ik.ed25519PublicKey.size == 32
+            && ik.ed25519PrivateKey.size == 32
+            && ik.mldsaPublicKey != null && ik.mldsaPublicKey.isNotEmpty()
+            && ik.mldsaPrivateKey != null && ik.mldsaPrivateKey.isNotEmpty()
+        ) {
+            return LocalSyncSigningKeyMaterial(
+                ed25519PublicKey = ik.ed25519PublicKey.copyOf(),
+                ed25519PrivateKey = ik.ed25519PrivateKey.copyOf(),
+                mldsaPublicKey = ik.mldsaPublicKey.copyOf(),
+                mldsaPrivateKey = ik.mldsaPrivateKey.copyOf(),
+                kyberPublicKey = ik.kyberPublicKey.copyOf(),
+                continuitySignature = ik.continuitySignature?.copyOf()
+            )
+        }
+        return getOrCreatePrefsSyncSigningKeys(context, deviceId)
+    }
+
+    private fun getOrCreatePrefsSyncSigningKeys(
+        context: Context,
+        deviceId: String
+    ): LocalSyncSigningKeyMaterial {
+        val securePrefs = prefs(context)
+        val raw = securePrefs.getString(KEY_LOCAL_SYNC_SIGNING_KEYS + deviceId, null)
+        if (!raw.isNullOrBlank()) {
+            val stored = runCatching { json.decodeFromString<StoredLocalSyncSigningKeys>(raw) }.getOrNull()
+            if (stored != null) {
+                val edPub = runCatching { decodeB64Flexible(stored.ed25519PublicB64) }.getOrNull()
+                val edPriv = runCatching { decodeB64Flexible(stored.ed25519PrivateB64) }.getOrNull()
+                val mldsaPub = runCatching { decodeB64Flexible(stored.mldsaPublicB64) }.getOrNull()
+                val mldsaPriv = runCatching { decodeB64Flexible(stored.mldsaPrivateB64) }.getOrNull()
+                if (edPub != null && edPub.size == 32 && edPriv != null && edPriv.size == 32
+                    && mldsaPub != null && mldsaPub.isNotEmpty() && mldsaPriv != null && mldsaPriv.isNotEmpty()
+                ) {
+                    return LocalSyncSigningKeyMaterial(
+                        ed25519PublicKey = edPub,
+                        ed25519PrivateKey = edPriv,
+                        mldsaPublicKey = mldsaPub,
+                        mldsaPrivateKey = mldsaPriv
+                    )
+                }
+            }
+        }
+        val edKp = Curve25519Engine.generateEd25519KeyPair(CSPRNG)
+        val mldsaKp = MlDsaEngine.generateKeyPair(CSPRNG)
+        val toStore = StoredLocalSyncSigningKeys(
+            ed25519PublicB64 = Base64.getEncoder().encodeToString(edKp.publicKey),
+            ed25519PrivateB64 = Base64.getEncoder().encodeToString(edKp.privateKey),
+            mldsaPublicB64 = Base64.getEncoder().encodeToString(mldsaKp.publicKey),
+            mldsaPrivateB64 = Base64.getEncoder().encodeToString(mldsaKp.privateKey)
+        )
+        securePrefs.edit()
+            .putString(KEY_LOCAL_SYNC_SIGNING_KEYS + deviceId, json.encodeToString(toStore))
+            .apply()
+        return LocalSyncSigningKeyMaterial(
+            ed25519PublicKey = edKp.publicKey,
+            ed25519PrivateKey = edKp.privateKey,
+            mldsaPublicKey = mldsaKp.publicKey,
+            mldsaPrivateKey = mldsaKp.privateKey
+        )
+    }
+
+    private fun savePinnedPeerSyncKey(
+        securePrefs: SharedPreferences,
+        accountId: String,
+        peer: StoredPinnedPeerSyncKey
+    ) {
+        securePrefs.edit()
+            .putString(KEY_PINNED_PEER_SYNC_KEY + accountId + "_" + peer.deviceId, json.encodeToString(peer))
+            .apply()
+    }
+
+    private fun loadPinnedPeerSyncKey(
+        securePrefs: SharedPreferences,
+        accountId: String,
+        deviceId: String
+    ): PinnedSyncPeerKeys? {
+        val lastEpoch = securePrefs.getLong(KEY_PINNED_SENDER_EPOCH + accountId + "_" + deviceId, 0L)
+        val raw = securePrefs.getString(KEY_PINNED_PEER_SYNC_KEY + accountId + "_" + deviceId, null)
+            ?: return if (lastEpoch > 0L) PinnedSyncPeerKeys(deviceId = deviceId, role = "COMPANION", lastSeenEpoch = lastEpoch) else null
+        val stored = runCatching { json.decodeFromString<StoredPinnedPeerSyncKey>(raw) }.getOrNull()
+            ?: return null
+        return PinnedSyncPeerKeys(
+            deviceId = stored.deviceId,
+            role = stored.role,
+            ed25519PublicKey = stored.ed25519PublicB64?.takeIf { it.isNotBlank() }?.let { decodeB64Flexible(it) },
+            mldsaPublicKey = stored.mldsaPublicB64?.takeIf { it.isNotBlank() }?.let { decodeB64Flexible(it) },
+            companionSigKeyHash = stored.companionSigKeyHashB64?.takeIf { it.isNotBlank() }?.let { decodeB64Flexible(it) },
+            lastSeenEpoch = lastEpoch
+        )
+    }
+
     private fun nextPushEpoch(context: Context, accountId: String): Long {
         val securePrefs = prefs(context)
         val prev = securePrefs.getLong(KEY_LAST_PUSH_EPOCH + accountId, 0L)
@@ -1000,17 +1479,21 @@ object CompanionDeviceSyncManager {
         return next
     }
 
-    private fun computeVerificationCode(
+    internal fun computeVerificationCode(
         linkId: String,
         challengeHash: ByteArray,
         xPub: ByteArray,
-        kemPub: ByteArray
+        kemPub: ByteArray,
+        companionSigKeyHash: ByteArray? = null
     ): String {
         val md = MessageDigest.getInstance("SHA-256")
         md.update(linkId.toByteArray(StandardCharsets.UTF_8))
         md.update(challengeHash)
         md.update(xPub)
         md.update(kemPub)
+        if (companionSigKeyHash != null) {
+            md.update(companionSigKeyHash)
+        }
         val d = md.digest()
         val num = (((d[0].toInt() and 0x7F) shl 24) or
             ((d[1].toInt() and 0xFF) shl 16) or

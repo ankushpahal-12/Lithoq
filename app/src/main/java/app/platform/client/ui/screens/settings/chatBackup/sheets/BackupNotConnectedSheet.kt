@@ -13,6 +13,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.platform.client.core.crypto.vault.BackupStorageTarget
 import app.platform.client.ui.screens.settings.chatBackup.PendingBackupAction
 import app.platform.client.ui.screens.settings.components.SettingsBottomSheet
 import app.platform.client.ui.theme.LithoqMetrics
@@ -24,6 +25,7 @@ import app.platform.client.ui.theme.LithoqMetrics
 fun BackupNotConnectedSheet(
     isOpen: Boolean,
     blockedAction: PendingBackupAction,
+    selectedTarget: BackupStorageTarget,
     onConnectGoogleDrive: () -> Unit,
     onUseLocalFile: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -34,16 +36,22 @@ fun BackupNotConnectedSheet(
     val textSecondary = Color(0xFF64748B)
     val crimson = Color(0xFFDC2626)
     val crimsonBg = Color(0xFFFEF2F2)
+    val isWebDavTarget = selectedTarget == BackupStorageTarget.BYO_WEBDAV
 
     val title = if (blockedAction == PendingBackupAction.UPLOAD) {
         "Cannot upload backup yet"
     } else {
         "Cannot restore backup yet"
     }
-    val message = if (blockedAction == PendingBackupAction.UPLOAD) {
-        "Google Drive is not connected. Connect your Google account first (or switch to Local .lqb3 / WebDAV) before uploading encrypted chats."
-    } else {
-        "Connect the Google Drive account where your backup is stored first, or choose a Local .lqb3 backup file on your phone."
+    val message = when {
+        isWebDavTarget && blockedAction == PendingBackupAction.UPLOAD ->
+            "WebDAV server details are missing or not HTTPS. Open Backup Settings to save your WebDAV URL & credentials, or connect Google Drive / Local .lqb3."
+        isWebDavTarget ->
+            "Configure your WebDAV server URL & credentials in Backup Settings to download your backup, or connect Google Drive / Local .lqb3."
+        blockedAction == PendingBackupAction.UPLOAD ->
+            "Google Drive is not connected. Connect your Google account first (or switch to Local .lqb3 / WebDAV) before uploading encrypted chats."
+        else ->
+            "Connect the Google Drive account where your backup is stored first, or choose a Local .lqb3 backup file on your phone."
     }
 
     SettingsBottomSheet(
@@ -64,8 +72,11 @@ fun BackupNotConnectedSheet(
 
         Button(
             onClick = {
-                onDismiss()
-                onConnectGoogleDrive()
+                if (isWebDavTarget) {
+                    onOpenSettings()
+                } else {
+                    onConnectGoogleDrive()
+                }
             },
             modifier = Modifier
                 .fillMaxWidth()
@@ -74,7 +85,7 @@ fun BackupNotConnectedSheet(
             colors = ButtonDefaults.buttonColors(containerColor = primaryTeal)
         ) {
             Text(
-                text = "Connect Google Drive",
+                text = if (isWebDavTarget) "Configure WebDAV Settings" else "Connect Google Drive",
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Bold,
                 color = Color.White
@@ -86,10 +97,7 @@ fun BackupNotConnectedSheet(
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Button(
-                onClick = {
-                    onDismiss()
-                    onUseLocalFile()
-                },
+                onClick = onUseLocalFile,
                 modifier = Modifier
                     .weight(1f)
                     .heightIn(min = 42.dp),
@@ -103,7 +111,7 @@ fun BackupNotConnectedSheet(
                 Text("Use Local .lqb3", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
             }
             Button(
-                onClick = onOpenSettings,
+                onClick = if (isWebDavTarget) onConnectGoogleDrive else onOpenSettings,
                 modifier = Modifier
                     .weight(1f)
                     .heightIn(min = 42.dp),
@@ -114,7 +122,11 @@ fun BackupNotConnectedSheet(
                 ),
                 elevation = null
             ) {
-                Text("Backup Settings", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                Text(
+                    text = if (isWebDavTarget) "Google Drive" else "Backup Settings",
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
             }
         }
 

@@ -284,14 +284,36 @@ class PrekeyRepository(
                 null
             }
 
+            val spkPublicBase64 = b64.encodeToString(spkPair.publicKey)
+            val attestationBundle = try {
+                app.platform.client.core.crypto.attestation.StrongBoxAttestor.collectPostSignupAttestation(
+                    context = context,
+                    bindingMaterial = spkPublicBase64,
+                    fallbackIntegrityMaterial = "prekey:$deviceId:$candidateKeyId",
+                    nonceFetcher = {
+                        when (val chalRes = NetworkModule.execute(context) { api -> api.getAttestationChallenge() }) {
+                            is NetworkResult.Success -> chalRes.data.attestationNonce
+                            else -> null
+                        }
+                    }
+                )
+            } catch (sec: SecurityException) {
+                return@withContext NetworkResult.Failure.SecurityViolation(
+                    sec.message ?: "Hardware attestation or Play Integrity verification failed during prekey rotation."
+                )
+            }
+
             val request = SignedPrekeyRotationRequest(
                 signedPrekeyId = candidateKeyId,
-                signedPrekeyPublicBase64 = b64.encodeToString(spkPair.publicKey),
+                signedPrekeyPublicBase64 = spkPublicBase64,
                 signatureBase64 = b64.encodeToString(spkSig),
                 kyberSignedPrekeyPublicBase64 = b64.encodeToString(kyberSpkPair.publicKey),
                 kyberSignatureBase64 = b64.encodeToString(kyberSpkSig),
                 signedPrekeyPqcSignatureBase64 = spkPqcSig?.let { b64.encodeToString(it) },
-                kyberSignedPrekeyPqcSignatureBase64 = kyberSpkPqcSig?.let { b64.encodeToString(it) }
+                kyberSignedPrekeyPqcSignatureBase64 = kyberSpkPqcSig?.let { b64.encodeToString(it) },
+                attestationCertificateChain = attestationBundle.certificateChainBase64.takeIf { it.isNotEmpty() },
+                attestationNonce = attestationBundle.attestationNonce,
+                playIntegrityToken = attestationBundle.playIntegrityToken
             )
 
             val result = NetworkModule.execute(context) { api ->

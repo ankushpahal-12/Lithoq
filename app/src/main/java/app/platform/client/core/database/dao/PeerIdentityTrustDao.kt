@@ -90,4 +90,15 @@ class PeerIdentityTrustDao(private val db: SQLiteDatabase) {
         }
         db.update("peer_identity_trust", values, "peer_account_id = ?", arrayOf(peerAccountId))
     }
+
+    fun getAllTrustedPeerAccountIds(): List<String> {
+        val ids = LinkedHashSet<String>()
+        db.rawQuery("SELECT peer_account_id FROM peer_identity_trust", null).use { cursor ->
+            while (cursor.moveToNext()) {
+                val id = cursor.getString(0)?.trim()
+                if (!id.isNullOrBlank()) ids.add(id)
+            }
+        }
+        return ids.toList()
+    }
 }
