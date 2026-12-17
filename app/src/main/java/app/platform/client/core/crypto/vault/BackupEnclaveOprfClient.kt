@@ -2,12 +2,15 @@ package app.platform.client.core.crypto.vault
 
 import android.content.Context
 import app.platform.client.core.crypto.oprf.HashToCurveSecp256r1
+import app.platform.client.core.crypto.oprf.OprfClient
 import app.platform.client.core.crypto.pqc.MlKemEngine
 import app.platform.client.core.crypto.ratchet.PqTreeKemEngine
 import app.platform.client.core.network.NetworkModule
 import app.platform.client.core.network.api.BackupOprfEvaluateRequest
 import app.platform.client.core.network.api.BackupOprfEvaluateResponse
 import app.platform.client.core.network.api.IdentityApiService
+import app.platform.client.core.network.api.OprfBatchEvaluateRequest
+import app.platform.client.core.network.api.OprfBatchEvaluateResponse
 import app.platform.client.core.network.transport.SignedManifestVerifier
 import app.platform.client.core.security.antiforensic.SecureZeroizer
 import kotlinx.serialization.Serializable
@@ -47,6 +50,8 @@ object BackupEnclaveOprfClient {
     private const val GCM_TAG_BITS = 128
     private const val REQ_AAD_PREFIX = "LITHOQ-OPRF-PQ-REQ-V1|"
     private const val RESP_AAD_PREFIX = "LITHOQ-OPRF-PQ-RESP-V1|"
+    private const val CONTACT_REQ_AAD_PREFIX = "LITHOQ-CONTACT-OPRF-PQ-REQ-V1|"
+    private const val CONTACT_RESP_AAD_PREFIX = "LITHOQ-CONTACT-OPRF-PQ-RESP-V1|"
     private const val KEY_REFRESH_BUFFER_MS = 60_000L
 
     private val CSPRNG = SecureRandom()
@@ -62,6 +67,39 @@ object BackupEnclaveOprfClient {
     )
 
     private val cachedServerKemKeys = ConcurrentHashMap<String, CachedServerKemKey>()
+
+    private data class CachedContactOprfKey(
+        val keyId: String,
+        val kemPublicKey: ByteArray,
+        val contactOprfPublicKeyBase64: String,
+        val contactOprfVersion: Int,
+        val expiresAtMs: Long
+    )
+
+    private val cachedContactOprfKeys = ConcurrentHashMap<String, CachedContactOprfKey>()
+
+    @Serializable
+    private data class InnerContactOprfRequestPayload(
+        val oprfVersion: Int = 2,
+        val blindedPoints: List<String>,
+        val responseKeyBase64: String,
+        val requestNonce: String,
+        val issuedAtMillis: Long
+    )
+
+    internal class ContactPqcOprfRequestContext(
+        val request: OprfBatchEvaluateRequest,
+        val normalizedAccountId: String,
+        val serverKeyId: String,
+        val expectedContactOprfPublicKeyBase64: String,
+        val sharedSecretPq: ByteArray,
+        val responseKey: ByteArray
+    ) {
+        fun wipe() {
+            SecureZeroizer.wipe(sharedSecretPq)
+            SecureZeroizer.wipe(responseKey)
+        }
+    }
 
     @Serializable
     private data class InnerOprfRequestPayload(
@@ -106,6 +144,228 @@ object BackupEnclaveOprfClient {
 
     fun clearCachedServerKeys() {
         cachedServerKemKeys.clear()
+        cachedContactOprfKeys.clear()
+    }
+
+    /**
+     * Evaluates a batch of blinded contact points wrapped inside an ML-KEM-1024 + AES-256-GCM
+     * envelope, validates the RSA+ML-DSA-44 signed Contact VOPRF public key, and verifies the
+     * batched Chaum-Pedersen DLEQ proof before returning evaluated points.
+     */
+    suspend fun evaluateContactsWithPqcEnvelope(
+        context: Context,
+        service: IdentityApiService,
+        accountId: String,
+        blindedPointsBase64: List<String>,
+        oprfVersion: Int = 2
+    ): Response<OprfBatchEvaluateResponse> {
+        val canonicalAccountId = accountId.trim().uppercase()
+        require(canonicalAccountId.isNotEmpty()) { "Authenticated accountId required for contact PQC OPRF." }
+        require(blindedPointsBase64.isNotEmpty()) { "blindedPoints list cannot be empty." }
+
+        val cacheKey = runCatching { NetworkModule.baseUrl }.getOrDefault("default")
+        for (attempt in 0..1) {
+            val serverKey = resolveVerifiedContactOprfKey(context, service, cacheKey, forceRefresh = attempt > 0)
+            val ctx = buildContactPqcOprfEnvelope(
+                accountId = canonicalAccountId,
+                serverKeyId = serverKey.keyId,
+                serverKemPubKey = serverKey.kemPublicKey,
+                expectedContactOprfPublicKeyBase64 = serverKey.contactOprfPublicKeyBase64,
+                blindedPointsBase64 = blindedPointsBase64,
+                oprfVersion = oprfVersion
+            )
+            try {
+                val res = service.evaluateOprfBatch(ctx.request)
+                if (res.isSuccessful && res.body() != null) {
+                    val plainBody = decryptContactPqcOprfResponse(
+                        ctx = ctx,
+                        response = res.body()!!,
+                        blindedPointsBase64 = blindedPointsBase64,
+                        expectedVersion = oprfVersion
+                    )
+                    return Response.success(plainBody, res.raw())
+                }
+                val errBody = res.errorBody()
+                val errContentType = errBody?.contentType()
+                val errText = errBody?.string().orEmpty()
+                if (attempt == 0 && (res.code() == 409 || errText.contains("STALE_OPRF_KEM_KEY", ignoreCase = true))) {
+                    cachedContactOprfKeys.remove(cacheKey)
+                    continue
+                }
+                return Response.error(res.code(), errText.toResponseBody(errContentType))
+            } finally {
+                ctx.wipe()
+            }
+        }
+        throw SecurityException("Contact OPRF ML-KEM-1024 key rotation failed after retry.")
+    }
+
+    private suspend fun resolveVerifiedContactOprfKey(
+        context: Context,
+        service: IdentityApiService,
+        cacheKey: String,
+        forceRefresh: Boolean
+    ): CachedContactOprfKey {
+        val nowMs = System.currentTimeMillis()
+        if (!forceRefresh) {
+            cachedContactOprfKeys[cacheKey]?.let { existing ->
+                if (existing.expiresAtMs - KEY_REFRESH_BUFFER_MS > nowMs) {
+                    return existing
+                }
+            }
+        }
+
+        val keyRes = service.getContactOprfKey()
+        if (!keyRes.isSuccessful || keyRes.body() == null) {
+            throw SecurityException(
+                "Unable to fetch server ML-KEM-1024 contact OPRF key (HTTP ${keyRes.code()})."
+            )
+        }
+        val jwksRes = service.getJwks()
+        if (!jwksRes.isSuccessful || jwksRes.body() == null) {
+            throw SecurityException(
+                "Unable to fetch server JWKS for contact OPRF key verification (HTTP ${jwksRes.code()})."
+            )
+        }
+
+        val contactKey = keyRes.body()!!
+        if (!SignedManifestVerifier.verifyContactOprfKey(context, contactKey, jwksRes.body()!!)) {
+            throw SecurityException(
+                "CONTACT_OPRF_KEY_SIGNATURE_INVALID: Contact OPRF key failed RSA/ML-DSA-44 verification."
+            )
+        }
+
+        val decodedKemPub = Base64.getDecoder().decode(contactKey.publicKeyBase64.trim())
+        val expiresMs = runCatching { Instant.parse(contactKey.expiresAt.trim()).toEpochMilli() }
+            .getOrDefault(nowMs + 60 * 60 * 1000L)
+        val cached = CachedContactOprfKey(
+            keyId = contactKey.keyId.trim(),
+            kemPublicKey = decodedKemPub,
+            contactOprfPublicKeyBase64 = contactKey.contactOprfPublicKeyBase64.trim(),
+            contactOprfVersion = contactKey.contactOprfVersion,
+            expiresAtMs = expiresMs
+        )
+        cachedContactOprfKeys[cacheKey] = cached
+        return cached
+    }
+
+    internal fun buildContactPqcOprfEnvelope(
+        accountId: String,
+        serverKeyId: String,
+        serverKemPubKey: ByteArray,
+        expectedContactOprfPublicKeyBase64: String,
+        blindedPointsBase64: List<String>,
+        oprfVersion: Int = 2,
+        random: SecureRandom = CSPRNG
+    ): ContactPqcOprfRequestContext {
+        require(serverKemPubKey.size == MlKemEngine.PUBLIC_KEY_SIZE) {
+            "Expected 1568-byte ML-KEM-1024 public key."
+        }
+        val normalizedAccount = accountId.trim().uppercase()
+        val responseKey = ByteArray(AES_KEY_BYTES).also { random.nextBytes(it) }
+        val requestNonce = ByteArray(16).also { random.nextBytes(it) }
+        val b64 = Base64.getEncoder()
+
+        val encap = MlKemEngine.encapsulate(serverKemPubKey, random)
+        val aadContext = "$CONTACT_REQ_AAD_PREFIX$normalizedAccount|$serverKeyId"
+        val reqKey = PqTreeKemEngine.hkdfSha3_512(encap.sharedSecret, null, aadContext, AES_KEY_BYTES)
+        val innerJsonBytes = json.encodeToString(
+            InnerContactOprfRequestPayload(
+                oprfVersion = oprfVersion,
+                blindedPoints = blindedPointsBase64,
+                responseKeyBase64 = b64.encodeToString(responseKey),
+                requestNonce = b64.encodeToString(requestNonce),
+                issuedAtMillis = System.currentTimeMillis()
+            )
+        ).toByteArray(StandardCharsets.UTF_8)
+
+        return try {
+            val cipherEnvelope = encryptAesGcm(
+                key = reqKey,
+                plaintext = innerJsonBytes,
+                aad = aadContext.toByteArray(StandardCharsets.UTF_8),
+                random = random
+            )
+            ContactPqcOprfRequestContext(
+                request = OprfBatchEvaluateRequest(
+                    blindedPoints = null,
+                    oprfVersion = null,
+                    pqcEnvelopeVersion = PQC_ENVELOPE_VERSION,
+                    serverKeyId = serverKeyId,
+                    kemCiphertextBase64 = b64.encodeToString(encap.cipherText),
+                    encryptedRequestBase64 = b64.encodeToString(cipherEnvelope)
+                ),
+                normalizedAccountId = normalizedAccount,
+                serverKeyId = serverKeyId,
+                expectedContactOprfPublicKeyBase64 = expectedContactOprfPublicKeyBase64.trim(),
+                sharedSecretPq = encap.sharedSecret,
+                responseKey = responseKey
+            )
+        } finally {
+            SecureZeroizer.wipe(reqKey)
+            SecureZeroizer.wipe(innerJsonBytes)
+        }
+    }
+
+    internal fun decryptContactPqcOprfResponse(
+        ctx: ContactPqcOprfRequestContext,
+        response: OprfBatchEvaluateResponse,
+        blindedPointsBase64: List<String>,
+        expectedVersion: Int = 2
+    ): OprfBatchEvaluateResponse {
+        if (response.pqcEnvelopeVersion != PQC_ENVELOPE_VERSION || response.encryptedResponseBase64.isNullOrBlank()) {
+            throw SecurityException("Contact OPRF response was not encrypted inside an ML-KEM-1024 envelope.")
+        }
+        if (response.serverKeyId != null && response.serverKeyId != ctx.serverKeyId) {
+            throw SecurityException("Contact OPRF response keyId mismatch.")
+        }
+
+        val ikm = ByteArray(ctx.responseKey.size + ctx.sharedSecretPq.size)
+        System.arraycopy(ctx.responseKey, 0, ikm, 0, ctx.responseKey.size)
+        System.arraycopy(ctx.sharedSecretPq, 0, ikm, ctx.responseKey.size, ctx.sharedSecretPq.size)
+
+        val aadContext = "$CONTACT_RESP_AAD_PREFIX${ctx.normalizedAccountId}|${ctx.serverKeyId}"
+        val respKey = PqTreeKemEngine.hkdfSha3_512(ikm, null, aadContext, AES_KEY_BYTES)
+        var plaintextJson: ByteArray? = null
+        return try {
+            val encryptedBytes = Base64.getDecoder().decode(response.encryptedResponseBase64.trim())
+            plaintextJson = decryptAesGcm(
+                key = respKey,
+                envelope = encryptedBytes,
+                aad = aadContext.toByteArray(StandardCharsets.UTF_8)
+            )
+            val plain = json.decodeFromString<OprfBatchEvaluateResponse>(String(plaintextJson, StandardCharsets.UTF_8))
+            if (plain.evaluatedPoints.size != blindedPointsBase64.size) {
+                throw SecurityException("Contact OPRF response batch count mismatch.")
+            }
+            if (expectedVersion >= 2) {
+                if (plain.oprfVersion != 2) {
+                    throw SecurityException("Unexpected Contact OPRF protocol version: ${plain.oprfVersion}")
+                }
+                val expectedPubBytes = Base64.getDecoder().decode(ctx.expectedContactOprfPublicKeyBase64)
+                val actualPubBytes = runCatching {
+                    Base64.getDecoder().decode(plain.contactOprfPublicKeyBase64.orEmpty().trim())
+                }.getOrNull() ?: throw SecurityException("Contact OPRF response omitted contactOprfPublicKeyBase64.")
+                if (!MessageDigest.isEqual(expectedPubBytes, actualPubBytes)) {
+                    throw SecurityException("Contact OPRF K_pub in response does not match signed manifest K_pub.")
+                }
+                val dleqOk = OprfClient.verifyBatchDleqProof(
+                    contactOprfPublicKeyBase64 = ctx.expectedContactOprfPublicKeyBase64,
+                    blindedPointsBase64 = blindedPointsBase64,
+                    evaluatedPointsBase64 = plain.evaluatedPoints,
+                    proofCBase64 = plain.dleqProofCBase64.orEmpty(),
+                    proofSBase64 = plain.dleqProofSBase64.orEmpty()
+                )
+                if (!dleqOk) {
+                    throw SecurityException("OPRF_DLEQ_VERIFICATION_FAILED: Batched Chaum-Pedersen proof invalid.")
+                }
+            }
+            plain
+        } finally {
+            SecureZeroizer.wipe(ikm)
+            SecureZeroizer.wipe(respKey)
+            plaintextJson?.let { SecureZeroizer.wipe(it) }
+        }
     }
 
     /**

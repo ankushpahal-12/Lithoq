@@ -16,7 +16,7 @@ class AuthTokenInterceptor(
 
     interface TokenProvider {
         fun getAccessToken(): String?
-        // fun onSessionExpired()
+        fun onSessionExpired(reason: String = "Your session expired or was revoked. Please sign in again.") {}
     }
 
     override fun intercept(chain: Interceptor.Chain): Response {
@@ -34,9 +34,11 @@ class AuthTokenInterceptor(
                                 path == "/api/v1/auth/login" ||
                                 path == "/api/v1/auth/magic-login" ||
                                 path == "/api/v1/auth/emergency-revoke" ||
+                                path == "/api/v1/auth/panic-lock/token" ||
                                 (path == "/api/v1/auth/panic-lock" && originalRequest.method.equals("GET", ignoreCase = true)) ||
                                 path == "/api/v1/auth/sovereign-challenge" ||
                                 path == "/api/v1/accounts/magic-verify" ||
+                                path == "/api/v1/accounts/attestation/challenge" ||
                                 path.startsWith("/api/v1/auth/recovery/") ||
                                 path.startsWith("/api/v1/auth/otp/") ||
                                 path.startsWith("/api/v1/auth/pow/") ||

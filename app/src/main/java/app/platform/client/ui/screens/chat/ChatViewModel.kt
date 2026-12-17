@@ -14,7 +14,19 @@ import app.platform.client.core.database.dao.ConversationDao
 import app.platform.client.core.database.dao.GroupDao
 import app.platform.client.core.database.dao.GroupMemberDao
 import app.platform.client.core.database.dao.GroupPolicyRecord
+import app.platform.client.core.database.dao.MessageReminderRecord
+import app.platform.client.core.database.dao.ScheduledMessageRecord
 import app.platform.client.core.database.engine.LithoqDatabase
+import app.platform.client.core.database.remainders.ReminderRepeatType
+import app.platform.client.core.database.remainders.ReminderRuleCalculator
+import app.platform.client.core.database.remainders.ReminderScheduleSpec
+import app.platform.client.core.database.remainders.ReminderSuggestion
+import app.platform.client.core.database.remainders.ReminderValidationResult
+import app.platform.client.core.database.scheduled.ScheduledEndRule
+import app.platform.client.core.database.scheduled.ScheduledRepeatType
+import app.platform.client.core.database.scheduled.ScheduledRuleCalculator
+import app.platform.client.core.database.scheduled.ScheduledRuleSpec
+import app.platform.client.core.database.scheduled.ScheduledValidationResult
 import app.platform.client.core.security.suicide.DuressSecurityManager
 import app.platform.client.core.network.NetworkModule
 import app.platform.client.core.network.api.FileTransferException
@@ -38,11 +50,19 @@ import app.platform.client.core.security.storage.SovereignMediaCache
 import app.platform.client.core.session.SessionManager
 import app.platform.client.repository.ContactRepository
 import app.platform.client.repository.MessageRepository
+import app.platform.client.repository.ReminderRepository
+import app.platform.client.repository.SaveReminderOutcome
+import app.platform.client.repository.SaveScheduledOutcome
+import app.platform.client.repository.SavedReminderUiItem
+import app.platform.client.repository.SavedScheduledUiItem
+import app.platform.client.repository.ScheduledMessageRepository
 import app.platform.client.ui.screens.chat.components.ChatFileHelper
 import app.platform.client.ui.screens.chat.components.FileTransferErrorMapper
 import app.platform.client.ui.screens.chat.components.FileTransferUiError
 import app.platform.client.ui.screens.chat.components.group.GroupMemberItem
 import app.platform.client.ui.screens.chat.components.group.GroupRole
+import app.platform.client.ui.screens.chat.remainders.SetReminderSheetTarget
+import app.platform.client.ui.screens.chat.scheduled.ScheduleMessageSheetTarget
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -80,6 +100,13 @@ class ChatViewModel(
     private val demoGroupPolicies = mutableMapOf<String, GroupPolicyRecord>()
     private var demoAudioJob: Job? = null
     private var policyObserverJob: Job? = null
+    private val reminderRepository = ReminderRepository.getInstance()
+    private val demoReminders = mutableMapOf<String, MessageReminderRecord>()
+    private val scheduledRepository = ScheduledMessageRepository.getInstance()
+    private val demoScheduledRecords = LinkedHashMap<String, ScheduledMessageRecord>()
+
+    @Volatile
+    private var boundAppContext: Context? = null
 
     private fun normalizedDemoBlockedSet(): Set<String> {
         val out = HashSet<String>()
@@ -165,6 +192,22 @@ class ChatViewModel(
                 }
             }
         }
+        viewModelScope.launch {
+            ReminderRepository.reminderUpdates.collect {
+                val ctx = boundAppContext ?: return@collect
+                val convId = currentChat?.id ?: _uiState.value.peerId
+                if (convId.isNotBlank() && !isUiTestMode(ctx)) {
+                    val activeIds = reminderRepository.getActiveReminderMessageIds(ctx, convId)
+                    _uiState.update { it.copy(activeReminderMessageIds = activeIds) }
+                }
+            }
+        }
+        viewModelScope.launch {
+            ScheduledMessageRepository.scheduledUpdates.collect {
+                val ctx = boundAppContext ?: return@collect
+                refreshActiveScheduledSummary(ctx)
+            }
+        }
     }
 
     fun updateChatMuteState(isMuted: Boolean) {
@@ -177,6 +220,7 @@ class ChatViewModel(
         initialFocusedMessageId: String? = null
     ) {
         if (context != null) {
+            boundAppContext = context.applicationContext
             ChatFileHelper.purgeAllViewOnceEphemeral(context)
         }
         if (currentChat?.id != null && currentChat?.id != chat.id) {
@@ -263,7 +307,15 @@ class ChatViewModel(
                 continuityNotice = null,
                 ktGossipAlert = null,
                 blockedGroupMode = if (context != null) BlockedGroupPolicyManager.getMode(context) else BlockedGroupMessageMode.FOLD_RED,
-                blockedGroupIdentifiers = if (isUiTestMode(context)) normalizedDemoBlockedSet() else emptySet()
+                blockedGroupIdentifiers = if (isUiTestMode(context)) normalizedDemoBlockedSet() else emptySet(),
+                activeReminderMessageIds = emptySet(),
+                dismissedReminderSuggestionIds = emptySet(),
+                reminderSheetTarget = null,
+                isSavedRemindersOpen = false,
+                activeScheduledCount = 0,
+                nextScheduledSendLabel = null,
+                scheduleSheetTarget = null,
+                isSavedScheduledOpen = false
             )
         }
 
@@ -282,11 +334,23 @@ class ChatViewModel(
             }
             val demoPinned = demoMsgs.firstOrNull { it.isPinned }
             val demoMedia = demoMsgs.filter { it.text.startsWith("[MEDIA:") || it.messageType == "MEDIA" }
+            val nowMs = System.currentTimeMillis()
+            val activeDemoReminderIds = demoReminders.values
+                .filter { it.conversationId == chat.id && it.isEnabled && (it.expiresAtMs <= 0L || it.expiresAtMs > nowMs) }
+                .map { it.messageId }
+                .toSet()
+            val activeDemoScheduled = buildDemoSavedScheduledItems(chat.id, nowMs)
+                .filter { it.status == ScheduledMessageRecord.STATUS_ACTIVE }
             _uiState.update {
                 it.copy(
                     messages = demoMsgs,
                     pinnedMessage = demoPinned,
                     conversationMediaMessages = demoMedia,
+                    activeReminderMessageIds = activeDemoReminderIds,
+                    demoSavedReminderItems = buildDemoSavedReminderItems(chat.id, demoMsgs, nowMs),
+                    activeScheduledCount = activeDemoScheduled.size,
+                    nextScheduledSendLabel = activeDemoScheduled.firstOrNull()?.nextSendLabel,
+                    demoSavedScheduledItems = buildDemoSavedScheduledItems(chat.id, nowMs),
                     qrCodePayload = "lithoq://verify?id=${chat.id}&sn=${dynamicSafetyNumber.replace(" ", "")}"
                 )
             }
@@ -339,6 +403,8 @@ class ChatViewModel(
                     val persistedMessages = messageRepository.getMessages(context, resolvedConvId)
                     val pinned = messageRepository.getPinnedMessage(context, resolvedConvId)
                     val mediaMessages = messageRepository.getMediaMessages(context, resolvedConvId)
+                    val activeReminderIds = reminderRepository.getActiveReminderMessageIds(context, resolvedConvId)
+                    val activeScheduled = scheduledRepository.getActiveScheduledForConversation(context, resolvedConvId)
 
                     _uiState.update { 
                         it.copy(
@@ -350,6 +416,9 @@ class ChatViewModel(
                             disappearingSeconds = disappearingTimer,
                             isConfidential = isConfidential,
                             conversationMediaMessages = mediaMessages,
+                            activeReminderMessageIds = activeReminderIds,
+                            activeScheduledCount = activeScheduled.size,
+                            nextScheduledSendLabel = activeScheduled.firstOrNull()?.nextSendLabel,
                             focusedMessageId = it.focusedMessageId ?: initialFocusedMessageId?.takeIf { id -> id.isNotBlank() }
                         ) 
                     }
@@ -837,13 +906,16 @@ class ChatViewModel(
         closeMessageActions()
         discardUploadSession(message.id)
         val conversationId = currentChat?.id ?: _uiState.value.peerId
+        demoReminders.remove(message.id)
         _uiState.update { state ->
             val updated = state.messages.filter { it.id != message.id }
             if (isUiTestMode(context) && conversationId.isNotBlank()) demoThreads[conversationId] = updated
             state.copy(
                 messages = updated,
                 pinnedMessage = if (state.pinnedMessage?.id == message.id) null else state.pinnedMessage,
-                replyingToMessage = if (state.replyingToMessage?.id == message.id) null else state.replyingToMessage
+                replyingToMessage = if (state.replyingToMessage?.id == message.id) null else state.replyingToMessage,
+                activeReminderMessageIds = state.activeReminderMessageIds - message.id,
+                demoSavedReminderItems = state.demoSavedReminderItems.filterNot { it.messageId == message.id }
             )
         }
         if (isUiTestMode(context)) return
@@ -2927,6 +2999,7 @@ class ChatViewModel(
             it.copy(
                 isStarredMessagesOpen = false,
                 isContactInfoOpen = false,
+                isSavedRemindersOpen = false,
                 focusedMessageId = cleanId
             )
         }
@@ -3541,6 +3614,575 @@ class ChatViewModel(
         } catch (_: Exception) {
             "00000 00000 00000 00000 00000 00000 00000 00000 00000 00000 00000 00000"
         }
+    }
+
+    // =========================================================================
+    // Encrypted On-Device Message Reminders
+    // =========================================================================
+
+    fun openReminderForMessage(
+        context: Context,
+        message: ChatMessage,
+        suggestion: ReminderSuggestion? = null
+    ) {
+        closeMessageActions()
+        val nowMs = System.currentTimeMillis()
+        if (SovereignChunkCrypto.isViewOnceDescriptor(message.text) ||
+            SovereignChunkCrypto.isBurnedViewOnceText(message.text) ||
+            message.messageType == "VIEW_ONCE_BURNED"
+        ) {
+            Toast.makeText(context, "Reminders are disabled for View-Once attachments.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (message.expiresAt in 1L..nowMs) {
+            Toast.makeText(context, "This disappearing message has already expired.", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val stateSnapshot = _uiState.value
+        val conversationId = (currentChat?.id ?: stateSnapshot.peerId).trim()
+        if (conversationId.isBlank()) return
+
+        val senderLabel = if (message.isFromMe) {
+            "You"
+        } else {
+            message.senderDisplayName?.takeIf { it.isNotBlank() }
+                ?: message.senderName.ifBlank { stateSnapshot.peerName.ifBlank { "Chat" } }
+        }
+        val snippet = ChatFileHelper.formatMediaSnippet(context, message.text, message.isFromMe)
+        val effConf = stateSnapshot.isConfidential || message.isConfidential
+
+        viewModelScope.launch {
+            val existing = if (isUiTestMode(context)) {
+                demoReminders[message.id]
+            } else {
+                reminderRepository.getReminderForMessage(context, message.id)
+            }?.takeIf { it.isEnabled && (it.expiresAtMs <= 0L || it.expiresAtMs > System.currentTimeMillis()) }
+
+            val suggestedSpec = if (existing == null && suggestion != null) {
+                ReminderScheduleSpec(
+                    repeatType = ReminderRepeatType.ONCE,
+                    onceDayOffset = suggestion.dayOffset,
+                    explicitEpochMs = suggestion.triggerAtMs,
+                    hour = suggestion.hour,
+                    minute = suggestion.minute,
+                    expiresAtMs = message.expiresAt
+                )
+            } else {
+                null
+            }
+
+            _uiState.update {
+                it.copy(
+                    reminderSheetTarget = SetReminderSheetTarget(
+                        messageId = message.id,
+                        conversationId = conversationId,
+                        senderLabel = senderLabel,
+                        messageSnippet = snippet,
+                        expiresAtMs = message.expiresAt,
+                        isConfidential = effConf,
+                        existingReminder = existing,
+                        suggestedSpec = suggestedSpec,
+                        suggestedLabel = suggestion?.chipLabel
+                    )
+                )
+            }
+        }
+    }
+
+    fun dismissReminderSuggestion(messageId: String) {
+        if (messageId.isBlank()) return
+        _uiState.update { state ->
+            state.copy(dismissedReminderSuggestionIds = state.dismissedReminderSuggestionIds + messageId)
+        }
+    }
+
+    fun dismissReminderSheet() {
+        _uiState.update { it.copy(reminderSheetTarget = null) }
+    }
+
+    fun saveReminder(
+        context: Context,
+        target: SetReminderSheetTarget,
+        spec: ReminderScheduleSpec
+    ) {
+        if (isUiTestMode(context)) {
+            val nowMs = System.currentTimeMillis()
+            when (val res = ReminderRuleCalculator.computeInitialTriggerMs(spec.copy(expiresAtMs = target.expiresAtMs), nowMs)) {
+                is ReminderValidationResult.Valid -> {
+                    val rec = MessageReminderRecord(
+                        reminderId = target.existingReminder?.reminderId ?: UUID.randomUUID().toString(),
+                        messageId = target.messageId,
+                        conversationId = target.conversationId,
+                        repeatType = spec.repeatType.wireValue,
+                        intervalHours = spec.intervalHours.coerceIn(1, 72),
+                        triggerHour = spec.hour.coerceIn(0, 23),
+                        triggerMinute = spec.minute.coerceIn(0, 59),
+                        weekdaysMask = spec.weekdaysMask,
+                        nextTriggerAtMs = res.nextTriggerAtMs,
+                        expiresAtMs = target.expiresAtMs,
+                        isConfidential = target.isConfidential,
+                        isEnabled = true,
+                        createdAtMs = target.existingReminder?.createdAtMs ?: nowMs,
+                        updatedAtMs = nowMs
+                    )
+                    demoReminders[target.messageId] = rec
+                    val autoEnabled = PushNotificationCoordinator.ensureNotificationsActiveForReminder(context, nowMs)
+                    _uiState.update { state ->
+                        state.copy(
+                            reminderSheetTarget = null,
+                            activeReminderMessageIds = state.activeReminderMessageIds + target.messageId,
+                            dismissedReminderSuggestionIds = state.dismissedReminderSuggestionIds + target.messageId,
+                            demoSavedReminderItems = buildDemoSavedReminderItems(target.conversationId, state.messages, nowMs)
+                        )
+                    }
+                    val summary = ReminderRuleCalculator.formatScheduleSummary(rec, nowMs)
+                    val msg = if (autoEnabled) "Reminder set \u00B7 $summary (Notifications turned on)" else "Reminder set \u00B7 $summary"
+                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                }
+                is ReminderValidationResult.BlockedByExpiry -> {
+                    Toast.makeText(context, res.message, Toast.LENGTH_SHORT).show()
+                }
+                is ReminderValidationResult.InvalidRule -> {
+                    Toast.makeText(context, res.message, Toast.LENGTH_SHORT).show()
+                }
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            when (
+                val outcome = reminderRepository.createOrUpdateReminder(
+                    context = context,
+                    messageId = target.messageId,
+                    conversationId = target.conversationId,
+                    spec = spec,
+                    existingReminderId = target.existingReminder?.reminderId
+                )
+            ) {
+                is SaveReminderOutcome.Saved -> {
+                    _uiState.update { state ->
+                        state.copy(
+                            reminderSheetTarget = null,
+                            activeReminderMessageIds = state.activeReminderMessageIds + target.messageId,
+                            dismissedReminderSuggestionIds = state.dismissedReminderSuggestionIds + target.messageId
+                        )
+                    }
+                    val summary = ReminderRuleCalculator.formatScheduleSummary(outcome.record)
+                    val toastText = if (outcome.autoEnabledNotifications) {
+                        "Reminder set \u00B7 $summary (Notifications turned on)"
+                    } else {
+                        "Reminder set \u00B7 $summary"
+                    }
+                    Toast.makeText(context, toastText, Toast.LENGTH_SHORT).show()
+                }
+
+                is SaveReminderOutcome.Rejected -> {
+                    Toast.makeText(context, outcome.reason, Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    fun removeReminderFromSheet(
+        context: Context,
+        target: SetReminderSheetTarget
+    ) {
+        val remId = target.existingReminder?.reminderId
+        if (isUiTestMode(context)) {
+            demoReminders.remove(target.messageId)
+            _uiState.update { state ->
+                state.copy(
+                    reminderSheetTarget = null,
+                    activeReminderMessageIds = state.activeReminderMessageIds - target.messageId,
+                    demoSavedReminderItems = buildDemoSavedReminderItems(
+                        target.conversationId,
+                        state.messages,
+                        System.currentTimeMillis()
+                    )
+                )
+            }
+            Toast.makeText(context, "Reminder removed", Toast.LENGTH_SHORT).show()
+            return
+        }
+        viewModelScope.launch {
+            if (!remId.isNullOrBlank()) {
+                reminderRepository.deleteReminder(context, remId)
+            }
+            _uiState.update { state ->
+                state.copy(
+                    reminderSheetTarget = null,
+                    activeReminderMessageIds = state.activeReminderMessageIds - target.messageId
+                )
+            }
+            Toast.makeText(context, "Reminder removed", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun openSavedReminders() {
+        _uiState.update {
+            it.copy(
+                isThreeDotMenuOpen = false,
+                focusedMessageId = null,
+                isSavedRemindersOpen = true
+            )
+        }
+    }
+
+    fun closeSavedReminders() {
+        _uiState.update { it.copy(isSavedRemindersOpen = false) }
+    }
+
+    fun deleteDemoReminder(context: Context, messageId: String) {
+        val convId = currentChat?.id ?: _uiState.value.peerId
+        demoReminders.remove(messageId)
+        val nowMs = System.currentTimeMillis()
+        _uiState.update { state ->
+            state.copy(
+                activeReminderMessageIds = state.activeReminderMessageIds - messageId,
+                demoSavedReminderItems = buildDemoSavedReminderItems(convId, state.messages, nowMs)
+            )
+        }
+        Toast.makeText(context, "Reminder removed", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun buildDemoSavedReminderItems(
+        conversationId: String,
+        messages: List<ChatMessage>,
+        nowMs: Long
+    ): List<SavedReminderUiItem> {
+        val msgsById = messages.associateBy { it.id }
+        val peerName = _uiState.value.peerName.ifBlank { "Chat" }
+        return demoReminders.values
+            .filter { it.conversationId == conversationId && it.isEnabled && (it.expiresAtMs <= 0L || it.expiresAtMs > nowMs) }
+            .sortedBy { it.nextTriggerAtMs }
+            .map { rec ->
+                val m = msgsById[rec.messageId]
+                val senderLabel = when {
+                    rec.isConfidential -> "Confidential chat"
+                    m?.isFromMe == true -> "You \u2192 $peerName"
+                    else -> m?.senderDisplayName?.takeIf { it.isNotBlank() } ?: peerName
+                }
+                SavedReminderUiItem(
+                    reminderId = rec.reminderId,
+                    messageId = rec.messageId,
+                    conversationId = rec.conversationId,
+                    senderOrChatLabel = senderLabel,
+                    previewText = ReminderRepository.formatPreviewSnippet(m?.text, rec.isConfidential),
+                    scheduleSummary = ReminderRuleCalculator.formatScheduleSummary(rec, nowMs),
+                    repeatType = ReminderRepeatType.fromWire(rec.repeatType),
+                    intervalHours = rec.intervalHours,
+                    triggerHour = rec.triggerHour,
+                    triggerMinute = rec.triggerMinute,
+                    weekdaysMask = rec.weekdaysMask,
+                    nextTriggerAtMs = rec.nextTriggerAtMs,
+                    expiresAtMs = rec.expiresAtMs,
+                    isConfidential = rec.isConfidential
+                )
+            }
+    }
+
+    fun refreshActiveReminders(context: Context) {
+        val convId = currentChat?.id ?: _uiState.value.peerId
+        if (convId.isBlank() || isUiTestMode(context)) return
+        viewModelScope.launch {
+            val activeIds = reminderRepository.getActiveReminderMessageIds(context, convId)
+            _uiState.update { it.copy(activeReminderMessageIds = activeIds) }
+        }
+    }
+
+    // =========================================================================
+    // Option A Pre-Sealed Recurring Scheduled Messages
+    // =========================================================================
+
+    fun openScheduleForComposer(context: Context, initialDraftOverride: String? = null) {
+        if (_uiState.value.isBlocked) {
+            Toast.makeText(context, "Unblock ${_uiState.value.peerName} to schedule messages.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val state = _uiState.value
+        val convId = currentChat?.id ?: state.peerId
+        if (convId.isBlank()) return
+        val draft = (initialDraftOverride ?: state.inputText).trim()
+        _uiState.update {
+            it.copy(
+                isThreeDotMenuOpen = false,
+                scheduleSheetTarget = ScheduleMessageSheetTarget(
+                    conversationId = convId,
+                    peerAccountId = state.peerId.ifBlank { convId },
+                    peerName = state.peerName.ifBlank { "Chat" },
+                    isGroup = state.isGroup,
+                    isConfidential = state.isConfidential,
+                    initialDraftText = draft,
+                    existingSchedule = null
+                )
+            )
+        }
+    }
+
+    fun dismissScheduleSheet() {
+        _uiState.update { it.copy(scheduleSheetTarget = null) }
+    }
+
+    fun saveScheduledMessage(
+        context: Context,
+        target: ScheduleMessageSheetTarget,
+        spec: ScheduledRuleSpec
+    ) {
+        if (isUiTestMode(context)) {
+            saveDemoScheduledMessage(context, target, spec)
+            return
+        }
+        viewModelScope.launch {
+            val outcome = scheduledRepository.createOrUpdateScheduledMessage(
+                context = context,
+                conversationId = target.conversationId,
+                peerAccountId = target.peerAccountId,
+                spec = spec,
+                existingScheduleId = target.existingSchedule?.scheduleId
+            )
+            when (outcome) {
+                is SaveScheduledOutcome.Saved -> {
+                    val activeScheduled = scheduledRepository.getActiveScheduledForConversation(context, target.conversationId)
+                    _uiState.update { state ->
+                        val shouldClearInput = target.existingSchedule == null &&
+                            target.initialDraftText.isNotBlank() &&
+                            state.inputText.trim() == target.initialDraftText.trim()
+                        state.copy(
+                            scheduleSheetTarget = null,
+                            inputText = if (shouldClearInput) "" else state.inputText,
+                            activeScheduledCount = activeScheduled.size,
+                            nextScheduledSendLabel = activeScheduled.firstOrNull()?.nextSendLabel
+                        )
+                    }
+                    val label = ScheduledRuleCalculator.formatNextSendLabel(outcome.record.nextTriggerAtMs)
+                    val suffix = if (outcome.autoEnabledNotifications) " (Notifications turned on)" else ""
+                    val prefix = if (target.existingSchedule != null) "Schedule updated" else "Scheduled"
+                    Toast.makeText(context, "$prefix · $label$suffix", Toast.LENGTH_SHORT).show()
+                }
+                is SaveScheduledOutcome.Rejected -> {
+                    Toast.makeText(context, outcome.reason, Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    fun removeScheduleFromSheet(context: Context, target: ScheduleMessageSheetTarget) {
+        val scheduleId = target.existingSchedule?.scheduleId ?: return
+        if (isUiTestMode(context)) {
+            deleteDemoSchedule(context, scheduleId)
+            return
+        }
+        viewModelScope.launch {
+            scheduledRepository.deleteSchedule(context, scheduleId)
+            val activeScheduled = scheduledRepository.getActiveScheduledForConversation(context, target.conversationId)
+            _uiState.update { state ->
+                state.copy(
+                    scheduleSheetTarget = null,
+                    activeScheduledCount = activeScheduled.size,
+                    nextScheduledSendLabel = activeScheduled.firstOrNull()?.nextSendLabel
+                )
+            }
+            Toast.makeText(context, "Scheduled message deleted", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun openSavedScheduledMessages() {
+        _uiState.update {
+            it.copy(
+                isThreeDotMenuOpen = false,
+                focusedMessageId = null,
+                isSavedScheduledOpen = true
+            )
+        }
+    }
+
+    fun closeSavedScheduledMessages() {
+        _uiState.update { it.copy(isSavedScheduledOpen = false) }
+    }
+
+    fun refreshActiveScheduledSummary(context: Context) {
+        val convId = currentChat?.id ?: _uiState.value.peerId
+        if (convId.isBlank()) return
+        if (isUiTestMode(context)) {
+            val nowMs = System.currentTimeMillis()
+            val all = buildDemoSavedScheduledItems(convId, nowMs)
+            val active = all.filter { it.status == ScheduledMessageRecord.STATUS_ACTIVE }
+            _uiState.update {
+                it.copy(
+                    activeScheduledCount = active.size,
+                    nextScheduledSendLabel = active.firstOrNull()?.nextSendLabel,
+                    demoSavedScheduledItems = all
+                )
+            }
+            return
+        }
+        viewModelScope.launch {
+            val activeScheduled = scheduledRepository.getActiveScheduledForConversation(context, convId)
+            _uiState.update {
+                it.copy(
+                    activeScheduledCount = activeScheduled.size,
+                    nextScheduledSendLabel = activeScheduled.firstOrNull()?.nextSendLabel
+                )
+            }
+        }
+    }
+
+    fun saveDemoScheduledMessage(
+        context: Context,
+        target: ScheduleMessageSheetTarget,
+        spec: ScheduledRuleSpec
+    ) {
+        val nowMs = System.currentTimeMillis()
+        val valid = ScheduledRuleCalculator.validateAndComputeInitialTrigger(
+            spec = spec.copy(isGroup = target.isGroup),
+            nowMs = nowMs
+        )
+        if (valid is ScheduledValidationResult.InvalidRule) {
+            Toast.makeText(context, valid.message, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val validRes = valid as ScheduledValidationResult.Valid
+        val existing = target.existingSchedule?.scheduleId?.let { demoScheduledRecords[it] }
+        val scheduleId = existing?.scheduleId ?: UUID.randomUUID().toString()
+        val rec = ScheduledMessageRecord(
+            scheduleId = scheduleId,
+            conversationId = target.conversationId,
+            peerAccountId = target.peerAccountId,
+            content = spec.content.trim(),
+            repeatType = spec.repeatType.wireValue,
+            weekdaysMask = spec.weekdaysMask,
+            dayOfMonth = spec.dayOfMonth,
+            triggerHour = spec.hour,
+            triggerMinute = spec.minute,
+            zoneId = spec.zoneId.id,
+            endRule = spec.endRule.wireValue,
+            endDateMs = validRes.normalizedEndDateMs,
+            maxCount = spec.maxCount,
+            sentCount = existing?.sentCount ?: 0,
+            nextTriggerAtMs = validRes.firstTriggerAtMs,
+            status = ScheduledMessageRecord.STATUS_ACTIVE,
+            lastResult = if (existing != null) "Edited" else "Pending",
+            isConfidential = target.isConfidential,
+            isGroup = target.isGroup,
+            createdAtMs = existing?.createdAtMs ?: nowMs,
+            updatedAtMs = nowMs
+        )
+        demoScheduledRecords[scheduleId] = rec
+        val all = buildDemoSavedScheduledItems(target.conversationId, nowMs)
+        val active = all.filter { it.status == ScheduledMessageRecord.STATUS_ACTIVE }
+        _uiState.update { state ->
+            val shouldClearInput = target.existingSchedule == null &&
+                target.initialDraftText.isNotBlank() &&
+                state.inputText.trim() == target.initialDraftText.trim()
+            state.copy(
+                scheduleSheetTarget = null,
+                inputText = if (shouldClearInput) "" else state.inputText,
+                activeScheduledCount = active.size,
+                nextScheduledSendLabel = active.firstOrNull()?.nextSendLabel,
+                demoSavedScheduledItems = all
+            )
+        }
+        val label = ScheduledRuleCalculator.formatNextSendLabel(validRes.firstTriggerAtMs)
+        Toast.makeText(context, "Scheduled · $label", Toast.LENGTH_SHORT).show()
+    }
+
+    fun pauseDemoSchedule(context: Context, scheduleId: String) {
+        val existing = demoScheduledRecords[scheduleId] ?: return
+        val nowMs = System.currentTimeMillis()
+        demoScheduledRecords[scheduleId] = existing.copy(
+            status = ScheduledMessageRecord.STATUS_PAUSED,
+            lastResult = "Paused by user",
+            updatedAtMs = nowMs
+        )
+        refreshActiveScheduledSummary(context)
+        Toast.makeText(context, "Schedule paused", Toast.LENGTH_SHORT).show()
+    }
+
+    fun resumeDemoSchedule(context: Context, scheduleId: String) {
+        val existing = demoScheduledRecords[scheduleId] ?: return
+        val nowMs = System.currentTimeMillis()
+        val next = ScheduledRuleCalculator.computeNextOccurrenceAfter(
+            repeatType = ScheduledRepeatType.fromWire(existing.repeatType),
+            weekdaysMask = existing.weekdaysMask,
+            dayOfMonth = existing.dayOfMonth,
+            hour = existing.triggerHour,
+            minute = existing.triggerMinute,
+            zoneId = ScheduledRuleCalculator.safeZoneId(existing.zoneId),
+            endRule = ScheduledEndRule.fromWire(existing.endRule),
+            endDateMs = existing.endDateMs,
+            maxCount = existing.maxCount,
+            newSentCountAfterOccurrence = existing.sentCount,
+            anchorMs = nowMs
+        ) ?: return
+        demoScheduledRecords[scheduleId] = existing.copy(
+            nextTriggerAtMs = next,
+            status = ScheduledMessageRecord.STATUS_ACTIVE,
+            lastResult = "Resumed",
+            updatedAtMs = nowMs
+        )
+        refreshActiveScheduledSummary(context)
+        Toast.makeText(context, "Resumed", Toast.LENGTH_SHORT).show()
+    }
+
+    fun skipDemoSchedule(context: Context, scheduleId: String) {
+        val existing = demoScheduledRecords[scheduleId] ?: return
+        val nowMs = System.currentTimeMillis()
+        val nextAfterSkip = ScheduledRuleCalculator.computeNextOccurrenceAfterSkip(existing, nowMs)
+        demoScheduledRecords[scheduleId] = existing.copy(
+            nextTriggerAtMs = nextAfterSkip ?: 0L,
+            status = if (nextAfterSkip != null) ScheduledMessageRecord.STATUS_ACTIVE else ScheduledMessageRecord.STATUS_ENDED,
+            lastResult = "Skipped next send",
+            updatedAtMs = nowMs
+        )
+        refreshActiveScheduledSummary(context)
+        Toast.makeText(context, "Skipped next occurrence", Toast.LENGTH_SHORT).show()
+    }
+
+    fun deleteDemoSchedule(context: Context, scheduleId: String) {
+        demoScheduledRecords.remove(scheduleId)
+        _uiState.update { it.copy(scheduleSheetTarget = null) }
+        refreshActiveScheduledSummary(context)
+        Toast.makeText(context, "Scheduled message deleted", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun buildDemoSavedScheduledItems(conversationId: String, nowMs: Long): List<SavedScheduledUiItem> {
+        val peerName = _uiState.value.peerName.ifBlank { "Chat" }
+        return demoScheduledRecords.values
+            .filter { it.conversationId == conversationId }
+            .sortedWith(compareBy<ScheduledMessageRecord> { it.status != ScheduledMessageRecord.STATUS_ACTIVE }.thenBy { it.nextTriggerAtMs })
+            .map { rec ->
+                SavedScheduledUiItem(
+                    scheduleId = rec.scheduleId,
+                    conversationId = rec.conversationId,
+                    peerAccountId = rec.peerAccountId,
+                    conversationTitle = peerName,
+                    displayPreviewText = rec.content.trim().replace('\n', ' ').take(160),
+                    isConfidential = rec.isConfidential,
+                    isConfidentialMasked = false,
+                    isGroup = rec.isGroup,
+                    repeatType = ScheduledRepeatType.fromWire(rec.repeatType),
+                    repeatBadge = ScheduledRuleCalculator.formatRepeatBadge(rec),
+                    nextSendLabel = if (rec.status == ScheduledMessageRecord.STATUS_ACTIVE && rec.nextTriggerAtMs > 0L) {
+                        "Next send: ${ScheduledRuleCalculator.formatNextSendLabel(rec.nextTriggerAtMs)}"
+                    } else {
+                        rec.status.lowercase(Locale.ROOT).replaceFirstChar { it.uppercase() }
+                    },
+                    nextTriggerAtMs = rec.nextTriggerAtMs,
+                    weekdaysMask = rec.weekdaysMask,
+                    dayOfMonth = rec.dayOfMonth,
+                    triggerHour = rec.triggerHour,
+                    triggerMinute = rec.triggerMinute,
+                    zoneId = rec.zoneId,
+                    endRule = ScheduledEndRule.fromWire(rec.endRule),
+                    endDateMs = rec.endDateMs,
+                    maxCount = rec.maxCount,
+                    sentCount = rec.sentCount,
+                    status = rec.status,
+                    lastResult = rec.lastResult,
+                    rawEditableContent = rec.content
+                )
+            }
     }
 }
 

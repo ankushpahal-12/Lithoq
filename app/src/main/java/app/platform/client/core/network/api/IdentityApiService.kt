@@ -91,7 +91,8 @@ interface IdentityApiService {
 
     @POST("/api/v1/auth/sovereign-challenge")
     suspend fun requestSovereignChallenge(
-        @Body request: SovereignChallengeRequest
+        @Body request: SovereignChallengeRequest,
+        @Header("Authorization") authHeader: String? = null
     ): Response<SovereignChallengeResponse>
 
     @POST("/api/v1/auth/recovery/initiate")
@@ -140,14 +141,14 @@ interface IdentityApiService {
         @Body body: Map<String, String>
     ): Response<VerifyLoginOtpResponse>
 
-    @GET("/api/v1/auth/emergency-revoke")
+    @POST("/api/v1/auth/emergency-revoke")
     suspend fun emergencyRevoke(
-        @Query("token") token: String
+        @Body body: Map<String, String>
     ): Response<EmergencyTokenActionResponse>
 
-    @GET("/api/v1/auth/panic-lock")
+    @POST("/api/v1/auth/panic-lock/token")
     suspend fun emergencyPanicLockViaToken(
-        @Query("token") token: String
+        @Body body: Map<String, String>
     ): Response<EmergencyTokenActionResponse>
 
     @POST("/api/v1/auth/panic-lock")
@@ -343,6 +344,11 @@ interface IdentityApiService {
         @Body request: DownloadChatBackupRequest
     ): Response<ChatBackupDownloadResponse>
 
+    @POST("/api/v1/backup/chats/rotate-pin")
+    suspend fun rotateEncryptedChatBackupPin(
+        @Body request: RotateChatBackupPinRequest
+    ): Response<ChatBackupStatusResponse>
+
     @DELETE("/api/v1/backup/chats")
     suspend fun shredEncryptedChats(
         @Query("reason") reason: String? = null
@@ -360,8 +366,11 @@ interface IdentityApiService {
     suspend fun triggerDuressWipe(): Response<Map<String, String>>
 
     // =========================================================================
-    // 6. EC-OPRF Blind Contact Discovery
+    // 6. EC-OPRF Blind Contact Discovery (Threshold VOPRF + ML-KEM-1024 Envelope)
     // =========================================================================
+
+    @GET("/api/v1/accounts/me/contacts/oprf-key")
+    suspend fun getContactOprfKey(): Response<ContactOprfKeyResponse>
 
     @POST("/api/v1/accounts/me/contacts/oprf-evaluate")
     suspend fun evaluateOprfBatch(
@@ -720,7 +729,11 @@ data class OneTimePrekeyEntry(
 
 @Serializable
 data class RefreshTokenRequest(
-    val refreshToken: String
+    val refreshToken: String,
+    val attestationNonce: String? = null,
+    val attestationCertificateChain: List<String>? = null,
+    val playIntegrityToken: String? = null,
+    val rebootDetected: Boolean? = null
 )
 
 @Serializable
@@ -1089,6 +1102,20 @@ data class DownloadChatBackupRequest(
 )
 
 @Serializable
+data class RotateChatBackupPinRequest(
+    val currentPin: String? = null,
+    val currentChallengeId: String? = null,
+    val currentVaultAuthProofBase64: String? = null,
+    val duressAuthProofBase64: String? = null,
+    val newPin: String? = null,
+    val newChatSaltBase64: String,
+    val newWrappedChatKeyBase64: String,
+    val newVaultAuthProofBase64: String? = null,
+    val newRegistrationScalarTicket: String? = null,
+    val newKemCiphertextBase64: String? = null
+)
+
+@Serializable
 data class ChatBackupStatusResponse(
     val configured: Boolean = false,
     val conversationCount: Int = 0,
@@ -1183,13 +1210,43 @@ data class ConfigureDuressPinRequest(
 )
 
 @Serializable
+data class ContactOprfKeyResponse(
+    val keyId: String,
+    val kemAlgorithm: String,
+    val publicKeyBase64: String,
+    val kemPublicKeyBase64: String? = null,
+    val contactOprfVersion: Int = 2,
+    val contactOprfPublicKeyBase64: String,
+    val enclaveMode: String? = null,
+    val requirePqcEnvelope: Boolean = false,
+    val issuedAt: String,
+    val expiresAt: String,
+    val manifestSignature: String,
+    val kemManifestSignature: String? = null
+)
+
+@Serializable
 data class OprfBatchEvaluateRequest(
-    val blindedPoints: List<String>
+    val blindedPoints: List<String>? = null,
+    val oprfVersion: Int? = null,
+    val pqcEnvelopeVersion: Int? = null,
+    val serverKeyId: String? = null,
+    val kemCiphertextBase64: String? = null,
+    val encryptedRequestBase64: String? = null
 )
 
 @Serializable
 data class OprfBatchEvaluateResponse(
-    val evaluatedPoints: List<String> = emptyList()
+    val oprfVersion: Int? = null,
+    val enclaveMode: String? = null,
+    val contactOprfPublicKeyBase64: String? = null,
+    val evaluatedPoints: List<String> = emptyList(),
+    val dleqProofCBase64: String? = null,
+    val dleqProofSBase64: String? = null,
+    val pqcEnvelopeVersion: Int? = null,
+    val serverKeyId: String? = null,
+    val encryptedResponseBase64: String? = null,
+    val message: String? = null
 )
 
 @Serializable
@@ -1224,13 +1281,22 @@ data class ActiveSessionResponse(
     val expiresAt: String? = null,
     val dpopBound: Boolean = false,
     val hardwareBound: Boolean = false,
-    val isCurrent: Boolean = false
+    val isCurrent: Boolean = false,
+    val absoluteExpiresAt: String? = null,
+    val lastAttestedAt: String? = null,
+    val lastCountryCode: String? = null,
+    val riskAlertReason: String? = null,
+    val riskAlertAt: String? = null
 )
 
 @Serializable
 data class PanicLockRequest(
     val identifier: String? = null,
-    val recoveryPin: String? = null
+    val recoveryPin: String? = null,
+    val reason: String = "USER_INITIATED_PANIC_LOCK",
+    val challengeId: String? = null,
+    val pqcSignature: String? = null,
+    val playIntegrityToken: String? = null
 )
 
 @Serializable
@@ -1239,7 +1305,8 @@ data class EmergencyLockoutRequest(
     val accountId: String? = null,
     val username: String? = null,
     val pin: String,
-    val wipeAllDevices: Boolean = false
+    val wipeAllDevices: Boolean = false,
+    val playIntegrityToken: String? = null
 )
 
 @Serializable
@@ -1261,7 +1328,8 @@ data class RemoteWipeRequest(
     val targetDeviceId: String? = null,
     val reason: String = "USER_INITIATED_EMERGENCY_WIPE",
     val challengeId: String? = null,
-    val pqcSignature: String? = null
+    val pqcSignature: String? = null,
+    val playIntegrityToken: String? = null
 )
 @Serializable
 data class UserProfileResponse(

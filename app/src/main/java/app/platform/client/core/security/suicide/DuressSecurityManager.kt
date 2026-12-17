@@ -40,6 +40,24 @@ object DuressSecurityManager {
     private const val KEY_DURESS_HASH = "duress_pin_hash_b64"
     private const val KEY_DURESS_SALT = "duress_pin_salt_b64"
     private const val KEY_DURESS_TRIGGERED_FLAG = "duress_mode_active"
+    private const val KEY_APP_LOCK_TIMEOUT = "app_lock_timeout"
+    private const val KEY_LAST_BACKGROUNDED_AT_MS = "app_lock_last_background_ms"
+
+    enum class AppLockTimeout(
+        val wireValue: String,
+        val label: String,
+        val durationMs: Long
+    ) {
+        IMMEDIATE("IMMEDIATE", "Immediately", 0L),
+        ONE_MINUTE("ONE_MINUTE", "After 1 minute", 60_000L),
+        FIVE_MINUTES("FIVE_MINUTES", "After 5 minutes", 300_000L),
+        FIFTEEN_MINUTES("FIFTEEN_MINUTES", "After 15 minutes", 900_000L);
+
+        companion object {
+            fun fromWire(raw: String?): AppLockTimeout =
+                entries.firstOrNull { it.wireValue.equals(raw, ignoreCase = true) } ?: IMMEDIATE
+        }
+    }
 
     enum class UnlockOutcome {
         UNLOCK_REAL,
@@ -54,6 +72,71 @@ object DuressSecurityManager {
         val prefs = getPrefs(context)
         return prefs.getBoolean(KEY_APP_LOCK_ENABLED, false) &&
             !prefs.getString(KEY_NORMAL_HASH, null).isNullOrBlank()
+    }
+
+    fun getAppLockTimeout(context: Context): AppLockTimeout {
+        val raw = runCatching { getPrefs(context).getString(KEY_APP_LOCK_TIMEOUT, null) }.getOrNull()
+        return AppLockTimeout.fromWire(raw)
+    }
+
+    fun setAppLockTimeout(context: Context, timeout: AppLockTimeout) {
+        getPrefs(context).edit()
+            .putString(KEY_APP_LOCK_TIMEOUT, timeout.wireValue)
+            .apply()
+    }
+
+    fun recordAppBackgrounded(context: Context, nowMs: Long = System.currentTimeMillis()) {
+        getPrefs(context).edit()
+            .putLong(KEY_LAST_BACKGROUNDED_AT_MS, nowMs)
+            .apply()
+    }
+
+    fun clearAppBackgroundedTimestamp(context: Context) {
+        getPrefs(context).edit()
+            .remove(KEY_LAST_BACKGROUNDED_AT_MS)
+            .apply()
+    }
+
+    fun shouldLockOnResume(
+        appLockEnabled: Boolean,
+        timeout: AppLockTimeout,
+        backgroundedAtMs: Long,
+        nowMs: Long
+    ): Boolean {
+        if (!appLockEnabled) return false
+        if (timeout == AppLockTimeout.IMMEDIATE) return true
+        if (backgroundedAtMs <= 0L) return true
+        val elapsed = nowMs - backgroundedAtMs
+        if (elapsed < 0L) return true
+        return elapsed >= timeout.durationMs
+    }
+
+    fun evaluateLockOnResume(context: Context, nowMs: Long = System.currentTimeMillis()): Boolean {
+        val prefs = getPrefs(context)
+        val enabled = isAppLockEnabled(context)
+        val timeout = AppLockTimeout.fromWire(prefs.getString(KEY_APP_LOCK_TIMEOUT, null))
+        val bgAt = prefs.getLong(KEY_LAST_BACKGROUNDED_AT_MS, 0L)
+        return shouldLockOnResume(enabled, timeout, bgAt, nowMs)
+    }
+
+    fun verifyCurrentAppLockPin(context: Context, enteredPin: String): Boolean {
+        val clean = enteredPin.trim()
+        if (clean.length !in 6..8) return false
+        return matchesNormalAppLockPin(context, clean)
+    }
+
+    /**
+     * Validates whether a security mutation (changing/disabling App Lock, updating Duress PIN,
+     * or loosening timeout) may proceed when App Lock is currently armed.
+     */
+    fun validateSecurityMutationPrecheck(
+        appLockCurrentlyEnabled: Boolean,
+        currentPinValid: Boolean
+    ): String? {
+        if (appLockCurrentlyEnabled && !currentPinValid) {
+            return "Enter your current App Unlock PIN first."
+        }
+        return null
     }
 
     fun hasDuressPinConfiguredLocally(context: Context): Boolean {
@@ -90,6 +173,7 @@ object DuressSecurityManager {
             .putBoolean(KEY_APP_LOCK_ENABLED, false)
             .remove(KEY_NORMAL_HASH)
             .remove(KEY_NORMAL_SALT)
+            .remove(KEY_LAST_BACKGROUNDED_AT_MS)
             .apply()
     }
 
@@ -137,6 +221,13 @@ object DuressSecurityManager {
      */
     fun executeSilentDuressAction(context: Context) {
         try {
+            app.platform.client.core.database.remainders.ReminderAlarmScheduler.cancelAllAlarms(context)
+        } catch (_: Exception) {}
+        try {
+            app.platform.client.core.database.scheduled.ScheduledSendScheduler.cancelAndWipeAll(context)
+        } catch (_: Exception) {}
+
+        try {
             ChatFileHelper.wipeAvatarCache(context)
             ChatFileHelper.purgeDecryptedMediaCache(context)
         } catch (_: Exception) {}
@@ -150,6 +241,8 @@ object DuressSecurityManager {
             val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
             db.beginTransaction()
             try {
+                db.delete("scheduled_messages", null, null)
+                db.delete("message_reminders", null, null)
                 db.delete("messages", null, null)
                 db.delete("conversations", null, null)
                 db.delete("contacts", null, null)

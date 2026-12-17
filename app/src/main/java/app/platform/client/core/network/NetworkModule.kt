@@ -3,6 +3,7 @@ package app.platform.client.core.network
 import android.content.Context
 import android.os.Build
 import app.platform.client.R
+import app.platform.client.core.crypto.attestation.StrongBoxAttestor
 import app.platform.client.core.crypto.vault.BackupEnclaveOprfClient
 import app.platform.client.core.network.api.CallApiService
 import app.platform.client.core.network.api.FileApiService
@@ -25,8 +26,10 @@ import app.platform.client.core.notifications.SseNotificationStreamClient
 import app.platform.client.core.security.sim.SimBindingManager
 import app.platform.client.core.session.SessionManager
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import retrofit2.Response
+import java.io.IOException
 
 /**
  * Sovereign Network Manager & Module.
@@ -393,6 +396,54 @@ object NetworkModule {
     }
 
     /**
+     * Collects periodic (7-day / post-reboot) StrongBox KeyStore + Play Integrity proof
+     * for /api/v1/auth/refresh without blocking offline sessions.
+     */
+    fun createRefreshIntegrityProvider(context: Context): RefreshIntegrityProvider {
+        val appCtx = context.applicationContext ?: context
+        return RefreshIntegrityProvider { sessionManager, serverChallengeNonce ->
+            val (due, rebootDetected) = sessionManager.isPeriodicIntegrityCheckDue()
+            if (serverChallengeNonce.isNullOrBlank() && !due) {
+                return@RefreshIntegrityProvider null
+            }
+            if (!isOnline(appCtx)) {
+                throw IOException("Offline during periodic session integrity check")
+            }
+            val api = getIdentityApiService(appCtx)
+            val bundle = runBlocking {
+                StrongBoxAttestor.collectPostSignupAttestation(
+                    context = appCtx,
+                    bindingMaterial = sessionManager.getDeviceId(),
+                    fallbackIntegrityMaterial = "refresh:${sessionManager.getAccountId().orEmpty()}:${sessionManager.getDeviceId()}",
+                    serverNonce = serverChallengeNonce,
+                    nonceFetcher = {
+                        try {
+                            val chalRes = api.getAttestationChallenge()
+                            if (chalRes.isSuccessful) chalRes.body()?.attestationNonce else null
+                        } catch (_: Exception) {
+                            null
+                        }
+                    }
+                )
+            }
+            if (bundle.attestationNonce.isNullOrBlank() &&
+                bundle.certificateChainBase64.isEmpty() &&
+                bundle.playIntegrityToken.isNullOrBlank()
+            ) {
+                if (serverChallengeNonce.isNullOrBlank()) {
+                    return@RefreshIntegrityProvider null
+                }
+            }
+            RefreshIntegritySubmission(
+                attestationNonce = bundle.attestationNonce ?: serverChallengeNonce,
+                attestationCertificateChain = bundle.certificateChainBase64.takeIf { it.isNotEmpty() },
+                playIntegrityToken = bundle.playIntegrityToken,
+                rebootDetected = rebootDetected
+            )
+        }
+    }
+
+    /**
      * Builds and caches the hardened OkHttpClient with censorship-resilient transport and fail-closed guards.
      */
     fun getOkHttpClient(context: Context): OkHttpClient {
@@ -426,10 +477,18 @@ object NetworkModule {
                     SimSwapGuardInterceptor(context = appCtx)
                 )
 
-                // Thread-safe 401 token refresh authenticator
+                // Thread-safe single-flight 401 token refresh authenticator
+                val refreshIntegrityProvider = createRefreshIntegrityProvider(appCtx)
                 val authenticator = SovereignTokenAuthenticator(
                     sessionManager = sessionManager,
-                    tokenApiProvider = { getIdentityApiService(appCtx) }
+                    tokenApiProvider = { getIdentityApiService(appCtx) },
+                    integrityProvider = refreshIntegrityProvider,
+                    onSessionRevoked = { reason, isSimViolation ->
+                        sessionManager.clearSessionDueToExpiration(
+                            reason = reason,
+                            isSimViolation = isSimViolation
+                        )
+                    }
                 )
 
                 val originHost = try {

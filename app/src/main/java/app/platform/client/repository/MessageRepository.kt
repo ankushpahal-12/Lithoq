@@ -18,6 +18,11 @@ import app.platform.client.core.crypto.transparency.PeerTrustCoordinator
 import app.platform.client.core.crypto.transparency.PeerTrustEvaluation
 import app.platform.client.core.database.dao.*
 import app.platform.client.core.database.engine.LithoqDatabase
+import app.platform.client.core.database.remainders.ReminderAlarmScheduler
+import app.platform.client.core.database.scheduled.PreSealedOccurrence
+import app.platform.client.core.database.scheduled.ScheduledEnvelopeVault
+import app.platform.client.core.database.scheduled.ScheduledRuleCalculator
+import app.platform.client.core.database.scheduled.ScheduledSendScheduler
 import app.platform.client.core.diagnostics.FaultSeverity
 import app.platform.client.core.diagnostics.FaultSource
 import app.platform.client.core.diagnostics.GlobalFaultHandler
@@ -148,6 +153,501 @@ class MessageRepository(
     private fun quantizedTimestampMillis(): Long {
         val now = System.currentTimeMillis()
         return (now / 60_000L) * 60_000L
+    }
+
+    /**
+     * Option A E2EE pre-sealing: encrypts upcoming occurrences for [record] into
+     * [PreSealedOccurrence] ciphertexts without mutating SQLCipher ratchet/epoch counters in advance.
+     */
+    internal suspend fun preSealScheduledOccurrences(
+        context: Context,
+        db: net.zetetic.database.sqlcipher.SQLiteDatabase,
+        record: ScheduledMessageRecord,
+        occurrenceTimestampsMs: List<Long>
+    ): List<PreSealedOccurrence> {
+        if (occurrenceTimestampsMs.isEmpty()) return emptyList()
+        if (record.status != ScheduledMessageRecord.STATUS_ACTIVE) return emptyList()
+
+        val messageDao = MessageDao(db)
+        val conversationDao = ConversationDao(db)
+        val ratchetDao = RatchetSessionDao(db)
+        val sessionManager = SessionManager.getInstance(context)
+        val currentAccountId = sessionManager.getAccountId() ?: "local_user"
+        val localAccount = AccountDao(db).getAccount()
+        val myRawUsername = sessionManager.getUsername()?.takeIf { it.isNotBlank() }
+            ?: localAccount?.username?.takeIf { it.isNotBlank() }
+            ?: currentAccountId
+        val myDisplayName = sessionManager.getDisplayName()?.takeIf { it.isNotBlank() }
+            ?: localAccount?.displayName?.takeIf { it.isNotBlank() }
+            ?: myRawUsername.removePrefix("@")
+        val myHandle = GroupSenderEnvelope.normalizeHandle(myRawUsername, myDisplayName, currentAccountId)
+
+        val rawIsGroup = record.isGroup || record.conversationId.startsWith("group_") || record.peerAccountId.startsWith("group_")
+        val (effectiveConvId, effectivePeerId) = if (!rawIsGroup &&
+            (record.conversationId.startsWith("peer_", ignoreCase = true) ||
+                record.peerAccountId.startsWith("peer_", ignoreCase = true))
+        ) {
+            healLegacyPeerConversation(context, record.conversationId, record.peerAccountId)
+        } else {
+            record.conversationId to record.peerAccountId
+        }
+        val isGroup = rawIsGroup || effectiveConvId.startsWith("group_") || effectivePeerId.startsWith("group_")
+
+        val convConfidential = conversationDao.isConfidential(effectiveConvId) ||
+            (isGroup && GroupPolicyDao(db).getPolicies(effectiveConvId).isConfidential)
+        val effectiveConfidential = record.isConfidential || convConfidential
+        val wirePlaintext = ConfidentialChatPolicy.wrapOutboundContent(record.content, effectiveConfidential)
+        val idKeys = IdentityKeyDao(db).getIdentityKeys() ?: return emptyList()
+        if (idKeys.ed25519PublicKey.size != 32 || idKeys.ed25519PrivateKey.size < 32) {
+            return emptyList()
+        }
+
+        val senderCert = runCatching {
+            SealedSenderCertificateManager.getOrFetchOwnCertificateBytes(context, idKeys.ed25519PublicKey)
+        }.getOrDefault(ByteArray(0))
+
+        val encoder = Base64.getEncoder()
+        val sealedNowMs = System.currentTimeMillis()
+        val sealedList = mutableListOf<PreSealedOccurrence>()
+
+        if (isGroup) {
+            val group = GroupDao(db).getGroup(effectiveConvId) ?: return emptyList()
+            if (group.isArchived) return emptyList()
+            val roster = GroupMemberDao(db).getMembersForGroup(effectiveConvId)
+            if (roster.isNotEmpty() && roster.none {
+                    it.accountId.equals(currentAccountId, ignoreCase = true) ||
+                        it.accountId.equals("self", ignoreCase = true)
+                }
+            ) {
+                return emptyList()
+            }
+
+            // Cap pre-sealed group frames at lookaheadCounters (2) so peer group polling never loses sync.
+            val groupTargets = occurrenceTimestampsMs.take(2)
+            val sessionRecord = ratchetDao.getSession(effectivePeerId) ?: return emptyList()
+            val simEpochState = GroupEpochState.deserialize(sessionRecord.serializedSnapshot)
+            val treeKemEngine = PqTreeKemEngine()
+            val rawContentBytes = wirePlaintext.toByteArray(StandardCharsets.UTF_8)
+            try {
+                for ((index, occMs) in groupTargets.withIndex()) {
+                    simEpochState.messageCounter += 1L
+                    val seqNumber = simEpochState.messageCounter
+                    val envelopeBytes = GroupSenderEnvelope.seal(
+                        groupId = simEpochState.groupId,
+                        epoch = simEpochState.epoch,
+                        sequenceNumber = seqNumber,
+                        senderAccountId = currentAccountId,
+                        senderUsername = myHandle,
+                        senderDisplayName = myDisplayName,
+                        contentBytes = rawContentBytes,
+                        ed25519PublicKey = idKeys.ed25519PublicKey,
+                        ed25519PrivateKey = idKeys.ed25519PrivateKey,
+                        senderCertificate = senderCert,
+                        mldsaPublicKey = idKeys.mldsaPublicKey,
+                        mldsaPrivateKey = idKeys.mldsaPrivateKey
+                    )
+                    val encryptedFrame = treeKemEngine.encryptGroupMessage(simEpochState, envelopeBytes, seqNumber)
+                    val groupMailboxHex = BlindMailboxManager.deriveGroupMailboxIdHex(
+                        groupRendezvousSeed = simEpochState.groupRendezvousSeed,
+                        epoch = simEpochState.epoch,
+                        messageCounter = seqNumber
+                    )
+                    sealedList.add(
+                        PreSealedOccurrence(
+                            scheduleId = record.scheduleId,
+                            occurrenceMs = occMs,
+                            conversationId = effectiveConvId,
+                            peerAccountId = effectivePeerId,
+                            isGroup = true,
+                            isConfidential = effectiveConfidential,
+                            targetDeviceId = "squad-broadcast-sealed",
+                            groupMailboxHex = groupMailboxHex,
+                            groupEpoch = simEpochState.epoch,
+                            wireSequenceNumber = seqNumber,
+                            didStepAsymmetricRatchet = false,
+                            sealedChunksBase64 = listOf(encoder.encodeToString(encryptedFrame)),
+                            sealedAtMs = sealedNowMs,
+                            repeatType = record.repeatType,
+                            weekdaysMask = record.weekdaysMask,
+                            dayOfMonth = record.dayOfMonth,
+                            triggerHour = record.triggerHour,
+                            triggerMinute = record.triggerMinute,
+                            zoneId = record.zoneId,
+                            endRule = record.endRule,
+                            endDateMs = record.endDateMs,
+                            maxCount = record.maxCount,
+                            sentOrdinalAfterSend = record.sentCount + index + 1
+                        )
+                    )
+                }
+            } finally {
+                SecureZeroizer.zeroize(rawContentBytes)
+                simEpochState.zeroize()
+            }
+            return sealedList
+        }
+
+        // Direct 1:1 chat checks
+        if (messageDao.isUserBlocked(effectivePeerId, ConversationDao(db).getConversation(effectiveConvId)?.peerUsername)) {
+            return emptyList()
+        }
+        val trustDao = PeerIdentityTrustDao(db)
+        var peerTrust = trustDao.getPeerTrust(effectivePeerId)
+        if (peerTrust?.keyChangedUnverified == true) {
+            return emptyList()
+        }
+
+        val existingSession = ratchetDao.getSession(effectivePeerId)
+        if (existingSession == null) {
+            val prekeyResp = runCatching {
+                NetworkModule.getIdentityApiService(context).getRecipientPrekeyBundles(effectivePeerId)
+            }.getOrNull()
+            val bundleBody = prekeyResp?.body()
+            val primaryBundle = bundleBody?.deviceBundles?.firstOrNull() ?: return emptyList()
+            val ktCheck = auditPeerKeyInclusion(context, effectivePeerId, primaryBundle.deviceId)
+            if (ktCheck is NetworkResult.Success && !ktCheck.data.isVerified) {
+                return emptyList()
+            }
+            if (senderCert.isEmpty()) return emptyList()
+            val bobIdentityEd25519 = runCatching {
+                Base64.getDecoder().decode(primaryBundle.identityKeyPublicBase64.trim())
+            }.getOrNull()?.takeIf { it.size == 32 } ?: return emptyList()
+
+            val handshakePlaintext = encodePayloadWithGossip(context, wirePlaintext, maxAllowedBytes = 2000)
+            val handshakeResult = PqxdhHandshake.initiateAlice(
+                aliceIdentityPrivate = idKeys.ed25519PrivateKey,
+                aliceKyberIdentityPrivate = idKeys.kyberPrivateKey,
+                bobBundle = primaryBundle,
+                initialPlaintext = handshakePlaintext,
+                senderAccountId = currentAccountId,
+                senderDisplayName = myDisplayName,
+                senderCertificate = senderCert
+            )
+            val wirePayload = SealedSenderEnvelope.seal(
+                recipientIdentityPublicKey = bobIdentityEd25519,
+                innerFrameType = FrameType.KEY_EXCHANGE_INIT,
+                innerSequenceNumber = 0L,
+                innerPayload = handshakeResult.initiationMessage.serialize(),
+                senderCertificate = senderCert
+            )
+            val chunks = SealedFrameFragmenter.splitIfNeeded(wirePayload)
+            sealedList.add(
+                PreSealedOccurrence(
+                    scheduleId = record.scheduleId,
+                    occurrenceMs = occurrenceTimestampsMs.first(),
+                    conversationId = effectiveConvId,
+                    peerAccountId = effectivePeerId,
+                    isGroup = false,
+                    isConfidential = effectiveConfidential,
+                    targetDeviceId = "sealed-anonymous",
+                    groupEpoch = 0L,
+                    wireSequenceNumber = 0L,
+                    didStepAsymmetricRatchet = false,
+                    sealedChunksBase64 = chunks.map { encoder.encodeToString(it) },
+                    sealedAtMs = sealedNowMs,
+                    repeatType = record.repeatType,
+                    weekdaysMask = record.weekdaysMask,
+                    dayOfMonth = record.dayOfMonth,
+                    triggerHour = record.triggerHour,
+                    triggerMinute = record.triggerMinute,
+                    zoneId = record.zoneId,
+                    endRule = record.endRule,
+                    endDateMs = record.endDateMs,
+                    maxCount = record.maxCount,
+                    sentOrdinalAfterSend = record.sentCount + 1
+                )
+            )
+            return sealedList
+        }
+
+        var bobIdentityEd25519 = peerTrust?.identityKeyPublic?.takeIf { it.size == 32 }
+        if (bobIdentityEd25519 == null) {
+            val eval = refreshPeerTrustState(context, effectivePeerId)
+            if (eval?.keyChangedUnverified == true) return emptyList()
+            peerTrust = trustDao.getPeerTrust(effectivePeerId)
+            bobIdentityEd25519 = eval?.peerEd25519Pub?.takeIf { it.size == 32 }
+                ?: peerTrust?.identityKeyPublic?.takeIf { it.size == 32 }
+        }
+        if (bobIdentityEd25519 == null || bobIdentityEd25519.size != 32) {
+            return emptyList()
+        }
+
+        val initialSnapshot = PqDoubleRatchet.RatchetStateSnapshot.deserialize(existingSession.serializedSnapshot)
+        val simRatchet = PqDoubleRatchet.fromSnapshot(initialSnapshot)
+        val plaintextBytes = encodePayloadWithGossip(context, wirePlaintext, maxAllowedBytes = 3600)
+        try {
+            for ((index, occMs) in occurrenceTimestampsMs.withIndex()) {
+                val ratchetMsg = simRatchet.ratchetEncrypt(plaintextBytes)
+                val seq = ratchetMsg.header.sequenceNumber.toLong()
+                val wirePayload = SealedSenderEnvelope.seal(
+                    recipientIdentityPublicKey = bobIdentityEd25519,
+                    innerFrameType = FrameType.CHAT_MESSAGE,
+                    innerSequenceNumber = seq,
+                    innerPayload = ratchetMsg.serialize(),
+                    senderCertificate = senderCert
+                )
+                val chunks = SealedFrameFragmenter.splitIfNeeded(wirePayload)
+                sealedList.add(
+                    PreSealedOccurrence(
+                        scheduleId = record.scheduleId,
+                        occurrenceMs = occMs,
+                        conversationId = effectiveConvId,
+                        peerAccountId = effectivePeerId,
+                        isGroup = false,
+                        isConfidential = effectiveConfidential,
+                        targetDeviceId = "sealed-anonymous",
+                        groupEpoch = 0L,
+                        wireSequenceNumber = seq,
+                        didStepAsymmetricRatchet = initialSnapshot.needsRatchetStepOnSend,
+                        sealedChunksBase64 = chunks.map { encoder.encodeToString(it) },
+                        sealedAtMs = sealedNowMs,
+                        repeatType = record.repeatType,
+                        weekdaysMask = record.weekdaysMask,
+                        dayOfMonth = record.dayOfMonth,
+                        triggerHour = record.triggerHour,
+                        triggerMinute = record.triggerMinute,
+                        zoneId = record.zoneId,
+                        endRule = record.endRule,
+                        endDateMs = record.endDateMs,
+                        maxCount = record.maxCount,
+                        sentOrdinalAfterSend = record.sentCount + index + 1
+                    )
+                )
+            }
+        } finally {
+            SecureZeroizer.zeroize(plaintextBytes)
+        }
+        return sealedList
+    }
+
+    /**
+     * Transmits an Option A [PreSealedOccurrence] without opening SQLCipher.
+     * For 1:1 chats, wraps the sealed inner envelope into a fresh 4,096-byte frame addressed to
+     * the live [BlindMailboxManager.currentEpochHour].
+     */
+    internal suspend fun transmitPreSealedScheduledOccurrence(
+        context: Context,
+        occurrence: PreSealedOccurrence
+    ): Boolean {
+        if (occurrence.sealedChunksBase64.isEmpty()) return false
+        val decoder = Base64.getDecoder()
+        val decodedChunks = try {
+            occurrence.sealedChunksBase64.map { decoder.decode(it) }
+        } catch (_: Exception) {
+            return false
+        }
+
+        val mailboxHex: String
+        val packedFrames: List<ByteArray>
+        if (occurrence.isGroup) {
+            mailboxHex = occurrence.groupMailboxHex?.takeIf { it.isNotBlank() } ?: return false
+            packedFrames = decodedChunks
+        } else {
+            val epochHour = BlindMailboxManager.currentEpochHour()
+            val mailboxHash = BlindMailboxManager.computeMailboxId(
+                occurrence.peerAccountId.toByteArray(StandardCharsets.UTF_8),
+                epochHour
+            )
+            mailboxHex = BlindMailboxManager.toHex(mailboxHash)
+            val ts = quantizedTimestampMillis()
+            packedFrames = decodedChunks.map { chunk ->
+                CryptoFramePadder.packFrame(
+                    type = FrameType.CHAT_MESSAGE,
+                    sequenceNumber = 0L,
+                    timestampMillis = ts,
+                    blindedMailboxId = mailboxHash,
+                    payload = chunk
+                )
+            }
+        }
+
+        return packedFrames.all { frame ->
+            transmitThreeTierMessage(
+                context = context,
+                paddedFrame = frame,
+                mailboxHex = mailboxHex,
+                targetDeviceId = occurrence.targetDeviceId,
+                sequenceNumber = 0L,
+                isOnionPreferred = true
+            )
+        }
+    }
+
+    internal fun advanceLocalCryptoAfterLockedPreSealedSend(
+        db: net.zetetic.database.sqlcipher.SQLiteDatabase,
+        peerAccountId: String,
+        isGroup: Boolean,
+        wireSequenceNumber: Long,
+        groupEpoch: Long,
+        didStepAsymmetricRatchet: Boolean
+    ) {
+        val ratchetDao = RatchetSessionDao(db)
+        val existing = ratchetDao.getSession(peerAccountId) ?: return
+        if (isGroup) {
+            val epochState = GroupEpochState.deserialize(existing.serializedSnapshot)
+            try {
+                if (epochState.epoch == groupEpoch && epochState.messageCounter < wireSequenceNumber) {
+                    epochState.messageCounter = wireSequenceNumber
+                    val updatedBytes = epochState.serialize()
+                    ratchetDao.saveSession(
+                        existing.copy(
+                            serializedSnapshot = updatedBytes,
+                            updatedAt = System.currentTimeMillis()
+                        )
+                    )
+                    val treeKemDao = GroupTreeKemDao(db)
+                    treeKemDao.getEpochSession(peerAccountId)?.let { rec ->
+                        if (rec.epoch == groupEpoch && rec.messageCounter < wireSequenceNumber) {
+                            treeKemDao.saveEpochSession(
+                                rec.copy(
+                                    messageCounter = wireSequenceNumber,
+                                    treeSnapshot = updatedBytes,
+                                    updatedAt = System.currentTimeMillis()
+                                )
+                            )
+                        }
+                    }
+                }
+            } finally {
+                epochState.zeroize()
+            }
+        } else if (!didStepAsymmetricRatchet) {
+            val snapshot = PqDoubleRatchet.RatchetStateSnapshot.deserialize(existing.serializedSnapshot)
+            if (!snapshot.needsRatchetStepOnSend && snapshot.sequenceNumberSending.toLong() <= wireSequenceNumber) {
+                val ratchet = PqDoubleRatchet.fromSnapshot(snapshot)
+                while (ratchet.exportState().sequenceNumberSending.toLong() <= wireSequenceNumber) {
+                    ratchet.ratchetEncrypt(ByteArray(0))
+                }
+                ratchetDao.saveSession(
+                    existing.copy(
+                        serializedSnapshot = ratchet.exportState().serialize(),
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+            }
+        }
+    }
+
+    internal suspend fun sendScheduledMessageNowLockedDb(
+        context: Context,
+        db: net.zetetic.database.sqlcipher.SQLiteDatabase,
+        record: ScheduledMessageRecord,
+        sentAtMs: Long
+    ): ChatMessage? {
+        val sessionManager = SessionManager.getInstance(context)
+        val currentAccountId = sessionManager.getAccountId() ?: "local_user"
+        val localAccount = AccountDao(db).getAccount()
+        val myRawUsername = sessionManager.getUsername()?.takeIf { it.isNotBlank() }
+            ?: localAccount?.username?.takeIf { it.isNotBlank() }
+            ?: currentAccountId
+        val myDisplayName = sessionManager.getDisplayName()?.takeIf { it.isNotBlank() }
+            ?: localAccount?.displayName?.takeIf { it.isNotBlank() }
+            ?: myRawUsername.removePrefix("@")
+        val myHandle = GroupSenderEnvelope.normalizeHandle(myRawUsername, myDisplayName, currentAccountId)
+
+        val rawIsGroup = record.isGroup || record.conversationId.startsWith("group_") || record.peerAccountId.startsWith("group_")
+        val (effectiveConvId, effectivePeerId) = if (!rawIsGroup &&
+            (record.conversationId.startsWith("peer_", ignoreCase = true) ||
+                record.peerAccountId.startsWith("peer_", ignoreCase = true))
+        ) {
+            healLegacyPeerConversation(context, record.conversationId, record.peerAccountId)
+        } else {
+            record.conversationId to record.peerAccountId
+        }
+        val isGroup = rawIsGroup || effectiveConvId.startsWith("group_") || effectivePeerId.startsWith("group_")
+        val convIsConfidential = record.isConfidential ||
+            ConversationDao(db).isConfidential(effectiveConvId) ||
+            (isGroup && GroupPolicyDao(db).getPolicies(effectiveConvId).isConfidential)
+        val wireText = ConfidentialChatPolicy.wrapOutboundContent(record.content, convIsConfidential)
+
+        val transmit = encryptAndTransmitE2eeFrame(
+            context = context,
+            db = db,
+            effectiveConvId = effectiveConvId,
+            effectivePeerId = effectivePeerId,
+            currentAccountId = currentAccountId,
+            myHandle = myHandle,
+            myDisplayName = myDisplayName,
+            wirePlaintext = wireText
+        )
+        if (!transmit.transmissionSuccess) return null
+        return insertScheduledSentMessageRecord(
+            db = db,
+            conversationId = effectiveConvId,
+            peerAccountId = effectivePeerId,
+            content = record.content,
+            sentAtMs = sentAtMs,
+            sequenceNumber = transmit.seqNumber,
+            isConfidential = convIsConfidential,
+            isGroup = isGroup,
+            currentAccountId = currentAccountId,
+            senderHandle = myHandle
+        )
+    }
+
+    internal fun insertScheduledSentMessageRecord(
+        db: net.zetetic.database.sqlcipher.SQLiteDatabase,
+        conversationId: String,
+        peerAccountId: String,
+        content: String,
+        sentAtMs: Long,
+        sequenceNumber: Long,
+        isConfidential: Boolean,
+        isGroup: Boolean,
+        currentAccountId: String,
+        senderHandle: String? = null
+    ): ChatMessage {
+        val messageDao = MessageDao(db)
+        val conversationDao = ConversationDao(db)
+        val msgId = UUID.randomUUID().toString()
+        val disappearingSeconds = conversationDao.getDisappearingTimer(conversationId)
+        val expiresAt = if (disappearingSeconds > 0L) sentAtMs + disappearingSeconds * 1000L else 0L
+        val record = MessageRecord(
+            messageId = msgId,
+            conversationId = conversationId,
+            senderAccountId = currentAccountId,
+            recipientAccountId = peerAccountId,
+            content = content,
+            timestamp = sentAtMs,
+            status = "SENT",
+            isOutgoing = true,
+            sequenceNumber = sequenceNumber,
+            isStarred = false,
+            isPinned = false,
+            replyToId = null,
+            senderDisplayName = if (isGroup) "Me" else null,
+            messageType = "TEXT",
+            expiresAt = expiresAt,
+            senderUsername = if (isGroup) senderHandle else null,
+            isConfidential = isConfidential
+        )
+        messageDao.insertMessage(record)
+        conversationDao.updateLastMessage(
+            conversationId = conversationId,
+            lastMessage = content,
+            timestamp = sentAtMs,
+            incrementUnread = false
+        )
+        return ChatMessage(
+            id = msgId,
+            text = content,
+            senderName = "Me",
+            isFromMe = true,
+            timestamp = formatTime(sentAtMs),
+            timestampMillis = sentAtMs,
+            status = "SENT",
+            isDelivered = true,
+            isRead = false,
+            isEncrypted = true,
+            isStarred = false,
+            isPinned = false,
+            senderDisplayName = if (isGroup) "Me" else null,
+            messageType = "TEXT",
+            expiresAt = expiresAt,
+            senderAccountId = currentAccountId,
+            senderUsername = if (isGroup) senderHandle.orEmpty() else "",
+            isConfidential = isConfidential
+        )
     }
 
     private data class UnwrappedInboundFrame(
@@ -309,7 +809,7 @@ class MessageRepository(
     suspend fun getMessages(context: Context, conversationId: String): List<ChatMessage> = withContext(Dispatchers.IO) {
         val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
         val messageDao = MessageDao(db)
-        purgeExpiredMessagesWithAliases(context, messageDao)
+        purgeExpiredMessagesWithAliases(context, messageDao, MessageReminderDao(db))
         val blockedIdentifiers = messageDao.getBlockedIdentifiersSet()
         val records = messageDao.getMessagesForConversation(conversationId)
         val recordMap = records.associateBy { it.messageId }
@@ -714,6 +1214,11 @@ class MessageRepository(
                 myKeys = myKeys,
                 response = body
             )
+            if (eval?.keyChangedUnverified == true) {
+                runCatching {
+                    ScheduledMessageRepository.getInstance().onSafetyNumberChangedInDb(context, db, peerAccountId)
+                }
+            }
             val targetDeviceId = eval?.primaryDeviceId ?: body.deviceBundles.firstOrNull()?.deviceId
             val ktCheck = auditPeerKeyInclusion(context, peerAccountId, targetDeviceId)
             if (ktCheck is NetworkResult.Success && !ktCheck.data.isVerified) {
@@ -1159,6 +1664,9 @@ class MessageRepository(
                 timestamp = now,
                 incrementUnread = false
             )
+            runCatching {
+                ScheduledMessageRepository.getInstance().onConversationCryptoAdvancedAsync(context, effectiveConvId)
+            }
 
             val chatMsg = ChatMessage(
                 id = msgId,
@@ -1213,9 +1721,16 @@ class MessageRepository(
         }
 
         val existingRecord = messageDao.getMessageById(messageId)
+        val linkedReminder = runCatching { MessageReminderDao(db).getByMessageId(messageId) }.getOrNull()
         val deleted = messageDao.deleteMessage(messageId)
-        if (deleted && existingRecord != null) {
-            SenderFileAliasStore.removeAliasesFromDescriptors(context, listOf(existingRecord.content))
+        if (deleted) {
+            linkedReminder?.let {
+                ReminderAlarmScheduler.cancelReminder(context, it.reminderId)
+                ReminderRepository.notifyRemindersChanged()
+            }
+            if (existingRecord != null) {
+                SenderFileAliasStore.removeAliasesFromDescriptors(context, listOf(existingRecord.content))
+            }
         }
 
         // Resync conversation lastMessage to the latest remaining message in this chat
@@ -1498,8 +2013,26 @@ class MessageRepository(
                             username = remoteHandle,
                             blockedAt = parseIsoEpochMs(dto.blockedAt)
                         )
+                        runCatching {
+                            ScheduledMessageRepository.getInstance().onConversationBlockedOrLeft(
+                                context = context,
+                                db = db,
+                                conversationId = dto.accountId,
+                                reason = "Failed: recipient blocked"
+                            )
+                        }
                     }
                 }
+            }
+        }
+        if (localSaved) {
+            runCatching {
+                ScheduledMessageRepository.getInstance().onConversationBlockedOrLeft(
+                    context = context,
+                    db = db,
+                    conversationId = peerAccountId,
+                    reason = "Failed: recipient blocked"
+                )
             }
         }
         localSaved
@@ -1568,6 +2101,7 @@ class MessageRepository(
         context: Context,
         syncFromServer: Boolean = true
     ): List<BlockedUserRecord> = withContext(Dispatchers.IO) {
+        if (isUiTestSession(context)) return@withContext emptyList()
         val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
         val messageDao = MessageDao(db)
         if (syncFromServer && !isUiTestSession(context) && NetworkModule.isOnline(context)) {
@@ -1589,6 +2123,7 @@ class MessageRepository(
     }
 
     suspend fun getBlockableCandidates(context: Context): List<BlockableContactCandidate> = withContext(Dispatchers.IO) {
+        if (isUiTestSession(context)) return@withContext emptyList()
         val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
         val messageDao = MessageDao(db)
         val myAccountId = SessionManager.getInstance(context).getAccountId().orEmpty()
@@ -2091,6 +2626,14 @@ class MessageRepository(
             )
             messageDao.insertMessage(sysRecord)
             conversationDao.updateLastMessage(effectiveConvId, noticeText, now, incrementUnread = false)
+            runCatching {
+                ScheduledMessageRepository.getInstance().onConfidentialPolicyUpdated(
+                    context = context,
+                    db = db,
+                    conversationId = effectiveConvId,
+                    isConfidential = enabled
+                )
+            }
         }
 
         ChatMessage(
@@ -2118,13 +2661,14 @@ class MessageRepository(
 
     suspend fun purgeExpiredMessages(context: Context): Int = withContext(Dispatchers.IO) {
         val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
-        purgeExpiredMessagesWithAliases(context, MessageDao(db))
+        purgeExpiredMessagesWithAliases(context, MessageDao(db), MessageReminderDao(db))
     }
 
     suspend fun clearConversationMessages(
         context: Context,
         conversationId: String,
-        deleteConversation: Boolean = false
+        deleteConversation: Boolean = false,
+        preserveFailedSchedules: Boolean = false
     ) = withContext(Dispatchers.IO) {
         if (isUiTestSession(context)) return@withContext
         val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
@@ -2133,7 +2677,22 @@ class MessageRepository(
         if (mediaContents.isNotEmpty()) {
             SenderFileAliasStore.removeAliasesFromDescriptors(context, mediaContents)
         }
+        var canceledReminders = false
+        runCatching {
+            MessageReminderDao(db).getRemindersForConversation(conversationId).forEach {
+                ReminderAlarmScheduler.cancelReminder(context, it.reminderId)
+                canceledReminders = true
+            }
+        }
         messageDao.deleteMessagesByConversation(conversationId)
+        if (deleteConversation && !preserveFailedSchedules) {
+            runCatching {
+                ScheduledMessageRepository.getInstance().onConversationDeleted(context, db, conversationId)
+            }
+        }
+        if (canceledReminders) {
+            ReminderRepository.notifyRemindersChanged()
+        }
         if (deleteConversation) {
             ConversationDao(db).deleteConversation(conversationId)
         } else {
@@ -2146,13 +2705,31 @@ class MessageRepository(
         }
     }
 
-    private fun purgeExpiredMessagesWithAliases(context: Context, messageDao: MessageDao): Int {
+    private fun purgeExpiredMessagesWithAliases(
+        context: Context,
+        messageDao: MessageDao,
+        reminderDao: MessageReminderDao? = null
+    ): Int {
         val now = System.currentTimeMillis()
         val expiredMedia = messageDao.getExpiredMediaContents(now)
         if (expiredMedia.isNotEmpty()) {
             SenderFileAliasStore.removeAliasesFromDescriptors(context, expiredMedia)
         }
-        return messageDao.purgeExpiredMessages(now)
+        var expiredReminderCount = 0
+        if (reminderDao != null) {
+            runCatching {
+                val ids = reminderDao.getExpiredOrOrphanedReminderIds(now)
+                expiredReminderCount = ids.size
+                ids.forEach { id ->
+                    ReminderAlarmScheduler.cancelReminder(context, id)
+                }
+            }
+        }
+        val purged = messageDao.purgeExpiredMessages(now)
+        if (expiredReminderCount > 0 || purged > 0) {
+            ReminderRepository.notifyRemindersChanged(now)
+        }
+        return purged
     }
 
     suspend fun getMediaMessages(context: Context, conversationId: String): List<ChatMessage> = withContext(Dispatchers.IO) {
@@ -2204,7 +2781,7 @@ class MessageRepository(
     ): List<SearchableArchiveEntry> = withContext(Dispatchers.IO) {
         val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
         val messageDao = MessageDao(db)
-        purgeExpiredMessagesWithAliases(context, messageDao)
+        purgeExpiredMessagesWithAliases(context, messageDao, MessageReminderDao(db))
         val blockedIds = messageDao.getBlockedIdentifiersSet()
         val groupMemberDao = GroupMemberDao(db)
         val groupMembersCache = mutableMapOf<String, Map<String, GroupMemberRecord>>()
@@ -3590,6 +4167,14 @@ class MessageRepository(
 
         try {
             val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
+            runCatching {
+                val reminderDao = MessageReminderDao(db)
+                reminderDao.getByMessageId(messageId)?.let {
+                    ReminderAlarmScheduler.cancelReminder(context, it.reminderId)
+                    reminderDao.deleteByMessageId(messageId)
+                    ReminderRepository.notifyRemindersChanged()
+                }
+            }
             MessageDao(db).updateMessageContentAndClearMetadata(
                 messageId = messageId,
                 redactedContent = redacted,
@@ -3749,6 +4334,14 @@ class MessageRepository(
                 actorLabel = actorLabel
             )
             conversationDao.setConfidential(conversationId, control.enabled)
+            runCatching {
+                ScheduledMessageRepository.getInstance().onConfidentialPolicyUpdatedSyncAndResealAsync(
+                    context = context,
+                    db = db,
+                    conversationId = conversationId,
+                    isConfidential = control.enabled
+                )
+            }
             val sysRecord = MessageRecord(
                 messageId = msgId,
                 conversationId = conversationId,
@@ -3806,6 +4399,9 @@ class MessageRepository(
         messageDao.insertMessage(record)
 
         val convTitle = existingConv?.peerDisplayName?.ifBlank { senderDisplayName } ?: senderDisplayName
+        runCatching {
+            ScheduledMessageRepository.getInstance().onConversationCryptoAdvancedAsync(context, conversationId)
+        }
         PushNotificationCoordinator.onIncomingChatMessage(
             context = context,
             conversationId = conversationId,
@@ -4016,6 +4612,11 @@ class MessageRepository(
                 existingConv = conv
             ) ?: return@withContext null
             BlindCallTokenManager.sendOwnCallTokenToPeerAsync(context, senderAccountId)
+            if (!trustIsVerified) {
+                runCatching {
+                    ScheduledMessageRepository.getInstance().onSafetyNumberChangedInDb(context, db, senderAccountId)
+                }
+            }
             inboundChatMsg
         } catch (_: Exception) {
             null
@@ -4454,6 +5055,14 @@ class MessageRepository(
 
             groupPolicyDao.savePolicies(currentPolicies.copy(isConfidential = groupControl.enabled, updatedAt = now))
             conversationDao.setConfidential(conversationId, groupControl.enabled)
+            runCatching {
+                ScheduledMessageRepository.getInstance().onConfidentialPolicyUpdated(
+                    context = context,
+                    db = db,
+                    conversationId = conversationId,
+                    isConfidential = groupControl.enabled
+                )
+            }
             val actorLabel = storedSenderUsername?.takeIf { it.isNotBlank() }
                 ?: storedSenderDisplayName?.takeIf { it.isNotBlank() }
                 ?: uiSenderName
@@ -5650,6 +6259,9 @@ class MessageRepository(
             }
 
             PushNotificationCoordinator.refreshMailboxWakeupsAsync(context)
+            runCatching {
+                ScheduledMessageRepository.getInstance().onConversationCryptoAdvancedAsync(context, normalizedGroupId)
+            }
             Result.success(getGroupMembers(context, normalizedGroupId))
         } catch (e: Exception) {
             Result.failure(e)
@@ -5704,7 +6316,20 @@ class MessageRepository(
 
             treeKemDao.deleteEpochSession(normalizedGroupId)
             ratchetDao.deleteSession(normalizedGroupId)
-            clearConversationMessages(context, normalizedGroupId, deleteConversation = true)
+            runCatching {
+                ScheduledMessageRepository.getInstance().onConversationBlockedOrLeft(
+                    context = context,
+                    db = db,
+                    conversationId = normalizedGroupId,
+                    reason = "Failed: left group"
+                )
+            }
+            clearConversationMessages(
+                context = context,
+                conversationId = normalizedGroupId,
+                deleteConversation = true,
+                preserveFailedSchedules = true
+            )
 
             Result.success(Unit)
         } catch (e: Exception) {
@@ -5938,6 +6563,14 @@ class MessageRepository(
         val normalizedGroupId = if (groupId.startsWith("group_")) groupId else "group_$groupId"
         GroupPolicyDao(db).savePolicies(policies.copy(groupId = normalizedGroupId, updatedAt = System.currentTimeMillis()))
         ConversationDao(db).setConfidential(normalizedGroupId, policies.isConfidential)
+        runCatching {
+            ScheduledMessageRepository.getInstance().onConfidentialPolicyUpdated(
+                context = context,
+                db = db,
+                conversationId = normalizedGroupId,
+                isConfidential = policies.isConfidential
+            )
+        }
     }
 
     /**
@@ -6510,6 +7143,9 @@ class MessageRepository(
                     groupId = groupId,
                     excludedAccountIds = setOf(targetAccountId)
                 )
+            }
+            runCatching {
+                ScheduledMessageRepository.getInstance().onConversationCryptoAdvancedAsync(context, groupId)
             }
             Result.success(Unit)
         } catch (e: Exception) {

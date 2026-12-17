@@ -2,13 +2,17 @@ package app.platform.client.core.session
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.provider.Settings
 import app.platform.client.core.crypto.vault.BackupEnclaveOprfClient
 import app.platform.client.core.network.api.AuthSessionResponse
 import app.platform.client.core.network.dpop.DPoPProofSigner
 import app.platform.client.core.network.interceptor.AuthTokenInterceptor
 import app.platform.client.core.security.storage.FailClosedEncryptedPrefs
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.UUID
 
@@ -20,6 +24,11 @@ data class PrivacyDiscoverySnapshot(
     val qrAutoExpireHours: Int = 0,
     val qrExpiresAt: String? = null,
     val localChatPinPreview: String? = null
+)
+
+data class SessionExpiredSignal(
+    val reason: String,
+    val isSimViolation: Boolean = false
 )
 
 /**
@@ -61,6 +70,9 @@ class SessionManager private constructor(
         private const val KEY_QR_AUTO_EXPIRE_HOURS = "qr_auto_expire_hours"
         private const val KEY_QR_EXPIRES_AT = "qr_expires_at"
         private const val KEY_LOCAL_CHAT_PIN_PREVIEW = "local_chat_pin_preview"
+        private const val KEY_LAST_ATTESTED_EPOCH_MS = "last_attested_epoch_ms"
+        private const val KEY_LAST_ATTESTED_BOOT_COUNT = "last_attested_boot_count"
+        const val PERIODIC_REATTESTATION_INTERVAL_MS = 7L * 24L * 60L * 60L * 1000L
 
         @Volatile
         private var instance: SessionManager? = null
@@ -132,7 +144,15 @@ class SessionManager private constructor(
             editor.putString(KEY_EXPIRES_AT, session.expiresAt)
             editor.remove(LEGACY_KEY_RECOVERY_PIN)
             editor.remove(KEY_LOGGED_OUT_BY_SIM_VIOLATION)
+            if (securePrefs.getLong(KEY_LAST_ATTESTED_EPOCH_MS, 0L) <= 0L) {
+                editor.putLong(KEY_LAST_ATTESTED_EPOCH_MS, System.currentTimeMillis())
+                val bootCount = readCurrentBootCount()
+                if (bootCount >= 0) {
+                    editor.putInt(KEY_LAST_ATTESTED_BOOT_COUNT, bootCount)
+                }
+            }
             editor.apply()
+            pendingSessionExpiredSignal = null
         } catch (se: SecurityException) {
             throw se
         } catch (_: Exception) {
@@ -162,6 +182,48 @@ class SessionManager private constructor(
 
     fun getExpiresAt(): String? {
         return withSecurePrefs(null) { it.getString(KEY_EXPIRES_AT, null) }
+    }
+
+    fun getLastAttestedEpochMs(): Long {
+        return withSecurePrefs(0L) { it.getLong(KEY_LAST_ATTESTED_EPOCH_MS, 0L) }
+    }
+
+    fun getLastAttestedBootCount(): Int {
+        return withSecurePrefs(-1) { it.getInt(KEY_LAST_ATTESTED_BOOT_COUNT, -1) }
+    }
+
+    fun readCurrentBootCount(): Int {
+        return try {
+            Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1)
+        } catch (_: Throwable) {
+            -1
+        }
+    }
+
+    fun isPeriodicIntegrityCheckDue(
+        intervalMs: Long = PERIODIC_REATTESTATION_INTERVAL_MS,
+        nowEpochMs: Long = System.currentTimeMillis(),
+        currentBootCount: Int = readCurrentBootCount()
+    ): Pair<Boolean, Boolean> {
+        val lastAttestedMs = getLastAttestedEpochMs()
+        val intervalDue = lastAttestedMs <= 0L || (nowEpochMs - lastAttestedMs) >= intervalMs
+        val lastBoot = getLastAttestedBootCount()
+        val rebootDetected = currentBootCount >= 0 && lastBoot >= 0 && currentBootCount != lastBoot
+        return (intervalDue || rebootDetected) to rebootDetected
+    }
+
+    fun markSessionIntegrityAttested(
+        attestedAtMs: Long = System.currentTimeMillis(),
+        bootCount: Int = readCurrentBootCount()
+    ) {
+        withSecurePrefs(Unit) {
+            val editor = it.edit() ?: return@withSecurePrefs
+            editor.putLong(KEY_LAST_ATTESTED_EPOCH_MS, attestedAtMs)
+            if (bootCount >= 0) {
+                editor.putInt(KEY_LAST_ATTESTED_BOOT_COUNT, bootCount)
+            }
+            editor.apply()
+        }
     }
 
     fun saveDisplayName(displayName: String) {
@@ -220,6 +282,24 @@ class SessionManager private constructor(
 
     fun isLoggedIn(): Boolean {
         return !getAccessToken().isNullOrBlank() && !getAccountId().isNullOrBlank()
+    }
+
+    fun isDemoSession(): Boolean {
+        val acc = getAccountId()?.trim().orEmpty()
+        val tok = getAccessToken()?.trim().orEmpty()
+        return acc == "TEST-8842-DEM9" || tok.startsWith("test_")
+    }
+
+    @Volatile
+    private var pendingSessionExpiredSignal: SessionExpiredSignal? = null
+
+    private val _sessionExpiredEvents = MutableSharedFlow<SessionExpiredSignal>(extraBufferCapacity = 4)
+    val sessionExpiredEvents: SharedFlow<SessionExpiredSignal> = _sessionExpiredEvents.asSharedFlow()
+
+    fun consumePendingSessionExpiredSignal(): SessionExpiredSignal? {
+        val pending = pendingSessionExpiredSignal
+        pendingSessionExpiredSignal = null
+        return pending
     }
 
     fun setPendingContinuityUpload(pending: Boolean) {
@@ -387,6 +467,7 @@ class SessionManager private constructor(
                 app.platform.client.core.sync.CompanionDeviceSyncManager.clearLocalSyncState(context)
             }
             _privacyDiscoveryFlow.value = PrivacyDiscoverySnapshot()
+            pendingSessionExpiredSignal = null
         } catch (se: SecurityException) {
             throw se
         } catch (_: Exception) {
@@ -394,7 +475,34 @@ class SessionManager private constructor(
         }
     }
 
-    fun onSessionExpired() {
+    /**
+     * Clears session credentials after an authoritative server-side expiration or revocation
+     * (401/403 from /api/v1/auth/refresh) and emits [sessionExpiredEvents] for UI navigation.
+     */
+    fun clearSessionDueToExpiration(
+        reason: String = "Your session expired or was revoked. Please sign in again.",
+        isSimViolation: Boolean = false
+    ) {
+        val resolvedReason = reason.ifBlank {
+            "Your session expired or was revoked. Please sign in again."
+        }
         clearSession()
+        val signal = SessionExpiredSignal(
+            reason = resolvedReason,
+            isSimViolation = isSimViolation
+        )
+        pendingSessionExpiredSignal = signal
+        _sessionExpiredEvents.tryEmit(signal)
+    }
+
+    override fun onSessionExpired(reason: String) {
+        clearSessionDueToExpiration(reason = reason, isSimViolation = false)
+    }
+
+    fun onSessionExpired() {
+        clearSessionDueToExpiration(
+            reason = "Your session expired or was revoked. Please sign in again.",
+            isSimViolation = false
+        )
     }
 }

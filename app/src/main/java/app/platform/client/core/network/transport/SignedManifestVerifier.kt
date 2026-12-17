@@ -2,9 +2,11 @@ package app.platform.client.core.network.transport
 
 import android.content.Context
 import app.platform.client.R
+import app.platform.client.core.crypto.oprf.HashToCurveSecp256r1
 import app.platform.client.core.crypto.pqc.MlKemEngine
 import app.platform.client.core.network.NetworkEnvironmentConfig
 import app.platform.client.core.network.api.BackupOprfEnclaveKeyResponse
+import app.platform.client.core.network.api.ContactOprfKeyResponse
 import app.platform.client.core.network.api.JwksResponse
 import app.platform.client.core.network.api.SignedBridgeManifestResponse
 import app.platform.client.core.network.interceptor.SovereignCertificatePinner
@@ -153,6 +155,65 @@ object SignedManifestVerifier {
             context = context,
             payloadBytes = canonical.toByteArray(StandardCharsets.UTF_8),
             signatureBase64 = enclaveKey.signatureBase64,
+            jwks = jwks,
+            trustedPins = trustedPins,
+            allowUnpinnedInDebug = true
+        )
+    }
+
+    fun verifyContactOprfKey(
+        context: Context?,
+        contactKey: ContactOprfKeyResponse,
+        jwks: JwksResponse,
+        trustedPins: TrustedManifestKeyPins? = null
+    ): Boolean {
+        if (contactKey.keyId.isBlank() ||
+            !contactKey.kemAlgorithm.equals("ML-KEM-1024", ignoreCase = true) ||
+            contactKey.contactOprfVersion < 2 ||
+            contactKey.contactOprfPublicKeyBase64.isBlank() ||
+            contactKey.manifestSignature.isBlank()
+        ) {
+            return false
+        }
+        val decodedKemPub = try {
+            Base64.getDecoder().decode(contactKey.publicKeyBase64.trim())
+        } catch (_: Exception) {
+            return false
+        }
+        if (decodedKemPub.size != MlKemEngine.PUBLIC_KEY_SIZE) {
+            return false
+        }
+        val validContactPoint = try {
+            val ptBytes = Base64.getDecoder().decode(contactKey.contactOprfPublicKeyBase64.trim())
+            ptBytes.size == 33 && runCatching { HashToCurveSecp256r1.decodeValidPoint(ptBytes) }.isSuccess
+        } catch (_: Exception) {
+            false
+        }
+        if (!validContactPoint) {
+            return false
+        }
+        val nowMs = System.currentTimeMillis()
+        val issuedMs = parseInstantMsOrNull(contactKey.issuedAt) ?: return false
+        val expiresMs = parseInstantMsOrNull(contactKey.expiresAt) ?: return false
+        if (expiresMs <= nowMs) return false
+        if (issuedMs > nowMs + MAX_CLOCK_SKEW_MS) return false
+        if (expiresMs <= issuedMs || (expiresMs - issuedMs) > MAX_MANIFEST_LIFETIME_MS) return false
+
+        val canonical = listOf(
+            "LITHOQ_CONTACT_OPRF_KEY_V2",
+            contactKey.keyId.trim(),
+            contactKey.kemAlgorithm.trim(),
+            contactKey.publicKeyBase64.trim(),
+            contactKey.contactOprfVersion.toString(),
+            contactKey.contactOprfPublicKeyBase64.trim(),
+            contactKey.issuedAt.trim(),
+            contactKey.expiresAt.trim()
+        ).joinToString("|")
+
+        return verifyCompositeSignatureAgainstJwks(
+            context = context,
+            payloadBytes = canonical.toByteArray(StandardCharsets.UTF_8),
+            signatureBase64 = contactKey.manifestSignature,
             jwks = jwks,
             trustedPins = trustedPins,
             allowUnpinnedInDebug = true

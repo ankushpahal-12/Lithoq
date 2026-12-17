@@ -1,5 +1,6 @@
 package app.platform.client.ui.screens.settings.chatBackup
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -9,12 +10,18 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CalendarToday
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudQueue
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -27,6 +34,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.platform.client.core.crypto.vault.BackupStoragePreferences
 import app.platform.client.core.crypto.vault.BackupStorageTarget
 import app.platform.client.ui.screens.settings.SettingsUiState
 import app.platform.client.ui.screens.settings.components.SettingsCalloutBanner
@@ -36,6 +44,7 @@ import app.platform.client.ui.theme.responsiveMaxWidth
 /**
  * View 2: Flat, borderless Backup Settings sub-screen separated by subtle hairline dividers.
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChatBackupSettingsContent(
     uiState: SettingsUiState,
@@ -61,6 +70,7 @@ fun ChatBackupSettingsContent(
     val crimsonBg = Color(0xFFFEF2F2)
 
     val isBusy = uiState.isUploadingChatBackup || uiState.isDownloadingChatBackup || uiState.isShreddingChatBackup
+    var activeDatePickerField by remember { mutableStateOf<BackupDatePickerField?>(null) }
 
     Column(
         modifier = Modifier
@@ -208,6 +218,43 @@ fun ChatBackupSettingsContent(
                                 )
                             }
                         }
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(end = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = "Sync masked Gmail hint",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = textPrimary
+                                )
+                                Text(
+                                    text = "Off by default. Shares only a masked hint (an***@gmail.com) with the server to spot wrong-account restores.",
+                                    fontSize = 11.5.sp,
+                                    color = textSecondary,
+                                    lineHeight = 15.sp
+                                )
+                            }
+                            Switch(
+                                checked = chatBackup.syncMaskedDriveEmailHint,
+                                onCheckedChange = callbacks.onToggleSyncMaskedDriveEmail,
+                                enabled = !isBusy,
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = Color.White,
+                                    checkedTrackColor = primaryTeal
+                                )
+                            )
+                        }
                     }
 
                     BackupStorageTarget.LOCAL_FILE -> {
@@ -270,7 +317,7 @@ fun ChatBackupSettingsContent(
                             }
                             Button(
                                 onClick = callbacks.onSaveWebDavConfig,
-                                enabled = !isBusy,
+                                enabled = !isBusy && !chatBackup.isProbingWebDav,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .heightIn(min = 42.dp),
@@ -281,7 +328,23 @@ fun ChatBackupSettingsContent(
                                 ),
                                 elevation = null
                             ) {
-                                Text("Save Server Settings", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                                Text(
+                                    text = if (chatBackup.isProbingWebDav) {
+                                        "Verifying Server..."
+                                    } else {
+                                        "Save Server Settings"
+                                    },
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 13.sp
+                                )
+                            }
+                            uiState.chatBackupError?.let { err ->
+                                SettingsCalloutBanner(
+                                    message = err,
+                                    containerColor = crimsonBg,
+                                    borderColor = Color(0xFFFECACA),
+                                    textColor = crimson
+                                )
                             }
                         }
                     }
@@ -398,34 +461,44 @@ fun ChatBackupSettingsContent(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            OutlinedTextField(
-                                value = chatBackup.localFromDateText,
-                                onValueChange = callbacks.onLocalFromDateChanged,
+                            DatePickerFieldTile(
                                 modifier = Modifier.weight(1f),
-                                label = { Text("From (YYYY-MM-DD)") },
-                                singleLine = true,
-                                shape = RoundedCornerShape(10.dp)
+                                label = "From",
+                                value = chatBackup.localFromDateText.ifBlank { "Pick start date" },
+                                enabled = !isBusy,
+                                hasError = chatBackup.dateRangeError != null,
+                                onClick = { activeDatePickerField = BackupDatePickerField.LOCAL_FROM }
                             )
-                            OutlinedTextField(
-                                value = chatBackup.localToDateText,
-                                onValueChange = callbacks.onLocalToDateChanged,
+                            DatePickerFieldTile(
                                 modifier = Modifier.weight(1f),
-                                label = { Text("To (YYYY-MM-DD)") },
-                                placeholder = { Text("Today") },
-                                singleLine = true,
-                                shape = RoundedCornerShape(10.dp)
+                                label = "To",
+                                value = chatBackup.localToDateText.ifBlank { "Today" },
+                                enabled = !isBusy,
+                                hasError = chatBackup.dateRangeError != null,
+                                showClear = chatBackup.localToDateText.isNotBlank(),
+                                onClear = { callbacks.onLocalToDateChanged("") },
+                                onClick = { activeDatePickerField = BackupDatePickerField.LOCAL_TO }
                             )
                         }
                     } else {
-                        OutlinedTextField(
-                            value = chatBackup.sinceDateText,
-                            onValueChange = callbacks.onSinceDateChanged,
+                        DatePickerFieldTile(
                             modifier = Modifier.fillMaxWidth(),
-                            label = { Text("Include messages since (YYYY-MM-DD)") },
-                            singleLine = true,
-                            shape = RoundedCornerShape(10.dp)
+                            label = "Include messages since",
+                            value = chatBackup.sinceDateText.ifBlank { "Pick start date" },
+                            enabled = !isBusy,
+                            hasError = chatBackup.dateRangeError != null,
+                            onClick = { activeDatePickerField = BackupDatePickerField.SINCE_CLOUD }
                         )
                     }
+                }
+
+                chatBackup.dateRangeError?.let { err ->
+                    SettingsCalloutBanner(
+                        message = err,
+                        containerColor = crimsonBg,
+                        borderColor = Color(0xFFFECACA),
+                        textColor = crimson
+                    )
                 }
 
                 Text(
@@ -474,6 +547,116 @@ fun ChatBackupSettingsContent(
                         onClick = callbacks.onOpenDeleteConfirm
                     )
                 }
+            }
+        }
+    }
+
+    activeDatePickerField?.let { pickerField ->
+        val currentRawDate = when (pickerField) {
+            BackupDatePickerField.SINCE_CLOUD -> chatBackup.sinceDateText
+            BackupDatePickerField.LOCAL_FROM -> chatBackup.localFromDateText
+            BackupDatePickerField.LOCAL_TO -> chatBackup.localToDateText
+        }
+        val datePickerState = rememberDatePickerState(
+            initialSelectedDateMillis = BackupStoragePreferences.isoDateToUtcPickerMillis(currentRawDate)
+        )
+        DatePickerDialog(
+            onDismissRequest = { activeDatePickerField = null },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        datePickerState.selectedDateMillis?.let { pickedMs ->
+                            val pickedIso = BackupStoragePreferences.utcPickerMillisToIsoDate(pickedMs)
+                            when (pickerField) {
+                                BackupDatePickerField.SINCE_CLOUD -> callbacks.onSinceDateChanged(pickedIso)
+                                BackupDatePickerField.LOCAL_FROM -> callbacks.onLocalFromDateChanged(pickedIso)
+                                BackupDatePickerField.LOCAL_TO -> callbacks.onLocalToDateChanged(pickedIso)
+                            }
+                        }
+                        activeDatePickerField = null
+                    }
+                ) {
+                    Text("Select", fontWeight = FontWeight.Bold, color = primaryTeal)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { activeDatePickerField = null }) {
+                    Text("Cancel", color = textSecondary)
+                }
+            }
+        ) {
+            DatePicker(state = datePickerState)
+        }
+    }
+}
+
+private enum class BackupDatePickerField {
+    SINCE_CLOUD,
+    LOCAL_FROM,
+    LOCAL_TO
+}
+
+@Composable
+private fun DatePickerFieldTile(
+    modifier: Modifier = Modifier,
+    label: String,
+    value: String,
+    enabled: Boolean,
+    hasError: Boolean = false,
+    showClear: Boolean = false,
+    onClear: (() -> Unit)? = null,
+    onClick: () -> Unit
+) {
+    val primaryTeal = Color(0xFF1E758C)
+    val crimson = Color(0xFFDC2626)
+    Surface(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(enabled = enabled, onClick = onClick),
+        shape = RoundedCornerShape(10.dp),
+        color = Color(0xFFF6F8FA),
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (hasError) crimson.copy(alpha = 0.7f) else Color(0xFFE2E8F0)
+        )
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Default.CalendarToday,
+                contentDescription = null,
+                tint = if (hasError) crimson else primaryTeal,
+                modifier = Modifier.size(16.dp)
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = label,
+                    fontSize = 11.sp,
+                    color = Color(0xFF64748B)
+                )
+                Text(
+                    text = value,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color(0xFF0F172A),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            if (showClear && onClear != null) {
+                Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = "Clear date",
+                    tint = Color(0xFF64748B),
+                    modifier = Modifier
+                        .size(16.dp)
+                        .clickable(enabled = enabled, onClick = onClear)
+                )
             }
         }
     }

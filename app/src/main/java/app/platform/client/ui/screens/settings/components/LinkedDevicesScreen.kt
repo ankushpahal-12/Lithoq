@@ -229,7 +229,7 @@ fun LinkedDevicesScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { viewModel.openCompanionLinkSheet() }
+                            .clickable { viewModel.openCompanionLinkSheet(context) }
                             .padding(horizontal = metrics.screenPaddingH, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -973,6 +973,13 @@ private fun DeviceDetailsSheetContent(
                 },
                 valueColor = if (session.dpopBound) emeraldActive else textPrimary
             )
+            if (!session.riskAlertReason.isNullOrBlank()) {
+                DetailRow(
+                    label = "Security Alert",
+                    value = session.riskAlertReason,
+                    valueColor = Color(0xFFF59E0B)
+                )
+            }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()

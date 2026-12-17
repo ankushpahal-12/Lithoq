@@ -110,7 +110,11 @@ object TamperDetector {
 
         val memoryTampered = kernel.isMemoryTampered
         if (memoryTampered) {
-            violations.add("Suspicious anonymous/tmp executable memory mapping detected")
+            val detail = kernel.anonymousRwxHits.takeIf { it.isNotEmpty() }
+                ?.joinToString(",")
+                ?.let { " ($it)" }
+                .orEmpty()
+            violations.add("Suspicious anonymous/tmp executable memory mapping detected$detail")
         }
 
         val fridaDetected = kernel.isHookOrFridaDetected || checkFridaDbusPorts()

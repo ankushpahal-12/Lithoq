@@ -9,6 +9,7 @@ import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.SystemClock
 import android.provider.Settings
 import android.telephony.SubscriptionInfo
 import android.telephony.SubscriptionManager
@@ -162,10 +163,15 @@ object SimBindingManager {
     private const val KEY_STARTUP_PERMISSION_PROMPTED = "startup_sim_perm_prompted"
     private const val SNAPSHOT_CACHE_TTL_MS = 2500L
     private const val NOT_READY_GRACE_MS = 2200L
+    private const val BOOT_SETTLE_GRACE_MS = 4000L
+    private const val RECENT_BOOT_WINDOW_MS = 120_000L
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob() + GlobalFaultHandler.coroutineExceptionHandler)
     private val isMonitoring = AtomicBoolean(false)
     private val cacheLock = Any()
+
+    @Volatile
+    private var bootSettleCompletedAfterAbsent = false
 
     @Volatile
     private var cachedSnapshot: LiveSimSnapshot? = null
@@ -196,6 +202,9 @@ object SimBindingManager {
 
     private val _hardLockState = MutableStateFlow<SimHardLockState?>(null)
     val hardLockState: StateFlow<SimHardLockState?> = _hardLockState.asStateFlow()
+
+    private val _awaitingBootSimSettle = MutableStateFlow(false)
+    val awaitingBootSimSettle: StateFlow<Boolean> = _awaitingBootSimSettle.asStateFlow()
 
     private val _numberChangeGateActive = MutableStateFlow(false)
     val numberChangeGateActive: StateFlow<Boolean> = _numberChangeGateActive.asStateFlow()
@@ -417,6 +426,9 @@ object SimBindingManager {
         val anySlotNotReady = rawSimState == TelephonyManager.SIM_STATE_NOT_READY || (0 until slotCountHint).any { slot ->
             runCatching { tm?.getSimState(slot) == TelephonyManager.SIM_STATE_NOT_READY }.getOrDefault(false)
         }
+        val anySlotUnknown = rawSimState == TelephonyManager.SIM_STATE_UNKNOWN || (0 until slotCountHint).any { slot ->
+            runCatching { tm?.getSimState(slot) == TelephonyManager.SIM_STATE_UNKNOWN }.getOrDefault(false)
+        }
 
         val tmOperator = runCatching { tm?.simOperator?.filter { it.isDigit() } }
             .getOrNull()?.takeIf { it.length in 4..10 }
@@ -427,8 +439,13 @@ object SimBindingManager {
         val tmCarrierId = runCatching { tm?.simCarrierId ?: -1 }.getOrDefault(-1)
 
         if (!phoneStateGranted) {
-            val simAbsent = anySlotAbsent || (!isAirplaneMode && rawSimState != TelephonyManager.SIM_STATE_READY && tmOperator.isNullOrBlank())
-            val stateLabel = if (simAbsent) "ABSENT" else "PERMISSION_DENIED"
+            val simInitializing = !anySlotAbsent && (anySlotNotReady || anySlotUnknown)
+            val simAbsent = anySlotAbsent || (!isAirplaneMode && !simInitializing && rawSimState != TelephonyManager.SIM_STATE_READY && tmOperator.isNullOrBlank())
+            val stateLabel = when {
+                simAbsent -> "ABSENT"
+                simInitializing -> "NOT_READY"
+                else -> "PERMISSION_DENIED"
+            }
             return LiveSimSnapshot(
                 permissionGranted = false,
                 phoneNumbersGranted = phoneNumbersGranted,
@@ -579,11 +596,11 @@ object SimBindingManager {
         val stateLabel = when {
             hasCarrierFallback -> "READY"
             anySlotAbsent -> "ABSENT"
-            isAirplaneMode && anySlotNotReady -> "NOT_READY"
+            anySlotNotReady || anySlotUnknown -> "NOT_READY"
             rawSimState == TelephonyManager.SIM_STATE_PIN_REQUIRED ||
                 rawSimState == TelephonyManager.SIM_STATE_PUK_REQUIRED ||
                 rawSimState == TelephonyManager.SIM_STATE_NETWORK_LOCKED -> "LOCKED"
-            else -> "ABSENT"
+            else -> "NOT_READY"
         }
 
         return LiveSimSnapshot(
@@ -686,10 +703,58 @@ object SimBindingManager {
         val accountId = sessionManager.getAccountId()?.trim().orEmpty()
         val token = sessionManager.getAccessToken()
         if (!sessionManager.isLoggedIn() || accountId.isEmpty() || token.isNullOrBlank() || isDemoSession(accountId, token)) {
+            _awaitingBootSimSettle.value = false
             return false
         }
         val snap = getSnapshot(appCtx, forceRefresh = false)
-        return evaluateHardLockForAccount(appCtx, accountId, snap) != null
+        return evaluateHardLockForAccount(appCtx, accountId, snap, scheduleSettleIfNeeded = true) != null
+    }
+
+    /**
+     * Blocks outbound messaging/network traffic in SimSwapGuardInterceptor and MessageWebSocketClient
+     * right after reboot while TelephonyManager is still settling from UNKNOWN / NOT_READY to READY,
+     * without prematurely wiping a valid persistent login.
+     */
+    fun isAwaitingSimReadiness(context: Context): Boolean {
+        val appCtx = context.applicationContext
+        val sessionManager = SessionManager.getInstance(appCtx)
+        val accountId = sessionManager.getAccountId()?.trim().orEmpty()
+        val token = sessionManager.getAccessToken()
+        if (!sessionManager.isLoggedIn() || accountId.isEmpty() || token.isNullOrBlank() || isDemoSession(accountId, token)) {
+            return false
+        }
+        if (isNumberChangeWindowActive() && accountId == numberChangeWindowAccountId) {
+            return false
+        }
+        if (_awaitingBootSimSettle.value) {
+            return true
+        }
+        val pinned = getLocalPinnedHash(appCtx, accountId)
+        val serverHashPrefix = openPrefs(appCtx)?.getString(KEY_SERVER_HASH_PREFIX + accountId, null)
+            ?.takeIf { it.isNotBlank() }
+        if (pinned == null && serverHashPrefix == null) {
+            return false
+        }
+        val snap = getSnapshot(appCtx, forceRefresh = false)
+        return snap.simState == "NOT_READY" || snap.simState == "UNKNOWN"
+    }
+
+    internal fun shouldDeferAbsentLogoutDuringBootSettle(
+        simState: String,
+        simPresent: Boolean,
+        isPinnedSwapMismatch: Boolean,
+        bootSettleAlreadyConfirmed: Boolean,
+        elapsedSinceBootMs: Long
+    ): Boolean {
+        if (isPinnedSwapMismatch) return false
+        if (simState == "NOT_READY" || simState == "UNKNOWN") return true
+        if ((simState == "ABSENT" || !simPresent) &&
+            !bootSettleAlreadyConfirmed &&
+            elapsedSinceBootMs in 0L..RECENT_BOOT_WINDOW_MS
+        ) {
+            return true
+        }
+        return false
     }
 
     fun pinCurrentSimLocally(
@@ -860,6 +925,8 @@ object SimBindingManager {
 
     fun clearSessionState(context: Context, accountId: String?) {
         pendingNotReadyCheckJob?.cancel()
+        bootSettleCompletedAfterAbsent = false
+        _awaitingBootSimSettle.value = false
         endNumberChangeWindow()
         _hardLockState.value = null
         val cleanId = accountId?.trim().orEmpty()
@@ -896,11 +963,18 @@ object SimBindingManager {
             return null
         }
         val snap = getSnapshot(appCtx, forceRefresh = true)
+        if (snap.simState == "NOT_READY" || snap.simState == "UNKNOWN") {
+            _awaitingBootSimSettle.value = true
+            scheduleNotReadyStabilizationCheck(appCtx, accountId, "RECHECK_NOW", syncWithServer = true, delayMs = BOOT_SETTLE_GRACE_MS)
+            return _hardLockState.value
+        }
         val wasLocked = _hardLockState.value != null
-        val evaluated = evaluateHardLockForAccount(appCtx, accountId, snap)
+        val evaluated = evaluateHardLockForAccount(appCtx, accountId, snap, scheduleSettleIfNeeded = true)
         applyHardLockTransition(appCtx, wasLocked, evaluated, source = "MANUAL_RECHECK")
-        scope.launch {
-            syncRuntimeWithServer(appCtx, accountId, getSnapshot(appCtx, forceRefresh = false))
+        if (evaluated == null && !_awaitingBootSimSettle.value) {
+            scope.launch {
+                syncRuntimeWithServer(appCtx, accountId, getSnapshot(appCtx, forceRefresh = false))
+            }
         }
         return _hardLockState.value
     }
@@ -911,21 +985,35 @@ object SimBindingManager {
         val token = sessionManager.getAccessToken()
         if (!sessionManager.isLoggedIn() || accountId.isEmpty() || token.isNullOrBlank() || isDemoSession(accountId, token)) {
             getSnapshot(context, forceRefresh = true)
+            _awaitingBootSimSettle.value = false
             _hardLockState.value = null
             return
         }
 
         scope.launch {
             val snap = getSnapshot(context, forceRefresh = true)
-            if (snap.simState == "NOT_READY") {
-                scheduleNotReadyStabilizationCheck(context, accountId, source, syncWithServer)
+            if (snap.simState == "NOT_READY" || snap.simState == "UNKNOWN") {
+                _awaitingBootSimSettle.value = true
+                scheduleNotReadyStabilizationCheck(context, accountId, source, syncWithServer, delayMs = BOOT_SETTLE_GRACE_MS)
+                return@launch
+            }
+
+            val wasAwaiting = _awaitingBootSimSettle.value
+            val wasLocked = _hardLockState.value != null
+            val evaluated = evaluateHardLockForAccount(context, accountId, snap, scheduleSettleIfNeeded = true)
+            if (_awaitingBootSimSettle.value && evaluated == null) {
                 return@launch
             }
             pendingNotReadyCheckJob?.cancel()
-
-            val wasLocked = _hardLockState.value != null
-            val evaluated = evaluateHardLockForAccount(context, accountId, snap)
+            _awaitingBootSimSettle.value = false
             applyHardLockTransition(context, wasLocked, evaluated, source = source)
+
+            if (evaluated == null && wasAwaiting) {
+                try {
+                    MessageWebSocketClient.getInstance(context).connect()
+                    PushNotificationCoordinator.initializeAndSync(context)
+                } catch (_: Throwable) {}
+            }
 
             if (syncWithServer && evaluated == null && !isNumberChangeWindowActive() && NetworkModule.isOnline(context)) {
                 syncRuntimeWithServer(context, accountId, snap)
@@ -937,17 +1025,27 @@ object SimBindingManager {
         context: Context,
         accountId: String,
         source: String,
-        syncWithServer: Boolean
+        syncWithServer: Boolean,
+        delayMs: Long = NOT_READY_GRACE_MS
     ) {
         pendingNotReadyCheckJob?.cancel()
         pendingNotReadyCheckJob = scope.launch {
-            delay(NOT_READY_GRACE_MS)
+            delay(delayMs)
             invalidateCache()
+            bootSettleCompletedAfterAbsent = true
             val settled = getSnapshot(context, forceRefresh = true)
+            val stillSettling = settled.simState == "NOT_READY" || settled.simState == "UNKNOWN"
+            _awaitingBootSimSettle.value = stillSettling
             val wasLocked = _hardLockState.value != null
-            val evaluated = evaluateHardLockForAccount(context, accountId, settled)
+            val evaluated = evaluateHardLockForAccount(context, accountId, settled, scheduleSettleIfNeeded = false)
             applyHardLockTransition(context, wasLocked, evaluated, source = "${source}_SETTLED")
-            if (syncWithServer && evaluated == null && !isNumberChangeWindowActive() && NetworkModule.isOnline(context)) {
+            if (evaluated == null && !stillSettling) {
+                try {
+                    MessageWebSocketClient.getInstance(context).connect()
+                    PushNotificationCoordinator.initializeAndSync(context)
+                } catch (_: Throwable) {}
+            }
+            if (syncWithServer && evaluated == null && !stillSettling && !isNumberChangeWindowActive() && NetworkModule.isOnline(context)) {
                 syncRuntimeWithServer(context, accountId, settled)
             }
         }
@@ -966,7 +1064,8 @@ object SimBindingManager {
     private fun evaluateHardLockForAccount(
         context: Context,
         accountId: String,
-        snap: LiveSimSnapshot
+        snap: LiveSimSnapshot,
+        scheduleSettleIfNeeded: Boolean = false
     ): SimHardLockState? {
         if (isNumberChangeWindowActive() && accountId == numberChangeWindowAccountId) {
             return null
@@ -984,7 +1083,27 @@ object SimBindingManager {
         val boundPrefix = pinned?.let { if (it.length > 12) it.substring(0, 12) else it } ?: serverHashPrefix
 
         if (!snap.permissionGranted) {
+            if (snap.simState == "NOT_READY" || snap.simState == "UNKNOWN") {
+                if (scheduleSettleIfNeeded) {
+                    _awaitingBootSimSettle.value = true
+                    scheduleNotReadyStabilizationCheck(context, accountId, "BOOT_PERM", syncWithServer = true, delayMs = BOOT_SETTLE_GRACE_MS)
+                }
+                return null
+            }
             if (snap.simState == "ABSENT") {
+                val elapsedBoot = runCatching { SystemClock.elapsedRealtime() }.getOrDefault(Long.MAX_VALUE)
+                if (scheduleSettleIfNeeded && shouldDeferAbsentLogoutDuringBootSettle(
+                        simState = snap.simState,
+                        simPresent = snap.simPresent,
+                        isPinnedSwapMismatch = false,
+                        bootSettleAlreadyConfirmed = bootSettleCompletedAfterAbsent,
+                        elapsedSinceBootMs = elapsedBoot
+                    )
+                ) {
+                    _awaitingBootSimSettle.value = true
+                    scheduleNotReadyStabilizationCheck(context, accountId, "BOOT_ABSENT", syncWithServer = true, delayMs = BOOT_SETTLE_GRACE_MS)
+                    return null
+                }
                 return SimHardLockState(
                     reason = SimHardLockReason.SIM_EJECTED,
                     title = "SIM Ejected — Signed Out",
@@ -1004,11 +1123,28 @@ object SimBindingManager {
             )
         }
 
-        if (snap.simState == "NOT_READY") {
+        if (snap.simState == "NOT_READY" || snap.simState == "UNKNOWN") {
+            if (scheduleSettleIfNeeded) {
+                _awaitingBootSimSettle.value = true
+                scheduleNotReadyStabilizationCheck(context, accountId, "BOOT_RADIO", syncWithServer = true, delayMs = BOOT_SETTLE_GRACE_MS)
+            }
             return null
         }
 
         if (snap.simState == "ABSENT" || (!snap.simPresent)) {
+            val elapsedBoot = runCatching { SystemClock.elapsedRealtime() }.getOrDefault(Long.MAX_VALUE)
+            if (scheduleSettleIfNeeded && shouldDeferAbsentLogoutDuringBootSettle(
+                    simState = snap.simState,
+                    simPresent = snap.simPresent,
+                    isPinnedSwapMismatch = false,
+                    bootSettleAlreadyConfirmed = bootSettleCompletedAfterAbsent,
+                    elapsedSinceBootMs = elapsedBoot
+                )
+            ) {
+                _awaitingBootSimSettle.value = true
+                scheduleNotReadyStabilizationCheck(context, accountId, "BOOT_ABSENT", syncWithServer = true, delayMs = BOOT_SETTLE_GRACE_MS)
+                return null
+            }
             return SimHardLockState(
                 reason = SimHardLockReason.SIM_EJECTED,
                 title = "SIM Ejected — Signed Out",
@@ -1018,6 +1154,7 @@ object SimBindingManager {
                 boundHashPrefix = boundPrefix
             )
         }
+        _awaitingBootSimSettle.value = false
 
         // Check registered MSISDN mismatch without false-triggering when bound Slot 1 has blank EF_MSISDN on Dual-SIM devices
         if (pinnedMsisdn != null) {

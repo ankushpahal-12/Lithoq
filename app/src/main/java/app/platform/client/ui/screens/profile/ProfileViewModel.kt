@@ -6,6 +6,7 @@ import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.platform.client.core.crypto.AvatarSyncManager
+import app.platform.client.core.database.security.HardwareBiometricUnlocker
 import app.platform.client.core.network.api.FileTransferRateLimiter
 import app.platform.client.core.network.api.TransferDirection
 import app.platform.client.core.network.model.NetworkResult
@@ -213,7 +214,23 @@ class ProfileViewModel(
     // PIN-Verified Mobile Number Migration & Auto SIM-Bind Flow
     // -------------------------------------------------------------------------
 
-    fun openContactMigrationSheet() {
+    fun openContactMigrationSheet(context: Context? = null) {
+        if (context != null && !_uiState.value.isDemoMode) {
+            HardwareBiometricUnlocker.verifySensitiveAction(
+                context = context,
+                title = "Change Mobile Number",
+                subtitle = "Confirm your biometric or device screen lock before entering your 8-digit Sovereign PIN",
+                onVerified = { openContactMigrationSheetInternal() },
+                onDenied = { reason ->
+                    _uiState.update { it.copy(feedbackMessage = reason) }
+                }
+            )
+            return
+        }
+        openContactMigrationSheetInternal()
+    }
+
+    private fun openContactMigrationSheetInternal() {
         SimBindingManager.endNumberChangeWindow()
         _uiState.update {
             it.copy(

@@ -13,17 +13,21 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
@@ -53,6 +57,9 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -60,6 +67,11 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import app.platform.client.core.database.dao.GroupPolicyRecord
+import app.platform.client.core.database.remainders.ReminderRuleCalculator
+import app.platform.client.core.database.remainders.ReminderScheduleSpec
+import app.platform.client.core.database.remainders.ReminderSuggestion
+import app.platform.client.core.database.scheduled.ScheduledRuleSpec
+import app.platform.client.repository.SavedScheduledUiItem
 import app.platform.client.core.network.api.FileTransferFailureReason
 import app.platform.client.core.network.api.SovereignChunkCrypto
 import app.platform.client.core.notifications.BlockedGroupMessageMode
@@ -72,6 +84,12 @@ import app.platform.client.ui.screens.chat.components.group.ContactListScreen
 import app.platform.client.ui.screens.chat.components.group.GroupInfoModal
 import app.platform.client.ui.screens.chat.components.group.GroupMemberItem
 import app.platform.client.ui.screens.chat.components.group.GroupRole
+import app.platform.client.ui.screens.chat.remainders.SavedRemindersScreen
+import app.platform.client.ui.screens.chat.remainders.SetReminderBottomSheet
+import app.platform.client.ui.screens.chat.remainders.SetReminderSheetTarget
+import app.platform.client.ui.screens.chat.scheduled.SavedScheduledMessagesScreen
+import app.platform.client.ui.screens.chat.scheduled.ScheduleMessageBottomSheet
+import app.platform.client.ui.screens.chat.scheduled.ScheduleMessageSheetTarget
 import app.platform.client.ui.screens.chat.settings.MessageFunctions
 import app.platform.client.ui.screens.profile.PeerProfileNavTarget
 import app.platform.client.ui.screens.profile.UserProfileOverlay
@@ -383,11 +401,46 @@ fun ChatConversationScreen(
             onConfidentialChanged(uiState.peerId.ifBlank { chat.id }, enabled)
         },
         onOpenConfidentialInfo = { viewModel.setConfidentialInfoVisible(true) },
-        onDismissConfidentialInfo = { viewModel.setConfidentialInfoVisible(false) }
+        onDismissConfidentialInfo = { viewModel.setConfidentialInfoVisible(false) },
+        onDismissReminderSuggestion = { messageId -> viewModel.dismissReminderSuggestion(messageId) },
+        onOpenReminderSheet = { msg, suggestion -> viewModel.openReminderForMessage(context, msg, suggestion) },
+        onDismissReminderSheet = { viewModel.dismissReminderSheet() },
+        onSaveReminder = { target, spec -> viewModel.saveReminder(context, target, spec) },
+        onDeleteReminder = { target -> viewModel.removeReminderFromSheet(context, target) },
+        onOpenSavedReminders = { viewModel.openSavedReminders() },
+        onCloseSavedReminders = { viewModel.closeSavedReminders() },
+        onRefreshReminders = { viewModel.refreshActiveReminders(context) },
+        onDeleteDemoReminder = { msgId -> viewModel.deleteDemoReminder(context, msgId) },
+        onOpenScheduleComposer = { viewModel.openScheduleForComposer(context) },
+        onDismissScheduleSheet = { viewModel.dismissScheduleSheet() },
+        onSaveScheduledMessage = { target, spec -> viewModel.saveScheduledMessage(context, target, spec) },
+        onDeleteScheduledMessage = { target -> viewModel.removeScheduleFromSheet(context, target) },
+        onOpenSavedScheduledMessages = { viewModel.openSavedScheduledMessages() },
+        onCloseSavedScheduledMessages = { viewModel.closeSavedScheduledMessages() },
+        onRefreshScheduledSummary = { viewModel.refreshActiveScheduledSummary(context) },
+        onSaveDemoSchedule = { existingItem, spec ->
+            viewModel.saveDemoScheduledMessage(
+                context = context,
+                target = ScheduleMessageSheetTarget(
+                    conversationId = existingItem.conversationId,
+                    peerAccountId = existingItem.peerAccountId,
+                    peerName = existingItem.conversationTitle,
+                    isGroup = existingItem.isGroup,
+                    isConfidential = existingItem.isConfidential,
+                    initialDraftText = spec.content,
+                    existingSchedule = existingItem
+                ),
+                spec = spec
+            )
+        },
+        onPauseDemoSchedule = { scheduleId -> viewModel.pauseDemoSchedule(context, scheduleId) },
+        onResumeDemoSchedule = { scheduleId -> viewModel.resumeDemoSchedule(context, scheduleId) },
+        onSkipDemoSchedule = { scheduleId -> viewModel.skipDemoSchedule(context, scheduleId) },
+        onDeleteDemoSchedule = { scheduleId -> viewModel.deleteDemoSchedule(context, scheduleId) }
     )
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun ChatConversationContent(
     uiState: ChatUiState,
@@ -475,7 +528,28 @@ fun ChatConversationContent(
     onOpenPeerChatFromProfile: ((peerId: String, displayName: String, username: String) -> Unit)? = null,
     onToggleConfidentialMode: (Boolean) -> Unit = {},
     onOpenConfidentialInfo: () -> Unit = {},
-    onDismissConfidentialInfo: () -> Unit = {}
+    onDismissConfidentialInfo: () -> Unit = {},
+    onDismissReminderSuggestion: (String) -> Unit = {},
+    onOpenReminderSheet: (ChatMessage, ReminderSuggestion?) -> Unit = { _, _ -> },
+    onDismissReminderSheet: () -> Unit = {},
+    onSaveReminder: (SetReminderSheetTarget, ReminderScheduleSpec) -> Unit = { _, _ -> },
+    onDeleteReminder: (SetReminderSheetTarget) -> Unit = {},
+    onOpenSavedReminders: () -> Unit = {},
+    onCloseSavedReminders: () -> Unit = {},
+    onRefreshReminders: () -> Unit = {},
+    onDeleteDemoReminder: (String) -> Unit = {},
+    onOpenScheduleComposer: () -> Unit = {},
+    onDismissScheduleSheet: () -> Unit = {},
+    onSaveScheduledMessage: (ScheduleMessageSheetTarget, ScheduledRuleSpec) -> Unit = { _, _ -> },
+    onDeleteScheduledMessage: (ScheduleMessageSheetTarget) -> Unit = {},
+    onOpenSavedScheduledMessages: () -> Unit = {},
+    onCloseSavedScheduledMessages: () -> Unit = {},
+    onRefreshScheduledSummary: () -> Unit = {},
+    onSaveDemoSchedule: (SavedScheduledUiItem, ScheduledRuleSpec) -> Unit = { _, _ -> },
+    onPauseDemoSchedule: (String) -> Unit = {},
+    onResumeDemoSchedule: (String) -> Unit = {},
+    onSkipDemoSchedule: (String) -> Unit = {},
+    onDeleteDemoSchedule: (String) -> Unit = {}
 ) {
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
@@ -504,6 +578,18 @@ fun ChatConversationContent(
             myMember == null ||
                 myMember.role == GroupRole.OWNER ||
                 myMember.role == GroupRole.ADMIN
+        }
+    }
+    val canSendMessages = remember(uiState.isGroup, uiState.groupPolicies.sendMessagesRole, uiState.groupMembers) {
+        if (!uiState.isGroup) {
+            true
+        } else if (uiState.groupPolicies.sendMessagesRole == "ADMINS") {
+            uiState.groupMembers.any {
+                (it.id == "self" || it.role == GroupRole.OWNER) &&
+                    (it.role == GroupRole.OWNER || it.role == GroupRole.ADMIN)
+            }
+        } else {
+            true
         }
     }
     val viewerWatermarkLabel = remember(context) {
@@ -810,6 +896,10 @@ fun ChatConversationContent(
                                         }
                                     },
                                     onBlockToggleClick = { showOverflowBlockConfirm = true },
+                                    reminderCount = uiState.activeReminderMessageIds.size,
+                                    onRemindersClick = onOpenSavedReminders,
+                                    scheduledCount = uiState.activeScheduledCount,
+                                    onScheduledMessagesClick = onOpenSavedScheduledMessages,
                                     primaryTeal = primaryTeal,
                                     cardWhite = cardWhite,
                                     textPrimary = textPrimary,
@@ -867,6 +957,61 @@ fun ChatConversationContent(
                         borderLight = borderLight,
                         isBlockedSender = pinnedIsBlocked
                     )
+                }
+
+                AnimatedVisibility(
+                    visible = uiState.activeScheduledCount > 0 && !uiState.isSearchActive,
+                    enter = fadeIn(tween(180)) + expandVertically(tween(180)),
+                    exit = fadeOut(tween(140)) + shrinkVertically(tween(150))
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(onClick = onOpenSavedScheduledMessages),
+                            color = Color(0xFFF0F9FB)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.ScheduleSend,
+                                    contentDescription = null,
+                                    tint = primaryTeal,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                val countLabel = if (uiState.activeScheduledCount == 1) {
+                                    "1 scheduled message"
+                                } else {
+                                    "${uiState.activeScheduledCount} scheduled messages"
+                                }
+                                Text(
+                                    text = if (!uiState.nextScheduledSendLabel.isNullOrBlank()) {
+                                        "$countLabel · ${uiState.nextScheduledSendLabel}"
+                                    } else {
+                                        countLabel
+                                    },
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = primaryTeal,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Icon(
+                                    imageVector = Icons.Default.ChevronRight,
+                                    contentDescription = "Manage scheduled messages",
+                                    tint = primaryTeal,
+                                    modifier = Modifier.size(17.dp)
+                                )
+                            }
+                        }
+                        HorizontalDivider(thickness = 0.5.dp, color = Color(0xFFD3ECF2))
+                    }
                 }
             }
         },
@@ -940,16 +1085,6 @@ fun ChatConversationContent(
                             .padding(horizontal = 8.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.Bottom
                     ) {
-                        val canSendMessages = remember(uiState.isGroup, uiState.groupPolicies.sendMessagesRole, uiState.groupMembers) {
-                            if (!uiState.isGroup) {
-                                true
-                            } else if (uiState.groupPolicies.sendMessagesRole == "ADMINS") {
-                                uiState.groupMembers.any { (it.id == "self" || it.role == GroupRole.OWNER) && (it.role == GroupRole.OWNER || it.role == GroupRole.ADMIN) }
-                            } else {
-                                true
-                            }
-                        }
-
                         val isComposing = uiState.inputText.trim().isNotBlank()
                         val localContext = androidx.compose.ui.platform.LocalContext.current
 
@@ -1042,7 +1177,7 @@ fun ChatConversationContent(
                                         )
                                     }
 
-                                    // Camera button (visible when not typing)
+                                    // Camera button (when idle) or subtle 1-tap Schedule icon (while composing)
                                     if (!isComposing) {
                                         IconButton(
                                             onClick = onGalleryOptionClick,
@@ -1052,6 +1187,18 @@ fun ChatConversationContent(
                                                 imageVector = Icons.Default.CameraAlt,
                                                 contentDescription = "Camera",
                                                 tint = Color(0xFF8696A0),
+                                                modifier = Modifier.size(19.dp)
+                                            )
+                                        }
+                                    } else if (canSendMessages && !uiState.isBlocked) {
+                                        IconButton(
+                                            onClick = onOpenScheduleComposer,
+                                            modifier = Modifier.size(32.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Schedule,
+                                                contentDescription = "Schedule message",
+                                                tint = primaryTeal,
                                                 modifier = Modifier.size(19.dp)
                                             )
                                         }
@@ -1124,40 +1271,128 @@ fun ChatConversationContent(
                                 }
                         }
 
-                        Surface(
-                            onClick = {
-                                when {
-                                    isComposing -> onSendMessage()
-                                    uiState.isRecordingVoice && uiState.isRecordingLocked -> onSendVoiceRecording()
+                        val sendHaptics = LocalHapticFeedback.current
+                        var isSendSchedulePopoverOpen by remember(uiState.peerId) { mutableStateOf(false) }
+                        LaunchedEffect(isComposing, canSendMessages) {
+                            if (!isComposing || !canSendMessages) {
+                                isSendSchedulePopoverOpen = false
+                            }
+                        }
+
+                        Box(contentAlignment = Alignment.BottomEnd) {
+                            MaterialTheme(
+                                shapes = MaterialTheme.shapes.copy(extraSmall = RoundedCornerShape(16.dp))
+                            ) {
+                                DropdownMenu(
+                                    expanded = isSendSchedulePopoverOpen,
+                                    onDismissRequest = { isSendSchedulePopoverOpen = false },
+                                    offset = DpOffset(x = 0.dp, y = (-8).dp),
+                                    modifier = Modifier.background(cardWhite)
+                                ) {
+                                    DropdownMenuItem(
+                                        text = {
+                                            Column {
+                                                Text(
+                                                    text = "Schedule send",
+                                                    fontSize = 14.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = primaryTeal
+                                                )
+                                                Text(
+                                                    text = "Send once or repeat",
+                                                    fontSize = 11.5.sp,
+                                                    color = textSecondary
+                                                )
+                                            }
+                                        },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = Icons.Default.ScheduleSend,
+                                                contentDescription = null,
+                                                tint = primaryTeal,
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                        },
+                                        onClick = {
+                                            isSendSchedulePopoverOpen = false
+                                            onOpenScheduleComposer()
+                                        }
+                                    )
+                                    HorizontalDivider(thickness = 0.5.dp, color = borderLight)
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = "Send now",
+                                                fontSize = 14.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = textPrimary
+                                            )
+                                        },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = Icons.AutoMirrored.Filled.Send,
+                                                contentDescription = null,
+                                                tint = textPrimary,
+                                                modifier = Modifier.size(19.dp)
+                                            )
+                                        },
+                                        onClick = {
+                                            isSendSchedulePopoverOpen = false
+                                            onSendMessage()
+                                        }
+                                    )
                                 }
-                            },
-                            shape = CircleShape,
-                            color = if (uiState.isRecordingVoice && !uiState.isRecordingLocked) Color(0xFFDC2626) else primaryTeal,
-                            shadowElevation = 2.dp,
-                            modifier = micModifier
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                AnimatedContent(
-                                    targetState = showSendAction,
-                                    transitionSpec = {
-                                        (fadeIn(tween(160)) + scaleIn(tween(160))) togetherWith (fadeOut(tween(160)) + scaleOut(tween(160)))
-                                    },
-                                    label = "MicSendMorph"
-                                ) { sending ->
-                                    if (sending) {
-                                        Icon(
-                                            imageVector = Icons.AutoMirrored.Filled.Send,
-                                            contentDescription = "Send",
-                                            tint = Color.White,
-                                            modifier = Modifier.size(20.dp)
+                            }
+
+                            Surface(
+                                shape = CircleShape,
+                                color = if (uiState.isRecordingVoice && !uiState.isRecordingLocked) Color(0xFFDC2626) else primaryTeal,
+                                shadowElevation = 2.dp,
+                                modifier = micModifier
+                            ) {
+                                val buttonGestureModifier = when {
+                                    isComposing && canSendMessages -> Modifier
+                                        .fillMaxSize()
+                                        .clip(CircleShape)
+                                        .combinedClickable(
+                                            onClick = { onSendMessage() },
+                                            onLongClick = {
+                                                sendHaptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                isSendSchedulePopoverOpen = true
+                                            }
                                         )
-                                    } else {
-                                        Icon(
-                                            imageVector = Icons.Default.Mic,
-                                            contentDescription = "Voice Note",
-                                            tint = Color.White,
-                                            modifier = Modifier.size(22.dp)
-                                        )
+                                    uiState.isRecordingVoice && uiState.isRecordingLocked -> Modifier
+                                        .fillMaxSize()
+                                        .clip(CircleShape)
+                                        .clickable(onClick = onSendVoiceRecording)
+                                    else -> Modifier.fillMaxSize()
+                                }
+                                Box(
+                                    modifier = buttonGestureModifier,
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    AnimatedContent(
+                                        targetState = showSendAction,
+                                        transitionSpec = {
+                                            (fadeIn(tween(160)) + scaleIn(tween(160))) togetherWith (fadeOut(tween(160)) + scaleOut(tween(160)))
+                                        },
+                                        label = "MicSendMorph"
+                                    ) { sending ->
+                                        if (sending) {
+                                            Icon(
+                                                imageVector = Icons.AutoMirrored.Filled.Send,
+                                                contentDescription = "Send",
+                                                tint = Color.White,
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                        } else {
+                                            Icon(
+                                                imageVector = Icons.Default.Mic,
+                                                contentDescription = "Voice Note",
+                                                tint = Color.White,
+                                                modifier = Modifier.size(22.dp)
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -1395,6 +1630,7 @@ fun ChatConversationContent(
                             is TimelineRenderEntry.StandardMessage -> {
                                 val message = entry.message
                                 val isFocusedMatch = message.id == uiState.focusedMessageId
+                                val hasReminder = uiState.activeReminderMessageIds.contains(message.id)
                                 if (message.messageType == "SYSTEM") {
                                     SystemEventMessageBubble(
                                         message = message,
@@ -1402,92 +1638,182 @@ fun ChatConversationContent(
                                         textSecondary = textSecondary,
                                         borderLight = borderLight
                                     )
-                                } else if (message.isFromMe) {
-                                    SentMessageBubble(
-                                        message = message,
-                                        tealGradient = tealGradient,
-                                        downloadingTicketIds = uiState.downloadingTicketIds,
-                                        mediaTransfers = uiState.mediaTransfers,
-                                        playingMessageId = uiState.playingMessageId,
-                                        isAudioPlaying = uiState.isAudioPlaying,
-                                        audioPositionMs = uiState.audioPositionMs,
-                                        audioDurationMs = uiState.audioDurationMs,
-                                        audioPlaybackSpeed = uiState.audioPlaybackSpeed,
-                                        searchQuery = currentQuery,
-                                        isSearchFocused = isFocusedMatch,
-                                        onMediaClick = onMediaClick,
-                                        onCancelTransfer = onCancelTransfer,
-                                        onResumeTransfer = onResumeTransfer,
-                                        onTransferErrorClick = onTransferErrorClick,
-                                        onAudioToggleClick = onAudioToggleClick,
-                                        onAudioSeek = onAudioSeek,
-                                        onAudioSpeedClick = onAudioSpeedClick,
-                                        onLongPress = onMessageLongPress,
-                                        onLinkClick = { _, clickedUrl ->
-                                            pendingChatLinkUrl = clickedUrl
-                                        },
-                                        isBlockedReplyTarget = message.isReplyTargetBlocked,
-                                        isBlockedReplyPeeked = peekedReplyMessageIds[message.id] == true,
-                                        onToggleBlockedReplyPeek = {
-                                            if (peekedReplyMessageIds[message.id] == true) {
-                                                peekedReplyMessageIds.remove(message.id)
+                                } else {
+                                    Column(modifier = Modifier.fillMaxWidth()) {
+                                        if (message.isFromMe) {
+                                            SentMessageBubble(
+                                                message = message,
+                                                tealGradient = tealGradient,
+                                                downloadingTicketIds = uiState.downloadingTicketIds,
+                                                mediaTransfers = uiState.mediaTransfers,
+                                                playingMessageId = uiState.playingMessageId,
+                                                isAudioPlaying = uiState.isAudioPlaying,
+                                                audioPositionMs = uiState.audioPositionMs,
+                                                audioDurationMs = uiState.audioDurationMs,
+                                                audioPlaybackSpeed = uiState.audioPlaybackSpeed,
+                                                searchQuery = currentQuery,
+                                                isSearchFocused = isFocusedMatch,
+                                                onMediaClick = onMediaClick,
+                                                onCancelTransfer = onCancelTransfer,
+                                                onResumeTransfer = onResumeTransfer,
+                                                onTransferErrorClick = onTransferErrorClick,
+                                                onAudioToggleClick = onAudioToggleClick,
+                                                onAudioSeek = onAudioSeek,
+                                                onAudioSpeedClick = onAudioSpeedClick,
+                                                onLongPress = onMessageLongPress,
+                                                onLinkClick = { _, clickedUrl ->
+                                                    pendingChatLinkUrl = clickedUrl
+                                                },
+                                                isBlockedReplyTarget = message.isReplyTargetBlocked,
+                                                isBlockedReplyPeeked = peekedReplyMessageIds[message.id] == true,
+                                                onToggleBlockedReplyPeek = {
+                                                    if (peekedReplyMessageIds[message.id] == true) {
+                                                        peekedReplyMessageIds.remove(message.id)
+                                                    } else {
+                                                        peekedReplyMessageIds[message.id] = true
+                                                    }
+                                                },
+                                                hasReminder = hasReminder
+                                            )
+                                        } else {
+                                            ReceivedMessageBubble(
+                                                message = message,
+                                                cardWhite = cardWhite,
+                                                textPrimary = textPrimary,
+                                                textSecondary = textSecondary,
+                                                borderLight = borderLight,
+                                                isGroup = uiState.isGroup,
+                                                accentColor = primaryTeal,
+                                                downloadingTicketIds = uiState.downloadingTicketIds,
+                                                mediaTransfers = uiState.mediaTransfers,
+                                                playingMessageId = uiState.playingMessageId,
+                                                isAudioPlaying = uiState.isAudioPlaying,
+                                                audioPositionMs = uiState.audioPositionMs,
+                                                audioDurationMs = uiState.audioDurationMs,
+                                                audioPlaybackSpeed = uiState.audioPlaybackSpeed,
+                                                searchQuery = currentQuery,
+                                                isSearchFocused = isFocusedMatch,
+                                                onMediaClick = onMediaClick,
+                                                onCancelTransfer = onCancelTransfer,
+                                                onResumeTransfer = onResumeTransfer,
+                                                onTransferErrorClick = onTransferErrorClick,
+                                                onAudioToggleClick = onAudioToggleClick,
+                                                onAudioSeek = onAudioSeek,
+                                                onAudioSpeedClick = onAudioSpeedClick,
+                                                onLongPress = onMessageLongPress,
+                                                onSenderClick = if (uiState.isGroup) {
+                                                    { clickedMsg ->
+                                                        resolveGroupBubbleSenderTarget(
+                                                            message = clickedMsg,
+                                                            groupMembers = uiState.groupMembers,
+                                                            groupPeerId = uiState.peerId,
+                                                            blockedIdentifiers = uiState.blockedGroupIdentifiers
+                                                        )?.let { target ->
+                                                            memberProfileTarget = target
+                                                        }
+                                                    }
+                                                } else null,
+                                                onLinkClick = { _, clickedUrl ->
+                                                    pendingChatLinkUrl = clickedUrl
+                                                },
+                                                isBlockedSender = entry.isBlockedSender,
+                                                isBlockedReplyTarget = message.isReplyTargetBlocked,
+                                                isBlockedReplyPeeked = peekedReplyMessageIds[message.id] == true,
+                                                onToggleBlockedReplyPeek = {
+                                                    if (peekedReplyMessageIds[message.id] == true) {
+                                                        peekedReplyMessageIds.remove(message.id)
+                                                    } else {
+                                                        peekedReplyMessageIds[message.id] = true
+                                                    }
+                                                },
+                                                hasReminder = hasReminder
+                                            )
+                                        }
+
+                                        val reminderSuggestion = remember(
+                                            message.id,
+                                            message.text,
+                                            message.timestampMillis,
+                                            message.expiresAt,
+                                            message.messageType,
+                                            uiState.isConfidential,
+                                            message.isConfidential,
+                                            uiState.isBlocked,
+                                            hasReminder,
+                                            uiState.dismissedReminderSuggestionIds
+                                        ) {
+                                            val nowMs = System.currentTimeMillis()
+                                            val eligible = !uiState.isBlocked &&
+                                                !uiState.isConfidential &&
+                                                !message.isConfidential &&
+                                                !hasReminder &&
+                                                !uiState.dismissedReminderSuggestionIds.contains(message.id) &&
+                                                message.messageType == "TEXT" &&
+                                                (nowMs - message.timestampMillis) <= 48L * 3_600_000L
+                                            if (!eligible) {
+                                                null
                                             } else {
-                                                peekedReplyMessageIds[message.id] = true
+                                                ReminderRuleCalculator.suggestReminder(
+                                                    messageText = message.text,
+                                                    nowMs = nowMs,
+                                                    expiresAtMs = message.expiresAt,
+                                                    isConfidential = false,
+                                                    isViewOnce = false
+                                                )
                                             }
                                         }
-                                    )
-                                } else {
-                                    ReceivedMessageBubble(
-                                        message = message,
-                                        cardWhite = cardWhite,
-                                        textPrimary = textPrimary,
-                                        textSecondary = textSecondary,
-                                        borderLight = borderLight,
-                                        isGroup = uiState.isGroup,
-                                        accentColor = primaryTeal,
-                                        downloadingTicketIds = uiState.downloadingTicketIds,
-                                        mediaTransfers = uiState.mediaTransfers,
-                                        playingMessageId = uiState.playingMessageId,
-                                        isAudioPlaying = uiState.isAudioPlaying,
-                                        audioPositionMs = uiState.audioPositionMs,
-                                        audioDurationMs = uiState.audioDurationMs,
-                                        audioPlaybackSpeed = uiState.audioPlaybackSpeed,
-                                        searchQuery = currentQuery,
-                                        isSearchFocused = isFocusedMatch,
-                                        onMediaClick = onMediaClick,
-                                        onCancelTransfer = onCancelTransfer,
-                                        onResumeTransfer = onResumeTransfer,
-                                        onTransferErrorClick = onTransferErrorClick,
-                                        onAudioToggleClick = onAudioToggleClick,
-                                        onAudioSeek = onAudioSeek,
-                                        onAudioSpeedClick = onAudioSpeedClick,
-                                        onLongPress = onMessageLongPress,
-                                        onSenderClick = if (uiState.isGroup) {
-                                            { clickedMsg ->
-                                                resolveGroupBubbleSenderTarget(
-                                                    message = clickedMsg,
-                                                    groupMembers = uiState.groupMembers,
-                                                    groupPeerId = uiState.peerId,
-                                                    blockedIdentifiers = uiState.blockedGroupIdentifiers
-                                                )?.let { target ->
-                                                    memberProfileTarget = target
+
+                                        if (reminderSuggestion != null) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(top = 3.dp, bottom = 2.dp),
+                                                horizontalArrangement = if (message.isFromMe) Arrangement.End else Arrangement.Start
+                                            ) {
+                                                Surface(
+                                                    shape = RoundedCornerShape(999.dp),
+                                                    color = Color(0xFFE6F4F8),
+                                                    border = BorderStroke(0.6.dp, Color(0xFFBAE0EA))
+                                                ) {
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        modifier = Modifier.padding(start = 9.dp, end = 6.dp, top = 4.dp, bottom = 4.dp)
+                                                    ) {
+                                                        Row(
+                                                            verticalAlignment = Alignment.CenterVertically,
+                                                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                                            modifier = Modifier.clickable {
+                                                                onOpenReminderSheet(message, reminderSuggestion)
+                                                            }
+                                                        ) {
+                                                            Icon(
+                                                                imageVector = Icons.Default.Alarm,
+                                                                contentDescription = null,
+                                                                tint = primaryTeal,
+                                                                modifier = Modifier.size(13.dp)
+                                                            )
+                                                            Text(
+                                                                text = reminderSuggestion.chipLabel,
+                                                                fontSize = 11.5.sp,
+                                                                fontWeight = FontWeight.SemiBold,
+                                                                color = primaryTealDark
+                                                            )
+                                                        }
+                                                        Spacer(modifier = Modifier.width(6.dp))
+                                                        Icon(
+                                                            imageVector = Icons.Default.Close,
+                                                            contentDescription = "Dismiss suggestion",
+                                                            tint = textSecondary,
+                                                            modifier = Modifier
+                                                                .size(14.dp)
+                                                                .clip(CircleShape)
+                                                                .clickable { onDismissReminderSuggestion(message.id) }
+                                                        )
+                                                    }
                                                 }
                                             }
-                                        } else null,
-                                        onLinkClick = { _, clickedUrl ->
-                                            pendingChatLinkUrl = clickedUrl
-                                        },
-                                        isBlockedSender = entry.isBlockedSender,
-                                        isBlockedReplyTarget = message.isReplyTargetBlocked,
-                                        isBlockedReplyPeeked = peekedReplyMessageIds[message.id] == true,
-                                        onToggleBlockedReplyPeek = {
-                                            if (peekedReplyMessageIds[message.id] == true) {
-                                                peekedReplyMessageIds.remove(message.id)
-                                            } else {
-                                                peekedReplyMessageIds[message.id] = true
-                                            }
                                         }
-                                    )
+                                    }
                                 }
                             }
                         }
@@ -1684,6 +2010,9 @@ fun ChatConversationContent(
         isOpen = uiState.isMessageActionsOpen,
         message = uiState.selectedMessageForActions,
         isConfidentialChat = uiState.isConfidential,
+        hasReminder = uiState.selectedMessageForActions?.id?.let {
+            uiState.activeReminderMessageIds.contains(it)
+        } == true,
         onDismiss = onDismissMessageActions,
         onReply = onReplyMessage,
         onForward = onForwardMessage,
@@ -1692,10 +2021,85 @@ fun ChatConversationContent(
         onPinToggle = onTogglePin,
         onInfo = onOpenMessageInfo,
         onDeleteClick = { msg -> messagePendingDelete = msg },
+        onRemindClick = { msg -> onOpenReminderSheet(msg, null) },
         primaryTeal = primaryTeal,
         cardWhite = cardWhite,
         textPrimary = textPrimary,
         textSecondary = textSecondary
+    )
+
+    SetReminderBottomSheet(
+        target = uiState.reminderSheetTarget,
+        onDismiss = onDismissReminderSheet,
+        onSaveReminder = onSaveReminder,
+        onDeleteReminder = onDeleteReminder,
+        primaryTeal = primaryTeal,
+        cardWhite = cardWhite,
+        textPrimary = textPrimary,
+        textSecondary = textSecondary
+    )
+
+    val isDemoChatSession = remember(uiState.peerId, context) {
+        val sm = SessionManager.getInstance(context)
+        uiState.peerId.startsWith("demo_") ||
+            sm.getAccountId() == "TEST-8842-DEM9" ||
+            sm.getAccessToken()?.startsWith("test_") == true
+    }
+    SavedRemindersScreen(
+        isOpen = uiState.isSavedRemindersOpen,
+        conversationIdFilter = uiState.peerId,
+        overrideItems = if (isDemoChatSession) uiState.demoSavedReminderItems else null,
+        onOverrideEdit = if (isDemoChatSession) {
+            { item ->
+                uiState.messages.firstOrNull { it.id == item.messageId }?.let { msg ->
+                    onOpenReminderSheet(msg, null)
+                }
+            }
+        } else null,
+        onOverrideDelete = if (isDemoChatSession) {
+            { item -> onDeleteDemoReminder(item.messageId) }
+        } else null,
+        onClose = onCloseSavedReminders,
+        onJumpToMessage = { item ->
+            onCloseSavedReminders()
+            onJumpToMessageById(item.messageId)
+        },
+        onRemindersMutated = onRefreshReminders,
+        primaryTeal = primaryTeal,
+        textPrimary = textPrimary,
+        textSecondary = textSecondary,
+        borderLight = borderLight
+    )
+
+    ScheduleMessageBottomSheet(
+        target = uiState.scheduleSheetTarget,
+        onDismiss = onDismissScheduleSheet,
+        onSaveSchedule = onSaveScheduledMessage,
+        onDeleteSchedule = onDeleteScheduledMessage,
+        primaryTeal = primaryTeal,
+        cardWhite = cardWhite,
+        textPrimary = textPrimary,
+        textSecondary = textSecondary
+    )
+
+    SavedScheduledMessagesScreen(
+        isOpen = uiState.isSavedScheduledOpen,
+        conversationIdFilter = uiState.peerId,
+        overrideItems = if (isDemoChatSession) uiState.demoSavedScheduledItems else null,
+        onOverrideEdit = if (isDemoChatSession) onSaveDemoSchedule else null,
+        onOverridePause = if (isDemoChatSession) { item -> onPauseDemoSchedule(item.scheduleId) } else null,
+        onOverrideResume = if (isDemoChatSession) { item -> onResumeDemoSchedule(item.scheduleId) } else null,
+        onOverrideSkipNext = if (isDemoChatSession) { item -> onSkipDemoSchedule(item.scheduleId) } else null,
+        onOverrideDelete = if (isDemoChatSession) { item -> onDeleteDemoSchedule(item.scheduleId) } else null,
+        onCreateNew = if (canSendMessages && !uiState.isBlocked) {
+            { onOpenScheduleComposer() }
+        } else null,
+        onClose = onCloseSavedScheduledMessages,
+        onSchedulesMutated = onRefreshScheduledSummary,
+        primaryTeal = primaryTeal,
+        textPrimary = textPrimary,
+        textSecondary = textSecondary,
+        borderLight = borderLight
     )
 
     // Delete Message Confirmation Dialog

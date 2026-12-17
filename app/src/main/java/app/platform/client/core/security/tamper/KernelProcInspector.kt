@@ -220,7 +220,7 @@ object KernelProcInspector {
                     }
                 }
                 if (isSuspiciousExecutableMapping(line)) {
-                    anonRwxHits.add(line.trim().take(96))
+                    anonRwxHits.add(formatSuspiciousMappingLabel(line))
                 }
             }
         }
@@ -405,7 +405,7 @@ object KernelProcInspector {
         return ports
     }
 
-    private fun isSuspiciousExecutableMapping(mapLine: String): Boolean {
+    internal fun isSuspiciousExecutableMapping(mapLine: String): Boolean {
         val cols = mapLine.trim().split(Regex("\\s+"), limit = 6)
         if (cols.size < 2) return false
         val perms = cols[1]
@@ -415,18 +415,42 @@ object KernelProcInspector {
         val path = cols.getOrNull(5).orEmpty()
         val lowerPath = path.lowercase()
 
-        if (lowerPath.startsWith("/data/local/tmp/") || lowerPath.contains("memfd:")) {
-            return true
-        }
-        if (isWriteExec &&
-            !lowerPath.contains("jit-cache") &&
-            !lowerPath.contains("dalvik-jit") &&
-            !lowerPath.contains("v8") &&
-            !lowerPath.contains("webview")
+        if (lowerPath.startsWith("/data/local/tmp/") ||
+            lowerPath.startsWith("/dev/shm/") ||
+            lowerPath.startsWith("/sdcard/") ||
+            lowerPath.startsWith("/storage/emulated/")
         ) {
             return true
         }
+        // Android 10+ ART legitimately maps executable JIT code via /memfd:jit-cache and /memfd:jit-zygote-cache.
+        if (lowerPath.contains("memfd:") && !isAllowlistedRuntimeExecPath(lowerPath)) {
+            return true
+        }
+        if (isWriteExec && !isAllowlistedRuntimeExecPath(lowerPath)) {
+            return true
+        }
         return false
+    }
+
+    private fun isAllowlistedRuntimeExecPath(lowerPath: String): Boolean =
+        lowerPath.contains("jit-cache") ||
+            lowerPath.contains("jit-zygote-cache") ||
+            lowerPath.contains("dalvik-jit") ||
+            lowerPath.contains("[anon:dalvik-") ||
+            lowerPath.contains("v8") ||
+            lowerPath.contains("webview") ||
+            lowerPath.contains("chromium") ||
+            lowerPath.contains("libmonochrome") ||
+            lowerPath.contains("kgsl") ||
+            lowerPath.contains("/dev/mali") ||
+            lowerPath.contains("[anon:mali")
+
+    private fun formatSuspiciousMappingLabel(mapLine: String): String {
+        val cols = mapLine.trim().split(Regex("\\s+"), limit = 6)
+        val perms = cols.getOrNull(1).orEmpty().ifBlank { "?" }
+        val rawPath = cols.getOrNull(5)?.trim().orEmpty()
+        val label = if (rawPath.isBlank()) "<anonymous>" else rawPath.take(48)
+        return "$perms:$label"
     }
 
     private fun parseTracerPid(statusText: String?): Int {

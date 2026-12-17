@@ -31,7 +31,7 @@ class LithoqDatabase private constructor(
 
     companion object {
         const val DATABASE_NAME = "lithoq_sovereign_identity.db"
-        const val DATABASE_VERSION = 14
+        const val DATABASE_VERSION = 16
 
         @Volatile
         private var instance: LithoqDatabase? = null
@@ -381,6 +381,8 @@ class LithoqDatabase private constructor(
         applyCallLogsSchemaV11(db)
         applyCallWakeupTokensSchemaV12(db)
         applyConfidentialChatSchemaV13(db)
+        applyMessageRemindersSchemaV15(db)
+        applyScheduledMessagesSchemaV16(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -555,6 +557,71 @@ class LithoqDatabase private constructor(
         if (oldVersion < 14) {
             try { db.execSQL("ALTER TABLE peer_call_wakeup_tokens ADD COLUMN pq_call_push_key BLOB;") } catch (_: Exception) {}
         }
+        if (oldVersion < 15) {
+            applyMessageRemindersSchemaV15(db)
+        }
+        if (oldVersion < 16) {
+            applyScheduledMessagesSchemaV16(db)
+        }
+    }
+
+    private fun applyMessageRemindersSchemaV15(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS message_reminders (
+                reminder_id TEXT PRIMARY KEY NOT NULL,
+                message_id TEXT NOT NULL,
+                conversation_id TEXT NOT NULL,
+                repeat_type TEXT NOT NULL DEFAULT 'ONCE',
+                interval_hours INTEGER NOT NULL DEFAULT 1,
+                trigger_hour INTEGER NOT NULL DEFAULT 9,
+                trigger_minute INTEGER NOT NULL DEFAULT 0,
+                weekdays_mask INTEGER NOT NULL DEFAULT 0,
+                next_trigger_at_ms INTEGER NOT NULL,
+                expires_at_ms INTEGER NOT NULL DEFAULT 0,
+                is_confidential INTEGER NOT NULL DEFAULT 0,
+                is_enabled INTEGER NOT NULL DEFAULT 1,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
+            """.trimIndent()
+        )
+        db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS idx_message_reminders_msg_unique ON message_reminders (message_id);")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_message_reminders_due ON message_reminders (is_enabled, next_trigger_at_ms);")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_message_reminders_conv ON message_reminders (conversation_id);")
+    }
+
+    private fun applyScheduledMessagesSchemaV16(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS scheduled_messages (
+                schedule_id TEXT PRIMARY KEY NOT NULL,
+                conversation_id TEXT NOT NULL,
+                peer_account_id TEXT NOT NULL,
+                content TEXT NOT NULL,
+                repeat_type TEXT NOT NULL DEFAULT 'ONCE',
+                weekdays_mask INTEGER NOT NULL DEFAULT 0,
+                day_of_month INTEGER NOT NULL DEFAULT 1,
+                trigger_hour INTEGER NOT NULL DEFAULT 9,
+                trigger_minute INTEGER NOT NULL DEFAULT 0,
+                zone_id TEXT NOT NULL,
+                end_rule TEXT NOT NULL DEFAULT 'NEVER',
+                end_date_ms INTEGER NOT NULL DEFAULT 0,
+                max_count INTEGER NOT NULL DEFAULT 0,
+                sent_count INTEGER NOT NULL DEFAULT 0,
+                next_trigger_at_ms INTEGER NOT NULL,
+                last_sent_occurrence_ms INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'ACTIVE',
+                last_result TEXT NOT NULL DEFAULT 'Pending',
+                is_confidential INTEGER NOT NULL DEFAULT 0,
+                is_group INTEGER NOT NULL DEFAULT 0,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_scheduled_messages_due ON scheduled_messages (status, next_trigger_at_ms);")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_scheduled_messages_conv ON scheduled_messages (conversation_id, status, next_trigger_at_ms);")
     }
 
     private fun applyConfidentialChatSchemaV13(db: SQLiteDatabase) {

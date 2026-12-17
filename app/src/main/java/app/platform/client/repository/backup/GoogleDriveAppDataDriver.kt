@@ -48,7 +48,7 @@ class GoogleDriveAppDataDriver(
     )
 
     @Serializable
-    private data class DriveFileRecord(
+    internal data class DriveFileRecord(
         val id: String = "",
         val name: String = "",
         val size: String? = null,
@@ -159,17 +159,43 @@ class GoogleDriveAppDataDriver(
         }
 
         val candidates = listLithoqSnapshots(accessToken, accountId)
-        val matched = candidates.firstOrNull {
-            it.appProperties?.get("lithoqVersion")?.toLongOrNull() == expectedBackupVersion
-        } ?: candidates.firstOrNull()
-        ?: throw DriveBackupNotFoundForAccountException(
-            "No Lithoq backup found in this Google Drive account. Ensure you authorized the same Google account used during backup."
-        )
+        val matched = selectSnapshotForVersion(candidates, expectedBackupVersion)
+            ?: throw DriveBackupNotFoundForAccountException(
+                if (candidates.isNotEmpty() && expectedBackupVersion > 0L) {
+                    "This Google Drive account holds an older Lithoq snapshot but not backup v$expectedBackupVersion. Switch Google account to restore v$expectedBackupVersion."
+                } else {
+                    "No Lithoq backup found in this Google Drive account. Ensure you authorized the same Google account used during backup."
+                }
+            )
 
         fetchFileMedia(accessToken, matched.id, onProgress)
             ?: throw DriveBackupNotFoundForAccountException(
                 "Backup file disappeared from Google Drive appDataFolder; check Google account selection."
             )
+    }
+
+    internal fun selectSnapshotForVersion(
+        candidates: List<DriveFileRecord>,
+        expectedBackupVersion: Long
+    ): DriveFileRecord? {
+        if (expectedBackupVersion <= 0L) return candidates.firstOrNull()
+        return candidates.firstOrNull {
+            it.appProperties?.get("lithoqVersion")?.toLongOrNull() == expectedBackupVersion
+        }
+    }
+
+    /**
+     * Deletes a single snapshot by its Drive `fileId`. Used during Phase-2 commit
+     * rollback so only the uncommitted draft is removed and pre-existing healthy snapshots stay intact.
+     */
+    suspend fun deleteSnapshotById(
+        accessToken: String,
+        fileId: String
+    ): Boolean = withContext(Dispatchers.IO) {
+        val cleanToken = accessToken.trim()
+        val cleanId = fileId.trim()
+        if (cleanToken.isEmpty() || cleanId.isEmpty()) return@withContext false
+        deleteFileById(cleanToken, cleanId)
     }
 
     suspend fun deleteSnapshotsExcept(

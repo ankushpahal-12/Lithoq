@@ -53,6 +53,8 @@ import app.platform.client.ui.screens.chat.components.MainModals
 import app.platform.client.ui.screens.chat.components.MediaLinkScreen
 import app.platform.client.ui.screens.chat.components.MessageMuteNotificationsScreen
 import app.platform.client.ui.screens.chat.components.SovereignCircularAvatar
+import app.platform.client.ui.screens.chat.remainders.SavedRemindersScreen
+import app.platform.client.ui.screens.chat.scheduled.SavedScheduledMessagesScreen
 import app.platform.client.ui.screens.components.MainViewModel
 import app.platform.client.ui.screens.chat.components.group.ContactListScreen
 import app.platform.client.ui.screens.chat.components.group.GroupDetailsScreen
@@ -84,6 +86,8 @@ private enum class MainViewport(val depth: Int) {
 fun MainScreen(
     pendingOpenConversationId: String? = null,
     onConsumePendingConversationId: () -> Unit = {},
+    pendingFocusMessageId: String? = null,
+    onConsumePendingFocusMessageId: () -> Unit = {},
     onLogoutClick: () -> Unit = {},
     viewModel: MainViewModel = viewModel()
 ) {
@@ -142,9 +146,15 @@ fun MainScreen(
         }
     }
 
-    LaunchedEffect(pendingOpenConversationId) {
+    LaunchedEffect(pendingOpenConversationId, pendingFocusMessageId) {
         val targetId = pendingOpenConversationId?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
-        viewModel.openChatById(context, targetId)
+        val targetMsgId = pendingFocusMessageId?.takeIf { it.isNotBlank() }
+        if (targetMsgId != null) {
+            viewModel.openChatAtMessage(context, targetId, targetMsgId)
+            onConsumePendingFocusMessageId()
+        } else {
+            viewModel.openChatById(context, targetId)
+        }
         onConsumePendingConversationId()
     }
 
@@ -160,6 +170,8 @@ fun MainScreen(
     var selectedGroupMembers by remember { mutableStateOf<List<GroupMemberItem>>(emptyList()) }
     var isSettingsOpen by remember { mutableStateOf(false) }
     var isLinkedDevicesOpen by remember { mutableStateOf(false) }
+    var isGlobalRemindersOpen by remember { mutableStateOf(false) }
+    var isGlobalScheduledOpen by remember { mutableStateOf(false) }
     var blockedContactIdentifiers by remember { mutableStateOf<Set<String>>(emptySet()) }
 
     LaunchedEffect(isContactListOpen, uiState.chats) {
@@ -300,6 +312,12 @@ fun MainScreen(
                     onOpenBlockedUserChat = { peerId, name, username ->
                         isSettingsOpen = false
                         viewModel.openOrStartPeerChat(context, peerId, name, username)
+                    },
+                    onOpenSavedReminders = {
+                        isGlobalRemindersOpen = true
+                    },
+                    onOpenSavedScheduledMessages = {
+                        isGlobalScheduledOpen = true
                     }
                 )
             }
@@ -716,6 +734,28 @@ fun MainScreen(
         },
         onJumpToChatMessage = { convId, msgId, _, _ ->
             viewModel.openChatAtMessage(context, convId, msgId)
+        }
+    )
+
+    SavedRemindersScreen(
+        isOpen = isGlobalRemindersOpen,
+        conversationIdFilter = null,
+        onClose = { isGlobalRemindersOpen = false },
+        onJumpToMessage = { item ->
+            isGlobalRemindersOpen = false
+            isSettingsOpen = false
+            viewModel.openChatAtMessage(context, item.conversationId, item.messageId)
+        }
+    )
+
+    SavedScheduledMessagesScreen(
+        isOpen = isGlobalScheduledOpen,
+        conversationIdFilter = null,
+        onClose = { isGlobalScheduledOpen = false },
+        onOpenChat = { item ->
+            isGlobalScheduledOpen = false
+            isSettingsOpen = false
+            viewModel.openChatById(context, item.conversationId)
         }
     )
 

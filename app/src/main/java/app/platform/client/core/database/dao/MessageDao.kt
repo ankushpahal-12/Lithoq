@@ -1,6 +1,7 @@
 package app.platform.client.core.database.dao
 
 import android.content.ContentValues
+import app.platform.client.core.network.api.SovereignChunkCrypto
 import net.zetetic.database.sqlcipher.SQLiteDatabase
 
 data class MessageRecord(
@@ -93,7 +94,11 @@ class MessageDao(private val db: SQLiteDatabase) {
     }
 
     fun deleteMessage(messageId: String): Boolean {
-        return db.delete("messages", "message_id = ?", arrayOf(messageId)) > 0
+        val deleted = db.delete("messages", "message_id = ?", arrayOf(messageId)) > 0
+        if (deleted) {
+            runCatching { MessageReminderDao(db).deleteByMessageId(messageId) }
+        }
+        return deleted
     }
 
     fun setMessageStarred(messageId: String, isStarred: Boolean): Boolean {
@@ -296,7 +301,14 @@ class MessageDao(private val db: SQLiteDatabase) {
             put("is_pinned", 0)
             put("status", status)
         }
-        return db.update("messages", values, "message_id = ?", arrayOf(messageId)) > 0
+        val updated = db.update("messages", values, "message_id = ?", arrayOf(messageId)) > 0
+        if (updated && (messageType == "VIEW_ONCE_BURNED" ||
+                redactedContent.startsWith("[VIEW_ONCE_BURNED:") ||
+                redactedContent.startsWith("[MEDIA_VIEW_ONCE_BURNED:"))
+        ) {
+            runCatching { MessageReminderDao(db).deleteByMessageId(messageId) }
+        }
+        return updated
     }
 
     fun markAllIncomingAsRead(conversationId: String) {
@@ -349,14 +361,18 @@ class MessageDao(private val db: SQLiteDatabase) {
 
     fun deleteMessagesByConversation(conversationId: String) {
         db.delete("messages", "conversation_id = ?", arrayOf(conversationId))
+        runCatching { MessageReminderDao(db).deleteByConversationId(conversationId) }
     }
 
     fun deleteAllMessages() {
         db.delete("messages", null, null)
+        runCatching { MessageReminderDao(db).deleteAll() }
     }
 
     fun purgeExpiredMessages(nowMillis: Long = System.currentTimeMillis()): Int {
-        return db.delete("messages", "expires_at > 0 AND expires_at < ?", arrayOf(nowMillis.toString()))
+        val deleted = db.delete("messages", "expires_at > 0 AND expires_at < ?", arrayOf(nowMillis.toString()))
+        runCatching { MessageReminderDao(db).purgeExpiredAndOrphaned(nowMillis) }
+        return deleted
     }
 
     fun getMediaMessagesForConversation(conversationId: String): List<MessageRecord> {
@@ -539,14 +555,19 @@ class MessageDao(private val db: SQLiteDatabase) {
 
     fun getMessagesForBackupInRange(
         minTimestampMs: Long? = null,
-        maxTimestampMs: Long? = null
+        maxTimestampMs: Long? = null,
+        nowMs: Long = System.currentTimeMillis()
     ): List<MessageRecord> {
-        val (whereClause, args) = buildTimestampFilter(minTimestampMs, maxTimestampMs)
+        val (whereClause, args) = buildBackupFilter(minTimestampMs, maxTimestampMs, nowMs)
         val sql = "SELECT * FROM messages $whereClause ORDER BY timestamp ASC, sequence_number ASC"
         val messages = mutableListOf<MessageRecord>()
         db.rawQuery(sql, args).use { cursor ->
             while (cursor.moveToNext()) {
-                messages.add(mapCursorToRecord(cursor))
+                val record = mapCursorToRecord(cursor)
+                if (SovereignChunkCrypto.isViewOnceSealed(record.content)) {
+                    continue
+                }
+                messages.add(record)
             }
         }
         return messages
@@ -554,51 +575,47 @@ class MessageDao(private val db: SQLiteDatabase) {
 
     fun estimateBackupStatsInRange(
         minTimestampMs: Long? = null,
-        maxTimestampMs: Long? = null
+        maxTimestampMs: Long? = null,
+        nowMs: Long = System.currentTimeMillis()
     ): BackupMessageStats {
-        val (whereClause, args) = buildTimestampFilter(minTimestampMs, maxTimestampMs)
+        val (whereClause, args) = buildBackupFilter(minTimestampMs, maxTimestampMs, nowMs)
         val sql = """
             SELECT
-                COUNT(DISTINCT conversation_id),
-                COUNT(*),
-                COALESCE(SUM(CASE WHEN (LENGTH(content) * 2) > 180 THEN (LENGTH(content) * 2) ELSE 180 END), 0)
+                conversation_id,
+                CASE WHEN substr(content, 1, 7) = '[MEDIA:' THEN content ELSE '' END,
+                LENGTH(content)
             FROM messages
             $whereClause
         """.trimIndent()
-        return db.rawQuery(sql, args).use { cursor ->
-            if (cursor.moveToFirst()) {
-                val chats = cursor.getInt(0).coerceAtLeast(0)
-                val msgs = cursor.getInt(1).coerceAtLeast(0)
-                val rawBytes = cursor.getLong(2).coerceAtLeast(0L)
-                val totalEstimate = if (msgs > 0 || chats > 0) {
-                    rawBytes + (chats * 240L) + 16_384L
-                } else {
-                    0L
+        val conversationIds = HashSet<String>()
+        var msgs = 0
+        var rawBytes = 0L
+        db.rawQuery(sql, args).use { cursor ->
+            while (cursor.moveToNext()) {
+                val mediaContent = cursor.getString(1).orEmpty()
+                if (mediaContent.isNotEmpty() && SovereignChunkCrypto.isViewOnceSealed(mediaContent)) {
+                    continue
                 }
-                BackupMessageStats(chats, msgs, totalEstimate)
-            } else {
-                BackupMessageStats(0, 0, 0L)
+                conversationIds.add(cursor.getString(0).orEmpty())
+                msgs++
+                val contentLen = cursor.getLong(2).coerceAtLeast(0L)
+                rawBytes += if (contentLen * 2L > 180L) contentLen * 2L else 180L
             }
         }
+        val chats = conversationIds.size
+        val totalEstimate = if (msgs > 0 || chats > 0) {
+            rawBytes + (chats * 240L) + 16_384L
+        } else {
+            0L
+        }
+        return BackupMessageStats(chats, msgs, totalEstimate)
     }
 
-    private fun buildTimestampFilter(
+    internal fun buildBackupFilter(
         minTimestampMs: Long?,
-        maxTimestampMs: Long?
-    ): Pair<String, Array<String>> {
-        val clauses = mutableListOf<String>()
-        val args = mutableListOf<String>()
-        if (minTimestampMs != null) {
-            clauses.add("timestamp >= ?")
-            args.add(minTimestampMs.toString())
-        }
-        if (maxTimestampMs != null) {
-            clauses.add("timestamp <= ?")
-            args.add(maxTimestampMs.toString())
-        }
-        val where = if (clauses.isEmpty()) "" else "WHERE " + clauses.joinToString(" AND ")
-        return where to args.toTypedArray()
-    }
+        maxTimestampMs: Long?,
+        nowMs: Long
+    ): Pair<String, Array<String>> = Companion.buildBackupFilter(minTimestampMs, maxTimestampMs, nowMs)
 
     private fun mapCursorToRecord(cursor: android.database.Cursor): MessageRecord {
         val isStarred = try {
@@ -663,5 +680,37 @@ class MessageDao(private val db: SQLiteDatabase) {
             senderUsername = senderUsername,
             isConfidential = isConfidential
         )
+    }
+
+    companion object {
+        fun buildBackupFilter(
+            minTimestampMs: Long?,
+            maxTimestampMs: Long?,
+            nowMs: Long
+        ): Pair<String, Array<String>> {
+            val burnedPrefix = SovereignChunkCrypto.VIEW_ONCE_BURNED_PREFIX
+            val clauses = mutableListOf(
+                "(expires_at IS NULL OR expires_at <= 0 OR expires_at > ?)",
+                "COALESCE(substr(content, 1, ${burnedPrefix.length}), '') != ?"
+            )
+            val args = mutableListOf(nowMs.toString(), burnedPrefix)
+            if (minTimestampMs != null) {
+                clauses.add("timestamp >= ?")
+                args.add(minTimestampMs.toString())
+            }
+            if (maxTimestampMs != null) {
+                clauses.add("timestamp <= ?")
+                args.add(maxTimestampMs.toString())
+            }
+            val where = "WHERE " + clauses.joinToString(" AND ")
+            return where to args.toTypedArray()
+        }
+
+        fun isMessageIncludedInBackup(
+            content: String,
+            expiresAt: Long,
+            nowMs: Long
+        ): Boolean = (expiresAt <= 0L || expiresAt > nowMs) &&
+            !SovereignChunkCrypto.isViewOnceDescriptor(content)
     }
 }

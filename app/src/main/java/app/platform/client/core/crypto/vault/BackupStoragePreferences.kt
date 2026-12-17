@@ -4,8 +4,12 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import app.platform.client.core.security.storage.FailClosedEncryptedPrefs
+import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+import java.time.format.ResolverStyle
 import java.util.Locale
 
 enum class BackupStorageTarget(val wireValue: String, val displayLabel: String) {
@@ -54,6 +58,18 @@ object BackupStoragePreferences {
         val localToDate: String = ""
     )
 
+    data class DateRangeValidationResult(
+        val isValid: Boolean,
+        val errorMessage: String? = null,
+        val minTimestampMs: Long? = null,
+        val maxTimestampMs: Long? = null
+    )
+
+    data class CloudNarrowingAssessment(
+        val isNarrowing: Boolean,
+        val warningMessage: String? = null
+    )
+
     const val CODE_DRIVE_QUOTA_EXCEEDED = "DRIVE_QUOTA_EXCEEDED"
     const val CODE_DRIVE_CONSENT_REQUIRED = "DRIVE_CONSENT_REQUIRED"
     const val CODE_WEBDAV_AUTH_FAILED = "WEBDAV_AUTH_FAILED"
@@ -66,6 +82,7 @@ object BackupStoragePreferences {
     private const val KEY_DRIVE_BACKUP_VERSION = "drive_backup_version"
     private const val KEY_DRIVE_CONNECTED = "drive_connected"
     private const val KEY_DRIVE_MASKED_EMAIL = "drive_masked_email"
+    private const val KEY_SYNC_MASKED_DRIVE_EMAIL = "sync_masked_drive_email"
     private const val KEY_WEBDAV_URL = "webdav_server_url"
     private const val KEY_WEBDAV_USER = "webdav_username"
     private const val KEY_WEBDAV_PASS = "webdav_app_password"
@@ -82,14 +99,25 @@ object BackupStoragePreferences {
     private const val KEY_DATE_SINCE = "backup_date_since"
     private const val KEY_DATE_LOCAL_FROM = "backup_date_local_from"
     private const val KEY_DATE_LOCAL_TO = "backup_date_local_to"
+    private const val KEY_LAST_CLOUD_RANGE_OPTION = "last_cloud_range_option"
+    private const val KEY_LAST_CLOUD_SINCE_DATE = "last_cloud_since_date"
+    private const val KEY_CONFIRMED_NARROW_SIGNATURE = "confirmed_narrow_signature"
 
     private const val DEFAULT_DAILY_INTERVAL_MS = 24L * 60L * 60L * 1000L
+    private val STRICT_ISO_DATE_FORMATTER: DateTimeFormatter =
+        DateTimeFormatter.ISO_LOCAL_DATE.withResolverStyle(ResolverStyle.STRICT)
 
     private fun getPrefs(context: Context) = FailClosedEncryptedPrefs.open(context, PREFS_FILE)
 
     private fun matchesAccount(prefsAccount: String?, accountId: String?): Boolean {
         if (accountId.isNullOrBlank() || prefsAccount.isNullOrBlank()) return true
         return prefsAccount.equals(accountId.trim(), ignoreCase = true)
+    }
+
+    fun hasExplicitTargetSelection(context: Context, accountId: String?): Boolean {
+        val prefs = getPrefs(context)
+        if (!matchesAccount(prefs.getString(KEY_ACCOUNT_ID, null), accountId)) return false
+        return !prefs.getString(KEY_SELECTED_TARGET, null).isNullOrBlank()
     }
 
     fun getSelectedTarget(context: Context, accountId: String?): BackupStorageTarget {
@@ -140,6 +168,19 @@ object BackupStoragePreferences {
         val prefs = getPrefs(context)
         if (!matchesAccount(prefs.getString(KEY_ACCOUNT_ID, null), accountId)) return null
         return prefs.getString(KEY_DRIVE_MASKED_EMAIL, null)?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    fun setSyncMaskedDriveEmailEnabled(context: Context, accountId: String, enabled: Boolean) {
+        getPrefs(context).edit()
+            .putString(KEY_ACCOUNT_ID, accountId.trim().uppercase())
+            .putBoolean(KEY_SYNC_MASKED_DRIVE_EMAIL, enabled)
+            .apply()
+    }
+
+    fun isSyncMaskedDriveEmailEnabled(context: Context, accountId: String?): Boolean {
+        val prefs = getPrefs(context)
+        if (!matchesAccount(prefs.getString(KEY_ACCOUNT_ID, null), accountId)) return false
+        return prefs.getBoolean(KEY_SYNC_MASKED_DRIVE_EMAIL, false)
     }
 
     fun isDriveConnected(context: Context, accountId: String?): Boolean {
@@ -301,40 +342,202 @@ object BackupStoragePreferences {
         )
     }
 
+    fun scopeSignature(rangeConfig: BackupDateRangeConfig): String {
+        val opt = rangeConfig.rangeOption.trim().uppercase(Locale.ROOT)
+        return "$opt:${rangeConfig.sinceDate.trim()}"
+    }
+
+    fun recordUploadedCloudHistoryScope(
+        context: Context,
+        accountId: String,
+        target: BackupStorageTarget,
+        rangeConfig: BackupDateRangeConfig
+    ) {
+        if (target != BackupStorageTarget.GOOGLE_DRIVE_APPDATA && target != BackupStorageTarget.BYO_WEBDAV) {
+            return
+        }
+        getPrefs(context).edit()
+            .putString(KEY_ACCOUNT_ID, accountId.trim().uppercase())
+            .putString(KEY_LAST_CLOUD_RANGE_OPTION, rangeConfig.rangeOption.trim().uppercase(Locale.ROOT))
+            .putString(KEY_LAST_CLOUD_SINCE_DATE, rangeConfig.sinceDate.trim())
+            .apply()
+    }
+
+    fun getLastCloudRangeOption(context: Context, accountId: String?): String? {
+        val prefs = getPrefs(context)
+        if (!matchesAccount(prefs.getString(KEY_ACCOUNT_ID, null), accountId)) return null
+        return prefs.getString(KEY_LAST_CLOUD_RANGE_OPTION, null)?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    fun getLastCloudSinceDate(context: Context, accountId: String?): String? {
+        val prefs = getPrefs(context)
+        if (!matchesAccount(prefs.getString(KEY_ACCOUNT_ID, null), accountId)) return null
+        return prefs.getString(KEY_LAST_CLOUD_SINCE_DATE, null)?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    fun confirmCloudNarrowingScope(context: Context, accountId: String, rangeConfig: BackupDateRangeConfig) {
+        getPrefs(context).edit()
+            .putString(KEY_ACCOUNT_ID, accountId.trim().uppercase())
+            .putString(KEY_CONFIRMED_NARROW_SIGNATURE, scopeSignature(rangeConfig))
+            .apply()
+    }
+
+    fun clearCloudNarrowingConfirmation(context: Context) {
+        getPrefs(context).edit().remove(KEY_CONFIRMED_NARROW_SIGNATURE).apply()
+    }
+
+    fun isCloudNarrowingConfirmed(context: Context, accountId: String?, rangeConfig: BackupDateRangeConfig): Boolean {
+        val prefs = getPrefs(context)
+        if (!matchesAccount(prefs.getString(KEY_ACCOUNT_ID, null), accountId)) return false
+        val savedSig = prefs.getString(KEY_CONFIRMED_NARROW_SIGNATURE, null) ?: return false
+        return savedSig == scopeSignature(rangeConfig)
+    }
+
+    fun assessCloudHistoryNarrowing(
+        target: BackupStorageTarget,
+        hasActiveRemoteBackup: Boolean,
+        remoteMessageCount: Int,
+        previousCloudRangeOption: String?,
+        previousCloudSinceDate: String?,
+        candidateConfig: BackupDateRangeConfig,
+        estimatedFilteredMessageCount: Int?
+    ): CloudNarrowingAssessment {
+        if (!hasActiveRemoteBackup ||
+            (target != BackupStorageTarget.GOOGLE_DRIVE_APPDATA && target != BackupStorageTarget.BYO_WEBDAV)
+        ) {
+            return CloudNarrowingAssessment(isNarrowing = false)
+        }
+        val candOpt = candidateConfig.rangeOption.trim().uppercase(Locale.ROOT)
+        if (candOpt == "ALL") {
+            return CloudNarrowingAssessment(isNarrowing = false)
+        }
+        val prevOpt = previousCloudRangeOption?.trim()?.uppercase(Locale.ROOT)
+        val strictlyNarrowerScope = when {
+            prevOpt == "ALL" -> true
+            prevOpt == "DAYS_90" && candOpt == "DAYS_30" -> true
+            prevOpt == "SINCE" && candOpt == "SINCE" -> {
+                val prevDate = parseIsoLocalDateStrict(previousCloudSinceDate.orEmpty())
+                val nextDate = parseIsoLocalDateStrict(candidateConfig.sinceDate)
+                prevDate != null && nextDate != null && nextDate.isAfter(prevDate)
+            }
+            else -> false
+        }
+        val shrinksRemoteMessageCount = estimatedFilteredMessageCount != null &&
+            remoteMessageCount > 0 &&
+            estimatedFilteredMessageCount < remoteMessageCount
+
+        if (!strictlyNarrowerScope && !shrinksRemoteMessageCount) {
+            return CloudNarrowingAssessment(isNarrowing = false)
+        }
+
+        val scopeLabel = when (candOpt) {
+            "DAYS_30" -> "Last 30 days"
+            "DAYS_90" -> "Last 90 days"
+            "SINCE" -> "Since ${candidateConfig.sinceDate.trim().ifBlank { "selected date" }}"
+            else -> candOpt
+        }
+        val destinationName = if (target == BackupStorageTarget.GOOGLE_DRIVE_APPDATA) "Google Drive" else "WebDAV"
+        val remoteSummary = if (remoteMessageCount > 0) {
+            "currently holds $remoteMessageCount messages"
+        } else {
+            "currently holds full chat history"
+        }
+        val localCountSummary = if (estimatedFilteredMessageCount != null && remoteMessageCount > 0) {
+            " (only ~$estimatedFilteredMessageCount messages included instead of $remoteMessageCount)"
+        } else {
+            ""
+        }
+        return CloudNarrowingAssessment(
+            isNarrowing = true,
+            warningMessage = "Your $destinationName backup $remoteSummary. Switching to \"$scopeLabel\"$localCountSummary will replace the fuller cloud snapshot and permanently lose older archived messages on your next backup upload."
+        )
+    }
+
+    fun isoDateToUtcPickerMillis(raw: String): Long? =
+        parseIsoLocalDateStrict(raw)?.atStartOfDay(ZoneOffset.UTC)?.toInstant()?.toEpochMilli()
+
+    fun utcPickerMillisToIsoDate(utcMillis: Long): String =
+        Instant.ofEpochMilli(utcMillis).atZone(ZoneOffset.UTC).toLocalDate().toString()
+
+    fun validateDateRange(
+        rangeConfig: BackupDateRangeConfig,
+        target: BackupStorageTarget,
+        nowMs: Long = System.currentTimeMillis(),
+        zoneId: ZoneId = ZoneId.systemDefault()
+    ): DateRangeValidationResult {
+        return when (val opt = rangeConfig.rangeOption.trim().uppercase(Locale.ROOT)) {
+            "ALL" -> DateRangeValidationResult(isValid = true)
+            "DAYS_30" -> DateRangeValidationResult(
+                isValid = true,
+                minTimestampMs = (nowMs - 30L * 24L * 60L * 60L * 1000L).coerceAtLeast(0L),
+                maxTimestampMs = null
+            )
+            "DAYS_90" -> DateRangeValidationResult(
+                isValid = true,
+                minTimestampMs = (nowMs - 90L * 24L * 60L * 60L * 1000L).coerceAtLeast(0L),
+                maxTimestampMs = null
+            )
+            "SINCE" -> {
+                if (target == BackupStorageTarget.LOCAL_FILE) {
+                    val fromDate = parseIsoLocalDateStrict(rangeConfig.localFromDate)
+                        ?: return DateRangeValidationResult(
+                            isValid = false,
+                            errorMessage = "Select a valid From date (YYYY-MM-DD) for custom local export."
+                        )
+                    val cleanTo = rangeConfig.localToDate.trim()
+                    val toDate = if (cleanTo.isNotEmpty()) {
+                        parseIsoLocalDateStrict(cleanTo) ?: return DateRangeValidationResult(
+                            isValid = false,
+                            errorMessage = "Select a valid To date (YYYY-MM-DD) for custom local export."
+                        )
+                    } else {
+                        null
+                    }
+                    if (toDate != null && toDate.isBefore(fromDate)) {
+                        return DateRangeValidationResult(
+                            isValid = false,
+                            errorMessage = "To date must be on or after From date."
+                        )
+                    }
+                    val minMs = fromDate.atStartOfDay(zoneId).toInstant().toEpochMilli()
+                    val maxMs = toDate?.plusDays(1L)?.atStartOfDay(zoneId)?.toInstant()?.toEpochMilli()?.minus(1L)
+                    DateRangeValidationResult(isValid = true, minTimestampMs = minMs, maxTimestampMs = maxMs)
+                } else {
+                    val since = parseIsoLocalDateStrict(rangeConfig.sinceDate)
+                        ?: return DateRangeValidationResult(
+                            isValid = false,
+                            errorMessage = "Pick a valid start date (YYYY-MM-DD) for filtered cloud backups."
+                        )
+                    DateRangeValidationResult(
+                        isValid = true,
+                        minTimestampMs = since.atStartOfDay(zoneId).toInstant().toEpochMilli(),
+                        maxTimestampMs = null
+                    )
+                }
+            }
+            else -> DateRangeValidationResult(
+                isValid = false,
+                errorMessage = "Unsupported date range selection ($opt)."
+            )
+        }
+    }
+
     fun computeTimestampBounds(
         rangeConfig: BackupDateRangeConfig,
         target: BackupStorageTarget,
         nowMs: Long = System.currentTimeMillis(),
         zoneId: ZoneId = ZoneId.systemDefault()
     ): Pair<Long?, Long?> {
-        return when (rangeConfig.rangeOption.trim().uppercase(Locale.ROOT)) {
-            "DAYS_30" -> (nowMs - 30L * 24L * 60L * 60L * 1000L).coerceAtLeast(0L) to null
-            "DAYS_90" -> (nowMs - 90L * 24L * 60L * 60L * 1000L).coerceAtLeast(0L) to null
-            "SINCE" -> {
-                if (target == BackupStorageTarget.LOCAL_FILE) {
-                    val minMs = parseIsoDateStartMs(rangeConfig.localFromDate, zoneId)
-                    val maxMs = parseIsoDateEndMs(rangeConfig.localToDate, zoneId)
-                    if (minMs != null && maxMs != null && maxMs < minMs) {
-                        minMs to null
-                    } else {
-                        minMs to maxMs
-                    }
-                } else {
-                    parseIsoDateStartMs(rangeConfig.sinceDate, zoneId) to null
-                }
-            }
-            else -> null to null
+        val validation = validateDateRange(rangeConfig, target, nowMs, zoneId)
+        if (!validation.isValid) {
+            throw IllegalArgumentException(validation.errorMessage ?: "Invalid backup date range.")
         }
+        return validation.minTimestampMs to validation.maxTimestampMs
     }
 
-    private fun parseIsoDateStartMs(raw: String, zoneId: ZoneId): Long? = runCatching {
+    private fun parseIsoLocalDateStrict(raw: String): LocalDate? = runCatching {
         val clean = raw.trim().takeIf { it.isNotEmpty() } ?: return null
-        LocalDate.parse(clean).atStartOfDay(zoneId).toInstant().toEpochMilli()
-    }.getOrNull()
-
-    private fun parseIsoDateEndMs(raw: String, zoneId: ZoneId): Long? = runCatching {
-        val clean = raw.trim().takeIf { it.isNotEmpty() } ?: return null
-        LocalDate.parse(clean).plusDays(1L).atStartOfDay(zoneId).toInstant().toEpochMilli() - 1L
+        LocalDate.parse(clean, STRICT_ISO_DATE_FORMATTER)
     }.getOrNull()
 
     fun scheduleIntervalMillis(config: BackupScheduleConfig): Long = when (config.scheduleOption.trim().uppercase(Locale.ROOT)) {
@@ -361,9 +564,24 @@ object BackupStoragePreferences {
         }.getOrDefault(false)
     }
 
+    fun scheduleAutoBackupIntervalMillis(config: BackupScheduleConfig): Long =
+        maxOf(15L * 60L * 1000L, scheduleIntervalMillis(config))
+
+    internal fun evaluateCadenceDue(
+        scheduleCfg: BackupScheduleConfig,
+        lastSyncMs: Long,
+        nowMs: Long
+    ): Boolean {
+        if (scheduleCfg.scheduleOption.equals("MANUAL", ignoreCase = true)) {
+            return false
+        }
+        if (lastSyncMs <= 0L) return true
+        val elapsed = (nowMs - lastSyncMs).coerceAtLeast(0L)
+        return elapsed >= scheduleIntervalMillis(scheduleCfg)
+    }
+
     fun shouldRunSilentSync(context: Context, accountId: String, currentMessageCount: Int, nowMs: Long = System.currentTimeMillis()): Boolean {
-        val prefs = getPrefs(context)
-        if (!matchesAccount(prefs.getString(KEY_ACCOUNT_ID, null), accountId)) return true
+        if (currentMessageCount <= 0) return false
         val target = getSelectedTarget(context, accountId)
         if (target == BackupStorageTarget.LOCAL_FILE || target == BackupStorageTarget.POSTGRES_INLINE) {
             return false
@@ -375,17 +593,10 @@ object BackupStoragePreferences {
         if (scheduleCfg.wifiOnly && !isWifiConnected(context)) {
             return false
         }
-        val lastMs = prefs.getLong(KEY_LAST_SILENT_SYNC_MS, 0L)
-        val lastCount = prefs.getInt(KEY_LAST_SILENT_MSG_COUNT, -1)
-        if (lastMs <= 0L) return true
-        val elapsed = nowMs - lastMs
-        if (scheduleCfg.scheduleOption.equals("DAILY", ignoreCase = true)
-            && currentMessageCount != lastCount
-            && elapsed >= 15L * 60L * 1000L
-        ) {
-            return true
-        }
-        return elapsed >= scheduleIntervalMillis(scheduleCfg)
+        val prefs = getPrefs(context)
+        val isSameAccount = matchesAccount(prefs.getString(KEY_ACCOUNT_ID, null), accountId)
+        val lastMs = if (isSameAccount) prefs.getLong(KEY_LAST_SILENT_SYNC_MS, 0L) else 0L
+        return evaluateCadenceDue(scheduleCfg, lastMs, nowMs)
     }
 
     fun clearAll(context: Context) {

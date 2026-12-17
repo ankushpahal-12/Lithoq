@@ -48,6 +48,7 @@ import app.platform.client.core.crypto.prekey.PrekeyReplenishmentManager
 import app.platform.client.core.diagnostics.GlobalFaultHandler
 import app.platform.client.core.network.NetworkEnvironmentConfig
 import app.platform.client.core.network.NetworkModule
+import app.platform.client.core.session.SessionExpiredSignal
 import app.platform.client.core.session.SessionManager
 import app.platform.client.core.network.interceptor.SovereignCertificatePinner
 import app.platform.client.core.network.model.NetworkResult
@@ -57,9 +58,11 @@ import app.platform.client.core.network.security.BuildFailClosedGuard
 import app.platform.client.core.network.security.DeepLinkAction
 import app.platform.client.core.network.security.DeepLinkSecurityValidator
 import app.platform.client.core.network.transport.CensorshipResilientTransportManager
+import app.platform.client.core.network.websocket.MessageWebSocketClient
 import app.platform.client.core.notifications.NotificationPreferencesManager
 import app.platform.client.core.notifications.PushNotificationCoordinator
 import app.platform.client.core.notifications.SovereignNotificationChannels
+import app.platform.client.core.notifications.SseNotificationStreamClient
 import app.platform.client.core.security.database.EncryptedDatabaseManager
 import app.platform.client.core.security.privacy.DisplayPrivacyShield
 import app.platform.client.core.security.sim.SimBindingManager
@@ -98,6 +101,7 @@ class MainActivity : FragmentActivity() {
 
     private var pendingDeepLinkUri by mutableStateOf<android.net.Uri?>(null)
     private var pendingNotificationChatId by mutableStateOf<String?>(null)
+    private var pendingFocusMessageId by mutableStateOf<String?>(null)
 
     override fun onDestroy() {
         SimBindingManager.stopMonitoring(applicationContext)
@@ -108,9 +112,16 @@ class MainActivity : FragmentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         intent.data?.let { pendingDeepLinkUri = it }
-        intent.getStringExtra(SovereignNotificationChannels.EXTRA_OPEN_CONVERSATION_ID)
+        val nextConvId = intent.getStringExtra(SovereignNotificationChannels.EXTRA_OPEN_CONVERSATION_ID)
             ?.takeIf { it.isNotBlank() }
-            ?.let { pendingNotificationChatId = it }
+        val nextFocusMsgId = intent.getStringExtra(SovereignNotificationChannels.EXTRA_FOCUS_MESSAGE_ID)
+            ?.takeIf { it.isNotBlank() }
+        if (nextConvId != null) {
+            pendingNotificationChatId = nextConvId
+            pendingFocusMessageId = nextFocusMsgId
+        } else if (nextFocusMsgId != null) {
+            pendingFocusMessageId = nextFocusMsgId
+        }
         if (intent.getBooleanExtra(SovereignNotificationChannels.EXTRA_OPEN_ACTIVE_CALL, false)) {
             CallCoordinator.getInstance(applicationContext).restoreFromMinimized()
         }
@@ -123,6 +134,9 @@ class MainActivity : FragmentActivity() {
             pendingDeepLinkUri = intent?.data
             pendingNotificationChatId = intent
                 ?.getStringExtra(SovereignNotificationChannels.EXTRA_OPEN_CONVERSATION_ID)
+                ?.takeIf { it.isNotBlank() }
+            pendingFocusMessageId = intent
+                ?.getStringExtra(SovereignNotificationChannels.EXTRA_FOCUS_MESSAGE_ID)
                 ?.takeIf { it.isNotBlank() }
             if (intent?.getBooleanExtra(SovereignNotificationChannels.EXTRA_OPEN_ACTIVE_CALL, false) == true) {
                 CallCoordinator.getInstance(applicationContext).restoreFromMinimized()
@@ -160,10 +174,20 @@ class MainActivity : FragmentActivity() {
 
                     val isOffline = networkStatus.isOffline
 
-                    var currentDestination by rememberSaveable { mutableStateOf(AppDestination.WELCOME) }
+                    val initialSessionManager = remember { SessionManager.getInstance(this@MainActivity) }
+                    var currentDestination by rememberSaveable {
+                        mutableStateOf(
+                            if (initialSessionManager.isLoggedIn()) {
+                                AppDestination.MAIN
+                            } else {
+                                AppDestination.WELCOME
+                            }
+                        )
+                    }
                     var isAppUnlocked by rememberSaveable {
                         mutableStateOf(!DuressSecurityManager.isAppLockEnabled(this@MainActivity))
                     }
+                    val hardwareAuthRequired by UnifiedDatabaseKeyManager.authenticationRequired.collectAsState()
                     var decoyReloadNonce by remember { mutableIntStateOf(0) }
                     var magicVerifyToken by rememberSaveable { mutableStateOf<String?>(null) }
                     var magicLoginToken by rememberSaveable { mutableStateOf<String?>(null) }
@@ -199,6 +223,15 @@ class MainActivity : FragmentActivity() {
                     LaunchedEffect(isOffline) {
                         if (!isOffline) {
                             accountRepository.flushPendingServerRevokeIfAny(this@MainActivity)
+                        }
+                    }
+
+                    LaunchedEffect(currentDestination, isAppUnlocked, hardwareAuthRequired) {
+                        if (currentDestination == AppDestination.MAIN && isAppUnlocked && !hardwareAuthRequired) {
+                            app.platform.client.repository.ReminderRepository.getInstance()
+                                .rescheduleAllActiveReminders(this@MainActivity)
+                            app.platform.client.repository.ScheduledMessageRepository.getInstance()
+                                .reconcileAndRescheduleOnUnlock(this@MainActivity)
                         }
                     }
 
@@ -292,12 +325,47 @@ class MainActivity : FragmentActivity() {
                         }
                     }
 
+                    LaunchedEffect(Unit) {
+                        val sm = SessionManager.getInstance(this@MainActivity)
+                        val handleSessionExpired: (SessionExpiredSignal) -> Unit = { signal ->
+                            try {
+                                MessageWebSocketClient.getInstance(this@MainActivity).disconnect()
+                            } catch (_: Throwable) {}
+                            try {
+                                SseNotificationStreamClient.stop(pausedByUser = false)
+                            } catch (_: Throwable) {}
+                            isAppUnlocked = true
+                            currentDestination = AppDestination.WELCOME
+                            emergencyDialogTitle = if (signal.isSimViolation) {
+                                "SIM Security Alert"
+                            } else {
+                                "Session Expired"
+                            }
+                            emergencyDialogMessage = signal.reason
+                        }
+                        sm.consumePendingSessionExpiredSignal()?.let(handleSessionExpired)
+                        sm.sessionExpiredEvents.collect { signal ->
+                            handleSessionExpired(signal)
+                        }
+                    }
+
                     DisposableEffect(this@MainActivity) {
                         val observer = LifecycleEventObserver { _, event ->
                             when (event) {
                                 Lifecycle.Event.ON_RESUME -> {
                                     NetworkModule.getNetworkMonitor(this@MainActivity).recheckNow()
                                     ChatFileHelper.purgeTransientExternalExports(this@MainActivity)
+                                    val appLockOn = DuressSecurityManager.isAppLockEnabled(this@MainActivity)
+                                    if (currentDestination == AppDestination.MAIN && appLockOn) {
+                                        if (isAppUnlocked && DuressSecurityManager.evaluateLockOnResume(this@MainActivity)) {
+                                            isAppUnlocked = false
+                                        }
+                                        if (isAppUnlocked) {
+                                            DuressSecurityManager.clearAppBackgroundedTimestamp(this@MainActivity)
+                                        }
+                                    } else if (!appLockOn && !isAppUnlocked) {
+                                        isAppUnlocked = true
+                                    }
                                     if (currentDestination == AppDestination.MAIN && isAppUnlocked) {
                                         PrekeyReplenishmentManager.triggerPassiveSync(this@MainActivity)
                                         AvatarSyncManager.triggerPassiveSync(this@MainActivity)
@@ -309,7 +377,12 @@ class MainActivity : FragmentActivity() {
                                     if (currentDestination == AppDestination.MAIN &&
                                         DuressSecurityManager.isAppLockEnabled(this@MainActivity)
                                     ) {
-                                        isAppUnlocked = false
+                                        DuressSecurityManager.recordAppBackgrounded(this@MainActivity)
+                                        if (DuressSecurityManager.getAppLockTimeout(this@MainActivity) ==
+                                            DuressSecurityManager.AppLockTimeout.IMMEDIATE
+                                        ) {
+                                            isAppUnlocked = false
+                                        }
                                     }
                                 }
                                 else -> {}
@@ -319,13 +392,13 @@ class MainActivity : FragmentActivity() {
                         onDispose { this@MainActivity.lifecycle.removeObserver(observer) }
                     }
 
-                    LaunchedEffect(pendingDeepLinkUri, isAppUnlocked, currentDestination) {
+                    LaunchedEffect(pendingDeepLinkUri, isAppUnlocked, hardwareAuthRequired, currentDestination) {
                         val uri = pendingDeepLinkUri ?: return@LaunchedEffect
                         val sessionMgr = SessionManager.getInstance(this@MainActivity)
                         val blockedByAppLock = !isAppUnlocked &&
                             DuressSecurityManager.isAppLockEnabled(this@MainActivity) &&
                             (currentDestination == AppDestination.MAIN || sessionMgr.isLoggedIn())
-                        if (blockedByAppLock) {
+                        if (blockedByAppLock || hardwareAuthRequired) {
                             return@LaunchedEffect
                         }
                         pendingDeepLinkUri = null
@@ -445,6 +518,7 @@ class MainActivity : FragmentActivity() {
                             if (!isAppUnlocked && DuressSecurityManager.isAppLockEnabled(this@MainActivity)) {
                                 PinUnlockOverlay(
                                     onUnlocked = { duressTriggered ->
+                                        DuressSecurityManager.clearAppBackgroundedTimestamp(this@MainActivity)
                                         isAppUnlocked = true
                                         if (duressTriggered) {
                                             decoyReloadNonce++
@@ -455,8 +529,18 @@ class MainActivity : FragmentActivity() {
                                 key(decoyReloadNonce) {
                                     androidx.compose.foundation.layout.Box(modifier = Modifier.fillMaxSize()) {
                                         MainScreen(
-                                            pendingOpenConversationId = pendingNotificationChatId,
+                                            pendingOpenConversationId = if (isAppUnlocked && !hardwareAuthRequired) {
+                                                pendingNotificationChatId
+                                            } else {
+                                                null
+                                            },
                                             onConsumePendingConversationId = { pendingNotificationChatId = null },
+                                            pendingFocusMessageId = if (isAppUnlocked && !hardwareAuthRequired) {
+                                                pendingFocusMessageId
+                                            } else {
+                                                null
+                                            },
+                                            onConsumePendingFocusMessageId = { pendingFocusMessageId = null },
                                             onLogoutClick = {
                                                 isAppUnlocked = true
                                                 currentDestination = AppDestination.WELCOME
@@ -713,7 +797,6 @@ class MainActivity : FragmentActivity() {
                     }
 
                     // StrongBox / TEE Hardware User-Auth Unlock Gate when 300s KeyStore window expires
-                    val hardwareAuthRequired by UnifiedDatabaseKeyManager.authenticationRequired.collectAsState()
                     var hwAuthError by remember { mutableStateOf<String?>(null) }
                     LaunchedEffect(hardwareAuthRequired) {
                         if (hardwareAuthRequired) {

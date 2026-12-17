@@ -8,6 +8,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -28,6 +29,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.platform.client.core.database.security.HardwareBiometricUnlocker
 import app.platform.client.core.security.suicide.DuressSecurityManager
 import app.platform.client.repository.ChatBackupRepository
 import app.platform.client.ui.theme.LithoqMetrics
@@ -60,6 +62,31 @@ fun PinUnlockOverlay(
     val dangerRed = Color(0xFFDC2626)
 
     val metrics = LithoqMetrics
+    val canUseDeviceBiometric = remember(context) {
+        HardwareBiometricUnlocker.isDeviceAuthAvailable(context) &&
+            HardwareBiometricUnlocker.findFragmentActivity(context) != null
+    }
+
+    fun triggerBiometricUnlock() {
+        if (isUnlocking) return
+        focusManager.clearFocus()
+        errorText = null
+        isUnlocking = true
+        HardwareBiometricUnlocker.verifySensitiveAction(
+            context = context,
+            title = "Unlock Lithoq",
+            subtitle = "Confirm your biometric or device screen lock to continue",
+            onVerified = {
+                isUnlocking = false
+                pinInput = ""
+                onUnlocked(false)
+            },
+            onDenied = { reason ->
+                isUnlocking = false
+                errorText = reason
+            }
+        )
+    }
 
     fun attemptUnlock() {
         if (pinInput.length < 6) {
@@ -272,6 +299,35 @@ fun PinUnlockOverlay(
                             fontSize = 15.sp,
                             fontWeight = FontWeight.Bold
                         )
+                    }
+
+                    if (canUseDeviceBiometric) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        OutlinedButton(
+                            onClick = { triggerBiometricUnlock() },
+                            enabled = !isUnlocking,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = metrics.buttonMinHeight),
+                            shape = RoundedCornerShape(14.dp),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, borderLight),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                contentColor = primaryTeal
+                            )
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Fingerprint,
+                                contentDescription = null,
+                                tint = primaryTeal,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Use Biometric / Screen Lock",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
                     }
                 }
             }

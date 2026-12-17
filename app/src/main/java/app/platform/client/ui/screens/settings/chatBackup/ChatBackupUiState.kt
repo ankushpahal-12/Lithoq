@@ -66,6 +66,7 @@ enum class ChatBackupSheet {
     VERIFY_EXISTING_PIN,
     RESTORE_PIN,
     CHANGE_PIN,
+    NARROW_HISTORY_CONFIRM,
     DELETE_CONFIRM
 }
 
@@ -96,6 +97,12 @@ data class ChatBackupUiState(
     val sinceDateText: String = "2026-09-01",
     val localFromDateText: String = "2026-10-01",
     val localToDateText: String = "",
+    val dateRangeError: String? = null,
+    val pendingNarrowRangeOption: BackupDateRangeOption? = null,
+    val pendingNarrowSinceDate: String? = null,
+    val pendingNarrowWarningMessage: String? = null,
+    val isProbingWebDav: Boolean = false,
+    val syncMaskedDriveEmailHint: Boolean = false,
     val localChatsCount: Int = 0,
     val localMessagesCount: Int = 0,
     val estimatedPayloadBytes: Long = 0L,
@@ -177,7 +184,10 @@ data class ChatBackupCallbacks(
     val onSubmitRestorePin: () -> Unit,
     val onSubmitChangePin: () -> Unit,
     val onCancelTransfer: () -> Unit,
-    val onConfirmDeleteCloudBackup: () -> Unit
+    val onConfirmDeleteCloudBackup: () -> Unit,
+    val onConfirmNarrowDateRange: () -> Unit = {},
+    val onCancelNarrowDateRange: () -> Unit = {},
+    val onToggleSyncMaskedDriveEmail: (Boolean) -> Unit = {}
 )
 
 internal object ChatBackupFormatters {
@@ -253,4 +263,13 @@ internal object ChatBackupFormatters {
 
     fun hasActiveCloudBackup(status: ChatBackupStatusResponse?): Boolean =
         status?.configured == true && !status.shredded
+
+    fun resolveRestoreTarget(
+        selectedTarget: BackupStorageTarget,
+        status: ChatBackupStatusResponse?
+    ): BackupStorageTarget = if (hasActiveCloudBackup(status)) {
+        BackupStorageTarget.fromWire(status?.storageProvider)
+    } else {
+        selectedTarget
+    }
 }

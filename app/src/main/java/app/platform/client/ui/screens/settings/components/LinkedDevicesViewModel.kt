@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Build
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import app.platform.client.core.database.security.HardwareBiometricUnlocker
 import app.platform.client.core.network.api.ActiveSessionResponse
 import app.platform.client.core.session.SessionManager
 import app.platform.client.core.sync.CompanionDeviceSyncManager
@@ -48,6 +49,8 @@ class LinkedDevicesViewModel(
 
     private val _uiState = MutableStateFlow(LinkedDevicesUiState())
     val uiState: StateFlow<LinkedDevicesUiState> = _uiState.asStateFlow()
+
+    private var companionLinkBiometricAuthorized: Boolean = false
 
     fun loadSessions(context: Context) {
         val sessionManager = SessionManager.getInstance(context)
@@ -237,19 +240,32 @@ class LinkedDevicesViewModel(
         )
     }
 
-    fun openCompanionLinkSheet() {
-        _uiState.update {
-            it.copy(
-                showCompanionLinkSheet = true,
-                companionUriInput = "",
-                parsedCompanionPreview = null,
-                companionLinkError = null
-            )
-        }
+    fun openCompanionLinkSheet(context: Context) {
+        HardwareBiometricUnlocker.verifySensitiveAction(
+            context = context,
+            title = "Link a New Device",
+            subtitle = "Confirm your biometric or device screen lock to authorize companion pairing",
+            onVerified = {
+                companionLinkBiometricAuthorized = true
+                _uiState.update {
+                    it.copy(
+                        showCompanionLinkSheet = true,
+                        companionUriInput = "",
+                        parsedCompanionPreview = null,
+                        companionLinkError = null
+                    )
+                }
+            },
+            onDenied = { reason ->
+                companionLinkBiometricAuthorized = false
+                _uiState.update { it.copy(feedbackMessage = reason) }
+            }
+        )
     }
 
     fun dismissCompanionLinkSheet() {
         if (_uiState.value.isSubmittingAction) return
+        companionLinkBiometricAuthorized = false
         _uiState.update {
             it.copy(
                 showCompanionLinkSheet = false,
@@ -289,6 +305,23 @@ class LinkedDevicesViewModel(
                 _uiState.update { it.copy(companionLinkError = err.message ?: "Invalid pairing link.") }
                 return
             }
+
+        if (!companionLinkBiometricAuthorized) {
+            HardwareBiometricUnlocker.verifySensitiveAction(
+                context = context,
+                title = "Approve Companion Access",
+                subtitle = "Confirm your biometric or device screen lock to link ${parsed.companionDeviceName}",
+                onVerified = {
+                    companionLinkBiometricAuthorized = true
+                    approveCompanionLink(context)
+                },
+                onDenied = { reason ->
+                    _uiState.update { it.copy(companionLinkError = reason) }
+                }
+            )
+            return
+        }
+        companionLinkBiometricAuthorized = false
 
         _uiState.update { it.copy(isSubmittingAction = true, companionLinkError = null) }
         viewModelScope.launch {

@@ -121,12 +121,22 @@ object PushNotificationCoordinator {
         if (posted) {
             val prefs = NotificationPreferencesManager.getPreferences(appContext)
             val chatCfg = ChatNotificationSettingsManager.getConfig(appContext, conversationId)
-            val hideContent = prefs.blindWakeupPreviewOnly || prefs.hideMessageContent || chatCfg.hideMessageContent || forceHidePreview
+            val copy = SovereignNotificationChannels.resolveMessageNotificationCopy(
+                blindWakeupPreviewOnly = prefs.blindWakeupPreviewOnly,
+                globalHideContent = prefs.hideMessageContent,
+                chatHideContent = chatCfg.hideMessageContent,
+                forceHidePreview = forceHidePreview,
+                appLockEnabled = app.platform.client.core.security.suicide.DuressSecurityManager.isAppLockEnabled(appContext),
+                conversationTitle = conversationTitle,
+                senderDisplayName = senderDisplayName,
+                isGroup = isGroup,
+                messageText = messageText
+            )
             SseNotificationStreamClient.recordFeedEntry(
                 NotificationFeedEntry(
                     eventType = "CHAT_MESSAGE",
-                    title = if (prefs.blindWakeupPreviewOnly) "Lithoq" else conversationTitle.ifBlank { senderDisplayName },
-                    summary = if (hideContent) "New message" else messageText.take(80),
+                    title = copy.conversationTitle,
+                    summary = if (copy.hidePreview) copy.body else copy.body.take(80),
                     suppressedByMuteOrOff = false
                 )
             )
@@ -191,6 +201,29 @@ object PushNotificationCoordinator {
         if (updated.notificationsEnabled && updated.realtimeSseEnabled) {
             SseNotificationStreamClient.start(appContext)
         }
+    }
+
+    fun ensureNotificationsActiveForReminder(
+        context: Context,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        val appContext = context.applicationContext
+        val before = NotificationPreferencesManager.getPreferences(appContext)
+        val wasDisabled = !before.notificationsEnabled
+        val changed = NotificationPreferencesManager.ensureActiveForReminder(appContext, nowMs)
+        if (changed) {
+            val after = NotificationPreferencesManager.getPreferences(appContext)
+            coordinatorScope.launch {
+                runCatching { SovereignNotificationChannels.ensureChannels(appContext) }
+                if (after.notificationsEnabled && after.realtimeSseEnabled) {
+                    runCatching { SseNotificationStreamClient.start(appContext) }
+                }
+                if (wasDisabled) {
+                    runCatching { syncPushTokenWithBackend(appContext) }
+                }
+            }
+        }
+        return changed
     }
 
     fun updatePreferences(
@@ -526,6 +559,14 @@ object PushNotificationCoordinator {
             }
 
             "REMOTE_WIPE", "PANIC_LOCK_WIPE" -> {
+                val currentSessionId = sessionManager.getSessionId()
+                val matchesTargetSession = eventType == "PANIC_LOCK_WIPE" ||
+                    event.targetSessionId.isNullOrBlank() ||
+                    currentSessionId.isNullOrBlank() ||
+                    event.targetSessionId.equals(currentSessionId, ignoreCase = true)
+                if (!matchesTargetSession) {
+                    return
+                }
                 val summaryText = event.message ?: "Emergency remote wipe / panic lockdown executed."
                 SseNotificationStreamClient.recordFeedEntry(
                     NotificationFeedEntry(

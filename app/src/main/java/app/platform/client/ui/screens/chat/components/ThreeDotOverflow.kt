@@ -37,6 +37,10 @@ fun ThreeDotOverflowMenu(
     peerDisplayName: String = "",
     onConfidentialClick: () -> Unit = {},
     onBlockToggleClick: () -> Unit = {},
+    reminderCount: Int = 0,
+    onRemindersClick: () -> Unit = {},
+    scheduledCount: Int = 0,
+    onScheduledMessagesClick: () -> Unit = {},
     primaryTeal: Color = Color(0xFF1E758C),
     cardWhite: Color = Color(0xFFFFFFFF),
     textPrimary: Color = Color(0xFF111B21),
@@ -104,6 +108,52 @@ fun ThreeDotOverflowMenu(
                     onClick = {
                         onDismissRequest()
                         onStarredMessagesClick()
+                    }
+                )
+
+                // 2B. Saved message reminders
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            text = if (reminderCount > 0) "Reminders ($reminderCount)" else "Reminders",
+                            fontSize = 14.sp,
+                            color = if (reminderCount > 0) primaryTeal else textPrimary
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Default.Alarm,
+                            contentDescription = "Reminders",
+                            tint = if (reminderCount > 0) primaryTeal else textSecondary,
+                            modifier = Modifier.size(19.dp)
+                        )
+                    },
+                    onClick = {
+                        onDismissRequest()
+                        onRemindersClick()
+                    }
+                )
+
+                // 2C. Recurring Scheduled Messages
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            text = if (scheduledCount > 0) "Scheduled messages ($scheduledCount)" else "Scheduled messages",
+                            fontSize = 14.sp,
+                            color = if (scheduledCount > 0) primaryTeal else textPrimary
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Default.ScheduleSend,
+                            contentDescription = "Scheduled messages",
+                            tint = if (scheduledCount > 0) primaryTeal else textSecondary,
+                            modifier = Modifier.size(19.dp)
+                        )
+                    },
+                    onClick = {
+                        onDismissRequest()
+                        onScheduledMessagesClick()
                     }
                 )
 

@@ -21,6 +21,12 @@ object SuicideWiper {
      */
     fun executeSuicideWipe(context: Context, reason: String): Nothing {
         try {
+            runCatching {
+                app.platform.client.core.database.remainders.ReminderAlarmScheduler.cancelAllAlarms(context)
+            }
+            runCatching {
+                app.platform.client.core.database.scheduled.ScheduledSendScheduler.cancelAndWipeAll(context)
+            }
             // 1. Purge Android KeyStore (StrongBox & TEE keys)
             purgeKeyStore()
 
@@ -48,6 +54,12 @@ object SuicideWiper {
      */
     fun wipeStorageWithoutExit(context: Context) {
         try {
+            runCatching {
+                app.platform.client.core.database.remainders.ReminderAlarmScheduler.cancelAllAlarms(context)
+            }
+            runCatching {
+                app.platform.client.core.database.scheduled.ScheduledSendScheduler.cancelAndWipeAll(context)
+            }
             purgeKeyStore()
             shredDatabases(context)
             wipeSharedPreferences(context)

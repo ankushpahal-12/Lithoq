@@ -46,6 +46,7 @@ import app.platform.client.ui.screens.profile.PeerProfileNavTarget
 import app.platform.client.ui.screens.profile.UserProfileOverlay
 import app.platform.client.ui.theme.LithoqMetrics
 import app.platform.client.ui.theme.lithoqMaxWidth
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 /**
@@ -84,6 +85,7 @@ fun BlockUserContactScreen(
     var searchQuery by remember { mutableStateOf("") }
     var isLoading by remember { mutableStateOf(true) }
     var isActionBusy by remember { mutableStateOf(false) }
+    var loadErrorMessage by remember { mutableStateOf<String?>(null) }
 
     var pendingUnblockUser by remember { mutableStateOf<BlockedUserRecord?>(null) }
     var isAddSheetOpen by remember { mutableStateOf(false) }
@@ -99,16 +101,68 @@ fun BlockUserContactScreen(
 
     suspend fun reloadBlockedUsers(syncFromServer: Boolean = true) {
         isLoading = blockedUsers.isEmpty()
-        val fetched = messageRepository.getBlockedUsers(context, syncFromServer = syncFromServer)
-        blockedUsers = fetched
-        isLoading = false
-        onBlockedCountChanged(fetched.size)
+        loadErrorMessage = null
+        try {
+            val fetched = messageRepository.getBlockedUsers(context, syncFromServer = syncFromServer)
+            blockedUsers = fetched
+            onBlockedCountChanged(fetched.size)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            loadErrorMessage = e.message?.takeIf { it.isNotBlank() } ?: "Unable to load blocked contacts."
+        } finally {
+            isLoading = false
+        }
     }
 
     suspend fun loadBlockCandidates() {
         isLoadingCandidates = true
-        candidates = messageRepository.getBlockableCandidates(context)
-        isLoadingCandidates = false
+        try {
+            candidates = messageRepository.getBlockableCandidates(context)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            candidates = emptyList()
+            Toast.makeText(
+                context,
+                e.message?.takeIf { it.isNotBlank() } ?: "Unable to load contacts",
+                Toast.LENGTH_SHORT
+            ).show()
+        } finally {
+            isLoadingCandidates = false
+        }
+    }
+
+    fun performBlockContact(
+        peerAccountId: String,
+        displayName: String,
+        username: String?,
+        syncAfter: Boolean,
+        successToast: String,
+        failureToast: String
+    ) {
+        scope.launch {
+            isActionBusy = true
+            val ok = try {
+                messageRepository.blockUser(
+                    context = context,
+                    peerAccountId = peerAccountId,
+                    displayName = displayName,
+                    username = username
+                )
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                false
+            } finally {
+                isActionBusy = false
+            }
+            if (ok) {
+                isAddSheetOpen = false
+                onUserBlockChanged(peerAccountId, true)
+                reloadBlockedUsers(syncFromServer = syncAfter)
+                Toast.makeText(context, successToast, Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(context, failureToast, Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     LaunchedEffect(Unit) {
@@ -233,6 +287,35 @@ fun BlockUserContactScreen(
                         color = primaryTeal,
                         trackColor = surfaceMuted
                     )
+                }
+
+                loadErrorMessage?.let { err ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = metrics.screenPaddingH, vertical = 6.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(dangerSoft)
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = err,
+                            color = dangerRed,
+                            fontSize = 12.5.sp,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Retry",
+                            color = primaryTeal,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.clickable {
+                                scope.launch { reloadBlockedUsers(syncFromServer = true) }
+                            }
+                        )
+                    }
                 }
 
                 // Seamless Pill Search Field
@@ -661,13 +744,19 @@ fun BlockUserContactScreen(
                         if (isActionBusy) return@Button
                         scope.launch {
                             isActionBusy = true
-                            val ok = messageRepository.unblockUser(
-                                context = context,
-                                peerAccountId = victim.accountId,
-                                username = victim.username
-                            )
-                            isActionBusy = false
-                            pendingUnblockUser = null
+                            val ok = try {
+                                messageRepository.unblockUser(
+                                    context = context,
+                                    peerAccountId = victim.accountId,
+                                    username = victim.username
+                                )
+                            } catch (e: Exception) {
+                                if (e is CancellationException) throw e
+                                false
+                            } finally {
+                                isActionBusy = false
+                                pendingUnblockUser = null
+                            }
                             if (ok) {
                                 onUserBlockChanged(victim.accountId, false)
                                 reloadBlockedUsers(syncFromServer = false)
@@ -793,32 +882,14 @@ fun BlockUserContactScreen(
                     .clip(RoundedCornerShape(12.dp))
                     .background(dangerSoft)
                     .clickable(enabled = !isActionBusy) {
-                        scope.launch {
-                            isActionBusy = true
-                            val ok = messageRepository.blockUser(
-                                context = context,
-                                peerAccountId = rawDirectInput.removePrefix("@"),
-                                displayName = cleanHandle,
-                                username = if (cleanHandle.startsWith("@")) cleanHandle else null
-                            )
-                            isActionBusy = false
-                            if (ok) {
-                                isAddSheetOpen = false
-                                onUserBlockChanged(rawDirectInput.removePrefix("@"), true)
-                                reloadBlockedUsers(syncFromServer = true)
-                                Toast.makeText(
-                                    context,
-                                    "$cleanHandle blocked",
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                            } else {
-                                Toast.makeText(
-                                    context,
-                                    "Could not find or block $cleanHandle",
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                            }
-                        }
+                        performBlockContact(
+                            peerAccountId = rawDirectInput.removePrefix("@"),
+                            displayName = cleanHandle,
+                            username = if (cleanHandle.startsWith("@")) cleanHandle else null,
+                            syncAfter = true,
+                            successToast = "$cleanHandle blocked",
+                            failureToast = "Could not find or block $cleanHandle"
+                        )
                     }
                     .padding(horizontal = 14.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically
@@ -879,32 +950,14 @@ fun BlockUserContactScreen(
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(12.dp))
                         .clickable(enabled = !isActionBusy) {
-                            scope.launch {
-                                isActionBusy = true
-                                val ok = messageRepository.blockUser(
-                                    context = context,
-                                    peerAccountId = candidate.accountId,
-                                    displayName = candidate.displayName,
-                                    username = candidate.username
-                                )
-                                isActionBusy = false
-                                if (ok) {
-                                    isAddSheetOpen = false
-                                    onUserBlockChanged(candidate.accountId, true)
-                                    reloadBlockedUsers(syncFromServer = false)
-                                    Toast.makeText(
-                                        context,
-                                        "${candidate.displayName} blocked",
-                                        Toast.LENGTH_SHORT
-                                    ).show()
-                                } else {
-                                    Toast.makeText(
-                                        context,
-                                        "Unable to block ${candidate.displayName}",
-                                        Toast.LENGTH_SHORT
-                                    ).show()
-                                }
-                            }
+                            performBlockContact(
+                                peerAccountId = candidate.accountId,
+                                displayName = candidate.displayName,
+                                username = candidate.username,
+                                syncAfter = false,
+                                successToast = "${candidate.displayName} blocked",
+                                failureToast = "Unable to block ${candidate.displayName}"
+                            )
                         }
                         .padding(vertical = 9.dp, horizontal = 4.dp),
                     verticalAlignment = Alignment.CenterVertically

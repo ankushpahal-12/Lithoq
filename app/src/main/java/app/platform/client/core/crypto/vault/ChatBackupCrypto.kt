@@ -5,6 +5,7 @@ import app.platform.client.core.crypto.ratchet.PqTreeKemEngine
 import app.platform.client.core.crypto.transparency.ContinuityAndGossipCodec
 import app.platform.client.core.database.dao.ContactRecord
 import app.platform.client.core.database.dao.ConversationRecord
+import app.platform.client.core.database.dao.MessageDao
 import app.platform.client.core.database.dao.MessageRecord
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -202,6 +203,39 @@ object ChatBackupCrypto {
         ).joinToString("|")
     }
 
+    fun buildCanonicalManifestV4(
+        accountId: String,
+        backupVersion: Long,
+        formatVersion: Int,
+        epochNonceBase64: String,
+        blobSha3_512Hex: String,
+        conversationCount: Int,
+        messageCount: Int,
+        signerDeviceId: String,
+        manifestTimestampMs: Long,
+        storageProvider: String
+    ): String {
+        val canonicalAccount = accountId.trim().uppercase()
+        val cleanDeviceId = signerDeviceId.trim()
+        val cleanProvider = storageProvider.trim().uppercase().ifEmpty { "POSTGRES_INLINE" }
+        require(canonicalAccount.isNotEmpty()) { "accountId cannot be blank" }
+        require(cleanDeviceId.isNotEmpty()) { "signerDeviceId cannot be blank" }
+        require(manifestTimestampMs > 0L) { "manifestTimestampMs must be positive" }
+        return listOf(
+            "LITHOQ_BACKUP_MANIFEST_V4",
+            canonicalAccount,
+            backupVersion.toString(),
+            formatVersion.toString(),
+            epochNonceBase64.trim(),
+            blobSha3_512Hex.trim().lowercase(),
+            conversationCount.coerceAtLeast(0).toString(),
+            messageCount.coerceAtLeast(0).toString(),
+            cleanDeviceId,
+            manifestTimestampMs.toString(),
+            cleanProvider
+        ).joinToString("|")
+    }
+
     fun signManifestV3(
         accountId: String,
         backupVersion: Long,
@@ -213,20 +247,37 @@ object ChatBackupCrypto {
         signerDeviceId: String,
         manifestTimestampMs: Long,
         mldsaPrivateKey: ByteArray,
-        mldsaPublicKey: ByteArray? = null
+        mldsaPublicKey: ByteArray? = null,
+        storageProvider: String? = null
     ): String {
         require(mldsaPrivateKey.isNotEmpty()) { "Device ML-DSA-44 private key required to sign backup manifest." }
-        val canonical = buildCanonicalManifestV3(
-            accountId = accountId,
-            backupVersion = backupVersion,
-            formatVersion = formatVersion,
-            epochNonceBase64 = epochNonceBase64,
-            blobSha3_512Hex = blobSha3_512Hex,
-            conversationCount = conversationCount,
-            messageCount = messageCount,
-            signerDeviceId = signerDeviceId,
-            manifestTimestampMs = manifestTimestampMs
-        )
+        val cleanProvider = storageProvider?.trim()?.takeIf { it.isNotEmpty() }
+        val canonical = if (cleanProvider != null) {
+            buildCanonicalManifestV4(
+                accountId = accountId,
+                backupVersion = backupVersion,
+                formatVersion = formatVersion,
+                epochNonceBase64 = epochNonceBase64,
+                blobSha3_512Hex = blobSha3_512Hex,
+                conversationCount = conversationCount,
+                messageCount = messageCount,
+                signerDeviceId = signerDeviceId,
+                manifestTimestampMs = manifestTimestampMs,
+                storageProvider = cleanProvider
+            )
+        } else {
+            buildCanonicalManifestV3(
+                accountId = accountId,
+                backupVersion = backupVersion,
+                formatVersion = formatVersion,
+                epochNonceBase64 = epochNonceBase64,
+                blobSha3_512Hex = blobSha3_512Hex,
+                conversationCount = conversationCount,
+                messageCount = messageCount,
+                signerDeviceId = signerDeviceId,
+                manifestTimestampMs = manifestTimestampMs
+            )
+        }
         val sig = MlDsaEngine.sign(
             message = canonical.toByteArray(StandardCharsets.UTF_8),
             privateKeyBytes = mldsaPrivateKey,
@@ -250,7 +301,8 @@ object ChatBackupCrypto {
         signerContinuitySignatureBase64: String? = null,
         signerIdentityKeyPublicBase64: String? = null,
         signerKyberIdentityKeyPublicBase64: String? = null,
-        localMasterRecoveryPublicKey: ByteArray? = null
+        localMasterRecoveryPublicKey: ByteArray? = null,
+        storageProvider: String? = null
     ) {
         val cleanDevice = signerDeviceId?.trim()?.takeIf { it.isNotEmpty() }
             ?: throw SecurityException("LQB3 backup missing signerDeviceId.")
@@ -276,18 +328,39 @@ object ChatBackupCrypto {
             throw SecurityException("LQB3 backup ML-DSA-44 manifest signature or public key is empty.")
         }
 
-        val canonical = buildCanonicalManifestV3(
-            accountId = accountId,
-            backupVersion = backupVersion,
-            formatVersion = formatVersion,
-            epochNonceBase64 = epochNonceBase64,
-            blobSha3_512Hex = blobSha3_512Hex,
-            conversationCount = conversationCount,
-            messageCount = messageCount,
-            signerDeviceId = cleanDevice,
-            manifestTimestampMs = cleanTs
+        val cleanProvider = storageProvider?.trim()?.takeIf { it.isNotEmpty() }
+        val v4Valid = cleanProvider != null && MlDsaEngine.verify(
+            buildCanonicalManifestV4(
+                accountId = accountId,
+                backupVersion = backupVersion,
+                formatVersion = formatVersion,
+                epochNonceBase64 = epochNonceBase64,
+                blobSha3_512Hex = blobSha3_512Hex,
+                conversationCount = conversationCount,
+                messageCount = messageCount,
+                signerDeviceId = cleanDevice,
+                manifestTimestampMs = cleanTs,
+                storageProvider = cleanProvider
+            ).toByteArray(StandardCharsets.UTF_8),
+            sigBytes,
+            pqcPubBytes
         )
-        if (!MlDsaEngine.verify(canonical.toByteArray(StandardCharsets.UTF_8), sigBytes, pqcPubBytes)) {
+        val v3Valid = !v4Valid && MlDsaEngine.verify(
+            buildCanonicalManifestV3(
+                accountId = accountId,
+                backupVersion = backupVersion,
+                formatVersion = formatVersion,
+                epochNonceBase64 = epochNonceBase64,
+                blobSha3_512Hex = blobSha3_512Hex,
+                conversationCount = conversationCount,
+                messageCount = messageCount,
+                signerDeviceId = cleanDevice,
+                manifestTimestampMs = cleanTs
+            ).toByteArray(StandardCharsets.UTF_8),
+            sigBytes,
+            pqcPubBytes
+        )
+        if (!v4Valid && !v3Valid) {
             throw SecurityException("LQB3 backup ML-DSA-44 manifest signature verification failed.")
         }
 
@@ -453,7 +526,9 @@ object ChatBackupCrypto {
         val epochNonceB64 = b64.encodeToString(actualEpochNonce)
         val now = System.currentTimeMillis()
 
-        val activeMessages = messages.filter { it.expiresAt == 0L || it.expiresAt > now }
+        val activeMessages = messages.filter {
+            MessageDao.isMessageIncludedInBackup(it.content, it.expiresAt, now)
+        }
         val archive = ChatBackupArchive(
             formatVersion = FORMAT_VERSION_V3,
             accountId = accountId,
@@ -571,7 +646,8 @@ object ChatBackupCrypto {
         signerContinuitySignatureBase64: String? = null,
         signerIdentityKeyPublicBase64: String? = null,
         signerKyberIdentityKeyPublicBase64: String? = null,
-        localMasterRecoveryPublicKey: ByteArray? = null
+        localMasterRecoveryPublicKey: ByteArray? = null,
+        storageProvider: String? = null
     ) {
         require(expectedFormatVersion >= FORMAT_VERSION_V3) {
             "External storage requires formatVersion >= LQB3."
@@ -634,7 +710,8 @@ object ChatBackupCrypto {
                 signerContinuitySignatureBase64 = signerContinuitySignatureBase64,
                 signerIdentityKeyPublicBase64 = signerIdentityKeyPublicBase64,
                 signerKyberIdentityKeyPublicBase64 = signerKyberIdentityKeyPublicBase64,
-                localMasterRecoveryPublicKey = localMasterRecoveryPublicKey
+                localMasterRecoveryPublicKey = localMasterRecoveryPublicKey,
+                storageProvider = storageProvider
             )
         } finally {
             SecureZeroizer.wipe(expectedNonceBytes)

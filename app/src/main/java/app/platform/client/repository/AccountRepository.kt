@@ -66,6 +66,8 @@ class AccountRepository(
                     return
                 }
                 val tables = listOf(
+                    "scheduled_messages",
+                    "message_reminders",
                     "messages",
                     "conversations",
                     "contacts",
@@ -87,6 +89,12 @@ class AccountRepository(
                 )
                 for (table in tables) {
                     runCatching { db.execSQL("DELETE FROM $table") }
+                }
+                runCatching {
+                    app.platform.client.core.database.remainders.ReminderAlarmScheduler.cancelAllAlarms(context)
+                }
+                runCatching {
+                    app.platform.client.core.database.scheduled.ScheduledSendScheduler.cancelAndWipeAll(context)
                 }
                 runCatching { SenderFileAliasStore.clearAll(context) }
                 runCatching { ChatFileHelper.purgeDecryptedMediaCache(context) }
@@ -220,6 +228,12 @@ class AccountRepository(
 
     private fun clearLocalIdentityAndMediaState(context: Context, wipePrekeys: Boolean) {
         SessionManager.getInstance(context).clearSession()
+        runCatching {
+            app.platform.client.core.database.remainders.ReminderAlarmScheduler.cancelAllAlarms(context)
+        }
+        runCatching {
+            app.platform.client.core.database.scheduled.ScheduledSendScheduler.cancelAndWipeAll(context)
+        }
         SenderFileAliasStore.clearAll(context)
         ChatFileHelper.purgeDecryptedMediaCache(context)
         if (wipePrekeys) {
@@ -230,6 +244,10 @@ class AccountRepository(
             val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
             AccountDao(db).deleteAccount()
             IdentityKeyDao(db).deleteIdentityKeys()
+            runCatching {
+                app.platform.client.core.database.dao.MessageReminderDao(db).deleteAll()
+                app.platform.client.core.database.dao.ScheduledMessageDao(db).deleteAll()
+            }
             if (wipePrekeys) {
                 PrekeyDao(db).deleteAllPrekeys()
             }
@@ -322,15 +340,162 @@ class AccountRepository(
     // Emergency Account Panic Lockdown (Component 1)
     // =========================================================================
 
+    private data class SignedSovereignChallengeProof(
+        val canonicalAccountId: String,
+        val challengeId: String,
+        val challengeNonce: String,
+        val pqcSignatureB64: String
+    )
+
+    private sealed class SovereignChallengeSigningOutcome {
+        data class Signed(val proof: SignedSovereignChallengeProof) : SovereignChallengeSigningOutcome()
+        data class Failed(val failure: NetworkResult.Failure) : SovereignChallengeSigningOutcome()
+    }
+
+    private suspend fun obtainEmergencyPlayIntegrityToken(
+        context: Context,
+        serverNonce: String?,
+        fallbackMaterial: String
+    ): Result<String?> {
+        val result = app.platform.client.core.crypto.attestation.PlayIntegrityAttestor.requestIntegrityVerdict(
+            context = context,
+            serverNonce = serverNonce,
+            fallbackMaterial = fallbackMaterial
+        )
+        if (!app.platform.client.core.network.NetworkEnvironmentConfig.isDebugBuild && result.token.isNullOrBlank()) {
+            return Result.failure(
+                SecurityException(
+                    result.failureReason
+                        ?: "Google Play Strong Integrity verification is unavailable on this device."
+                )
+            )
+        }
+        return Result.success(result.token)
+    }
+
+    private suspend fun signSovereignActionWithDeviceKey(
+        context: Context,
+        identifier: String?,
+        actionLabel: String,
+        preferAuthenticatedSession: Boolean = false,
+        transcriptBuilder: (canonicalAccountId: String, challengeNonce: String) -> String
+    ): SovereignChallengeSigningOutcome {
+        val rawId = identifier ?: getActiveAccountId(context)
+        val cleanIdentifier = rawId?.trim()?.uppercase()?.removePrefix("AC-")
+        if (cleanIdentifier.isNullOrBlank()) {
+            return SovereignChallengeSigningOutcome.Failed(
+                NetworkResult.Failure.HttpError(
+                    code = 400,
+                    rawError = null,
+                    message = "Account identifier is unavailable for $actionLabel challenge."
+                )
+            )
+        }
+
+        val identityKeys = try {
+            val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
+            IdentityKeyDao(db).getIdentityKeys()
+        } catch (sec: SecurityException) {
+            return SovereignChallengeSigningOutcome.Failed(
+                NetworkResult.Failure.HttpError(
+                    code = 403,
+                    rawError = null,
+                    message = sec.message ?: "Hardware database integrity check failed before signing $actionLabel."
+                )
+            )
+        } catch (_: Exception) {
+            null
+        }
+        val mldsaPriv = identityKeys?.mldsaPrivateKey
+        val mldsaPub = identityKeys?.mldsaPublicKey
+        if (mldsaPriv == null || mldsaPriv.isEmpty() || mldsaPub == null || mldsaPub.isEmpty()) {
+            return SovereignChallengeSigningOutcome.Failed(
+                NetworkResult.Failure.HttpError(
+                    code = 403,
+                    rawError = null,
+                    message = "Device ML-DSA-44 signing key is missing. Initialize or sync device keys before $actionLabel."
+                )
+            )
+        }
+
+        return try {
+            val authHeader = if (preferAuthenticatedSession) {
+                SessionManager.getInstance(context).getAccessToken()?.trim()?.takeIf { it.isNotBlank() }?.let { "Bearer $it" }
+            } else {
+                null
+            }
+            val challengeResult = NetworkModule.execute(context) { api ->
+                api.requestSovereignChallenge(
+                    request = SovereignChallengeRequest(identifier = cleanIdentifier),
+                    authHeader = authHeader
+                )
+            }
+            val challenge = when (challengeResult) {
+                is NetworkResult.Success -> challengeResult.data
+                is NetworkResult.Failure -> return SovereignChallengeSigningOutcome.Failed(challengeResult)
+            }
+
+            val canonicalAccountId = challenge.accountId?.trim()?.takeIf { it.isNotBlank() } ?: cleanIdentifier
+            val transcript = transcriptBuilder(canonicalAccountId, challenge.challengeNonce)
+            val sigBytes = MlDsaEngine.sign(
+                message = transcript.toByteArray(Charsets.UTF_8),
+                privateKeyBytes = mldsaPriv,
+                publicKeyBytes = mldsaPub
+            )
+            val sigB64 = Base64.getEncoder().encodeToString(sigBytes)
+            SovereignChallengeSigningOutcome.Signed(
+                SignedSovereignChallengeProof(
+                    canonicalAccountId = canonicalAccountId,
+                    challengeId = challenge.challengeId,
+                    challengeNonce = challenge.challengeNonce,
+                    pqcSignatureB64 = sigB64
+                )
+            )
+        } finally {
+            SecureZeroizer.wipe(mldsaPriv)
+        }
+    }
+
     suspend fun triggerPanicLock(
         context: Context,
         sovereignPin: String? = null,
         wipeLocalData: Boolean = false
-    ): NetworkResult<Map<String, String>> {
+    ): NetworkResult<Map<String, String>> = withContext(Dispatchers.IO) {
         val activeAccountId = getActiveAccountId(context)
-        val request = PanicLockRequest(
+        val deviceId = SessionManager.getInstance(context).getDeviceId().trim().ifBlank { "UNKNOWN_DEVICE" }
+        val cleanReason = "USER_INITIATED_PANIC_LOCK"
+
+        val signedOutcome = signSovereignActionWithDeviceKey(
+            context = context,
             identifier = activeAccountId,
-            recoveryPin = sovereignPin
+            actionLabel = "panic lock",
+            preferAuthenticatedSession = true
+        ) { canonicalAccountId, nonce ->
+            "LITHOQ_PANIC_LOCK_V1|$canonicalAccountId|$nonce|$deviceId|$cleanReason"
+        }
+        val proof = when (signedOutcome) {
+            is SovereignChallengeSigningOutcome.Signed -> signedOutcome.proof
+            is SovereignChallengeSigningOutcome.Failed -> return@withContext signedOutcome.failure
+        }
+        val integrityToken = obtainEmergencyPlayIntegrityToken(
+            context = context,
+            serverNonce = proof.challengeNonce,
+            fallbackMaterial = "panic-lock:${proof.canonicalAccountId}"
+        ).getOrElse { err ->
+            return@withContext NetworkResult.Failure.HttpError(
+                code = 403,
+                rawError = null,
+                message = err.message ?: "Google Play Strong Integrity check failed."
+            )
+        }
+
+        val request = PanicLockRequest(
+            identifier = proof.canonicalAccountId,
+            recoveryPin = sovereignPin?.trim(),
+            reason = cleanReason,
+            challengeId = proof.challengeId,
+            pqcSignature = proof.pqcSignatureB64,
+            playIntegrityToken = integrityToken
         )
 
         val result = NetworkModule.execute(context) { api ->
@@ -338,15 +503,13 @@ class AccountRepository(
         }
 
         if (result is NetworkResult.Success) {
-            withContext(Dispatchers.IO) {
-                activeAccountId?.let { setPanicLock(context, it, true) }
-                if (wipeLocalData) {
-                    SuicideWiper.wipeStorageWithoutExit(context)
-                }
+            (activeAccountId ?: proof.canonicalAccountId).let { setPanicLock(context, it, true) }
+            if (wipeLocalData) {
+                SuicideWiper.wipeStorageWithoutExit(context)
             }
         }
 
-        return result
+        result
     }
 
     suspend fun emergencyLockoutAccount(
@@ -356,10 +519,22 @@ class AccountRepository(
         wipeAllDevices: Boolean
     ): NetworkResult<EmergencyLockoutResponse> {
         val trimmedIdentifier = identifier.trim()
+        val integrityToken = obtainEmergencyPlayIntegrityToken(
+            context = context,
+            serverNonce = null,
+            fallbackMaterial = "lockout:${trimmedIdentifier.uppercase()}"
+        ).getOrElse { err ->
+            return NetworkResult.Failure.HttpError(
+                code = 403,
+                rawError = null,
+                message = err.message ?: "Google Play Strong Integrity check failed."
+            )
+        }
         val request = EmergencyLockoutRequest(
             identifier = trimmedIdentifier,
             pin = pin.trim(),
-            wipeAllDevices = wipeAllDevices
+            wipeAllDevices = wipeAllDevices,
+            playIntegrityToken = integrityToken
         )
 
         val result = NetworkModule.execute(context) { api ->
@@ -391,68 +566,42 @@ class AccountRepository(
         reason: String = "USER_INITIATED_EMERGENCY_WIPE",
         identifier: String? = null
     ): NetworkResult<Map<String, String>> = withContext(Dispatchers.IO) {
-        val rawId = identifier ?: getActiveAccountId(context)
-        val cleanIdentifier = rawId?.trim()?.uppercase()?.removePrefix("AC-")
-        if (cleanIdentifier.isNullOrBlank()) {
-            return@withContext NetworkResult.Failure.HttpError(
-                code = 400,
-                rawError = null,
-                message = "Account identifier is unavailable for remote wipe challenge."
-            )
-        }
-
-        val identityKeys = try {
-            val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
-            IdentityKeyDao(db).getIdentityKeys()
-        } catch (sec: SecurityException) {
-            return@withContext NetworkResult.Failure.HttpError(
-                code = 403,
-                rawError = null,
-                message = sec.message ?: "Hardware database integrity check failed before signing remote wipe."
-            )
-        } catch (_: Exception) {
-            null
-        }
-        val mldsaPriv = identityKeys?.mldsaPrivateKey
-        val mldsaPub = identityKeys?.mldsaPublicKey
-        if (mldsaPriv == null || mldsaPriv.isEmpty() || mldsaPub == null || mldsaPub.isEmpty()) {
-            return@withContext NetworkResult.Failure.HttpError(
-                code = 403,
-                rawError = null,
-                message = "Device ML-DSA-44 signing key is missing. Initialize or sync device keys before remote wiping."
-            )
-        }
-
-        val challengeResult = NetworkModule.execute(context) { api ->
-            api.requestSovereignChallenge(SovereignChallengeRequest(identifier = cleanIdentifier))
-        }
-        val challenge = when (challengeResult) {
-            is NetworkResult.Success -> challengeResult.data
-            is NetworkResult.Failure -> return@withContext challengeResult
-        }
-
-        val canonicalAccountId = challenge.accountId?.trim()?.takeIf { it.isNotBlank() } ?: cleanIdentifier
         val cleanTarget = targetDeviceId?.trim()?.takeIf { it.isNotEmpty() } ?: "ALL_PRIOR"
         val cleanReason = reason.trim().ifBlank { "PHYSICAL_DEVICE_SEIZURE_EMERGENCY_WIPE" }
-        val transcript = "LITHOQ_REMOTE_WIPE_V1|$canonicalAccountId|${challenge.challengeNonce}|$cleanTarget|$cleanReason"
-        val sigB64 = try {
-            val sigBytes = MlDsaEngine.sign(
-                message = transcript.toByteArray(Charsets.UTF_8),
-                privateKeyBytes = mldsaPriv,
-                publicKeyBytes = mldsaPub
+
+        val hasSession = !SessionManager.getInstance(context).getAccessToken().isNullOrBlank()
+        val signedOutcome = signSovereignActionWithDeviceKey(
+            context = context,
+            identifier = identifier,
+            actionLabel = "remote wipe",
+            preferAuthenticatedSession = identifier.isNullOrBlank() || hasSession
+        ) { canonicalAccountId, nonce ->
+            "LITHOQ_REMOTE_WIPE_V1|$canonicalAccountId|$nonce|$cleanTarget|$cleanReason"
+        }
+        val proof = when (signedOutcome) {
+            is SovereignChallengeSigningOutcome.Signed -> signedOutcome.proof
+            is SovereignChallengeSigningOutcome.Failed -> return@withContext signedOutcome.failure
+        }
+        val integrityToken = obtainEmergencyPlayIntegrityToken(
+            context = context,
+            serverNonce = proof.challengeNonce,
+            fallbackMaterial = "remote-wipe:${proof.canonicalAccountId}"
+        ).getOrElse { err ->
+            return@withContext NetworkResult.Failure.HttpError(
+                code = 403,
+                rawError = null,
+                message = err.message ?: "Google Play Strong Integrity check failed."
             )
-            Base64.getEncoder().encodeToString(sigBytes)
-        } finally {
-            SecureZeroizer.wipe(mldsaPriv)
         }
 
         val request = RemoteWipeRequest(
-            identifier = canonicalAccountId,
+            identifier = proof.canonicalAccountId,
             recoveryPin = recoveryPin?.trim(),
             targetDeviceId = targetDeviceId?.trim(),
             reason = cleanReason,
-            challengeId = challenge.challengeId,
-            pqcSignature = sigB64
+            challengeId = proof.challengeId,
+            pqcSignature = proof.pqcSignatureB64,
+            playIntegrityToken = integrityToken
         )
 
         NetworkModule.execute(context) { api ->
@@ -977,47 +1126,7 @@ class AccountRepository(
             }
 
             val resolvedAccountId = localAccount?.accountId ?: SessionManager.getInstance(context).getAccountId().orEmpty()
-            var oprfMaterial: BackupEnclaveOprfClient.OprfDerivedMaterials? = null
-            val request = if (resolvedAccountId.isNotBlank()) {
-                val blinded = BackupEnclaveOprfClient.blindPin(BackupEnclaveOprfClient.SCOPE_VAULT, resolvedAccountId, cleanPin)
-                val evalRes = NetworkModule.execute(context) { api ->
-                    BackupEnclaveOprfClient.evaluateWithPqcEnvelope(
-                        context = context,
-                        service = api,
-                        accountId = resolvedAccountId,
-                        scope = BackupEnclaveOprfClient.SCOPE_VAULT,
-                        purpose = "REGISTER",
-                        blindedPointBase64 = blinded.blindedPointBase64
-                    )
-                }
-                if (evalRes is NetworkResult.Failure) {
-                    return@withContext evalRes
-                }
-                val evalBody = (evalRes as NetworkResult.Success).data
-                oprfMaterial = BackupEnclaveOprfClient.unblindPinChallenge(blinded, evalBody.evaluatedPointBase64)
-                val wrappedV2 = BackupVaultCrypto.wrapMasterSeedV2(seed, cleanPin, oprfMaterial.keyWrapSecret)
-                RegisterBackupVaultRequest(
-                    pin = null,
-                    wrappedBackupKeyBase64 = wrappedV2.wrappedBackupKeyBase64,
-                    backupSaltBase64 = wrappedV2.backupSaltBase64,
-                    vaultAuthProofBase64 = oprfMaterial.authProofBase64,
-                    registrationScalarTicket = evalBody.registrationScalarTicket
-                )
-            } else {
-                val wrapped = BackupVaultCrypto.wrapMasterSeed(seed, cleanPin)
-                RegisterBackupVaultRequest(
-                    pin = cleanPin,
-                    wrappedBackupKeyBase64 = wrapped.wrappedBackupKeyBase64,
-                    backupSaltBase64 = wrapped.backupSaltBase64
-                )
-            }
-            val result = try {
-                NetworkModule.execute(context) { api ->
-                    api.registerBackupVault(request)
-                }
-            } finally {
-                oprfMaterial?.wipe()
-            }
+            val result = registerVaultWithDerivedSeed(context, resolvedAccountId, seed, cleanPin)
             if (result is NetworkResult.Success) {
                 val sealAccountId = localAccount?.accountId ?: SessionManager.getInstance(context).getAccountId()
                 if (!sealAccountId.isNullOrBlank()) {
@@ -1075,6 +1184,109 @@ class AccountRepository(
         }
     }
 
+    sealed class VaultPinSyncResult {
+        data object NotConfigured : VaultPinSyncResult()
+        data object Shredded : VaultPinSyncResult()
+        data class Synced(val status: BackupVaultStatusResponse) : VaultPinSyncResult()
+        data object DuressTriggered : VaultPinSyncResult()
+        data class MismatchedOrFailed(val message: String) : VaultPinSyncResult()
+    }
+
+    /**
+     * Rotates the Recovery Vault 6-digit PIN in lockstep with Chat Backup using the existing PIN
+     * (via `/api/v1/backup/vault/recover`) so the user never has to re-enter 24 words.
+     */
+    suspend fun rotateBackupVaultPinIfConfigured(
+        context: Context,
+        currentPin6: String,
+        newPin6: String
+    ): VaultPinSyncResult = withContext(Dispatchers.Default) {
+        val cleanCurrent = currentPin6.trim()
+        val cleanNew = newPin6.trim()
+        if (!cleanCurrent.matches(Regex("^[0-9]{6}$")) || !cleanNew.matches(Regex("^[0-9]{6}$"))) {
+            return@withContext VaultPinSyncResult.MismatchedOrFailed("Recovery Vault PIN must be 6 digits.")
+        }
+        val statusRes = getBackupVaultStatus(context)
+        val status = (statusRes as? NetworkResult.Success)?.data
+            ?: return@withContext VaultPinSyncResult.NotConfigured
+        if (!status.configured) return@withContext VaultPinSyncResult.NotConfigured
+        if (status.shredded) return@withContext VaultPinSyncResult.Shredded
+
+        val accountId = SessionManager.getInstance(context).getAccountId().orEmpty()
+        if (accountId.isBlank()) {
+            return@withContext VaultPinSyncResult.MismatchedOrFailed("Not authenticated.")
+        }
+
+        var seed: ByteArray? = null
+        return@withContext try {
+            val service = getService(context)
+            seed = recoverVaultSeedWithEnclaveOprf(context, service, accountId, cleanCurrent)
+            if (seed == null) {
+                VaultPinSyncResult.DuressTriggered
+            } else {
+                when (val regRes = registerVaultWithDerivedSeed(context, accountId, seed, cleanNew)) {
+                    is NetworkResult.Success -> VaultPinSyncResult.Synced(regRes.data)
+                    is NetworkResult.Failure -> VaultPinSyncResult.MismatchedOrFailed(regRes.message)
+                }
+            }
+        } catch (e: Exception) {
+            VaultPinSyncResult.MismatchedOrFailed(
+                e.message ?: "Recovery Vault uses a different PIN or could not be updated."
+            )
+        } finally {
+            seed?.let { SecureZeroizer.wipe(it) }
+        }
+    }
+
+    private suspend fun registerVaultWithDerivedSeed(
+        context: Context,
+        resolvedAccountId: String,
+        seed: ByteArray,
+        cleanPin: String
+    ): NetworkResult<BackupVaultStatusResponse> {
+        var oprfMaterial: BackupEnclaveOprfClient.OprfDerivedMaterials? = null
+        return try {
+            val request = if (resolvedAccountId.isNotBlank()) {
+                val blinded = BackupEnclaveOprfClient.blindPin(BackupEnclaveOprfClient.SCOPE_VAULT, resolvedAccountId, cleanPin)
+                val evalRes = NetworkModule.execute(context) { api ->
+                    BackupEnclaveOprfClient.evaluateWithPqcEnvelope(
+                        context = context,
+                        service = api,
+                        accountId = resolvedAccountId,
+                        scope = BackupEnclaveOprfClient.SCOPE_VAULT,
+                        purpose = "REGISTER",
+                        blindedPointBase64 = blinded.blindedPointBase64
+                    )
+                }
+                if (evalRes is NetworkResult.Failure) {
+                    return evalRes
+                }
+                val evalBody = (evalRes as NetworkResult.Success).data
+                oprfMaterial = BackupEnclaveOprfClient.unblindPinChallenge(blinded, evalBody.evaluatedPointBase64)
+                val wrappedV2 = BackupVaultCrypto.wrapMasterSeedV2(seed, cleanPin, oprfMaterial.keyWrapSecret)
+                RegisterBackupVaultRequest(
+                    pin = null,
+                    wrappedBackupKeyBase64 = wrappedV2.wrappedBackupKeyBase64,
+                    backupSaltBase64 = wrappedV2.backupSaltBase64,
+                    vaultAuthProofBase64 = oprfMaterial.authProofBase64,
+                    registrationScalarTicket = evalBody.registrationScalarTicket
+                )
+            } else {
+                val wrapped = BackupVaultCrypto.wrapMasterSeed(seed, cleanPin)
+                RegisterBackupVaultRequest(
+                    pin = cleanPin,
+                    wrappedBackupKeyBase64 = wrapped.wrappedBackupKeyBase64,
+                    backupSaltBase64 = wrapped.backupSaltBase64
+                )
+            }
+            NetworkModule.execute(context) { api ->
+                api.registerBackupVault(request)
+            }
+        } finally {
+            oprfMaterial?.wipe()
+        }
+    }
+
     suspend fun shredBackupVault(
         context: Context,
         reason: String? = null
@@ -1116,7 +1328,7 @@ class AccountRepository(
             )
         }
         return NetworkModule.execute(context) { api ->
-            api.emergencyRevoke(token = token)
+            api.emergencyRevoke(body = mapOf("token" to token))
         }
     }
 
@@ -1131,7 +1343,7 @@ class AccountRepository(
             )
         }
         val result = NetworkModule.execute(context) { api ->
-            api.emergencyPanicLockViaToken(token = token)
+            api.emergencyPanicLockViaToken(body = mapOf("token" to token))
         }
         if (result is NetworkResult.Success) {
             withContext(Dispatchers.IO) {
@@ -1645,21 +1857,29 @@ class AccountRepository(
             val b64Bundle = PrekeyBundleGenerator.toBase64Bundle(prekeyBundle)
             val networkPrekeys = PrekeyBundleGenerator.toNetworkPrekeys(prekeyBundle)
 
+            val hasCanonicalAccountId =
+                canonicalAccountId.matches(Regex("^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$"))
             val signedPayload = "${canonicalAccountId}:${challenge.challengeNonce}"
             val sigBytes = MlDsaEngine.sign(
                 message = signedPayload.toByteArray(Charsets.UTF_8),
                 privateKeyBytes = mlDsaPriv,
                 publicKeyBytes = sovereignKeys.mlDsaMasterKeyPair.publicKey
             )
-            val continuitySigB64 = ContinuityAndGossipCodec.signDeviceContinuity(
-                accountId = canonicalAccountId,
-                deviceId = deviceId,
-                identityKeyPublic = sovereignKeys.curve25519IdentityKeyPair.publicKey,
-                kyberIdentityKeyPublic = kyberIdentityKp.publicKey,
-                mlDsaPrivateKey = mlDsaPriv,
-                mlDsaPublicKey = sovereignKeys.mlDsaMasterKeyPair.publicKey,
-                pqcIdentityKeyPublic = prekeyBundle.pqcIdentityKeyPair.publicKey
-            )
+            // When challenge.accountId was intentionally redacted (phone lookup), defer device continuity proof
+            // until authenticateSovereign returns session.accountId so verification binds to the real Account ID.
+            val continuitySigB64 = if (hasCanonicalAccountId) {
+                ContinuityAndGossipCodec.signDeviceContinuity(
+                    accountId = canonicalAccountId,
+                    deviceId = deviceId,
+                    identityKeyPublic = sovereignKeys.curve25519IdentityKeyPair.publicKey,
+                    kyberIdentityKeyPublic = kyberIdentityKp.publicKey,
+                    mlDsaPrivateKey = mlDsaPriv,
+                    mlDsaPublicKey = sovereignKeys.mlDsaMasterKeyPair.publicKey,
+                    pqcIdentityKeyPublic = prekeyBundle.pqcIdentityKeyPair.publicKey
+                )
+            } else {
+                null
+            }
             val b64 = Base64.getEncoder()
             val simSnapshot = SimBindingManager.getSnapshot(context, forceRefresh = true)
             val recoveryChallengeBytes = app.platform.client.core.crypto.attestation.StrongBoxAttestor
@@ -1741,7 +1961,8 @@ class AccountRepository(
                 preGeneratedKyberIdentity = kyberIdentityKp,
                 preGeneratedBundle = prekeyBundle,
                 masterKeyPair = sovereignKeys.mlDsaMasterKeyPair,
-                uploadInitPrekeys = false
+                uploadInitPrekeys = false,
+                attachDeferredContinuityProof = !hasCanonicalAccountId
             )
             sovereignKeys.backupMlKemKeyPair?.let { kp ->
                 runCatching { HardwareSplitShareCustodyManager.sealPqBackupIdentity(context, session.accountId, kp) }
@@ -1769,7 +1990,8 @@ class AccountRepository(
         preGeneratedKyberIdentity: MlKemEngine.KeyPair? = null,
         preGeneratedBundle: PrekeyBundleGenerator.PrekeyBundle? = null,
         masterKeyPair: MlDsaEngine.KeyPair? = null,
-        uploadInitPrekeys: Boolean
+        uploadInitPrekeys: Boolean,
+        attachDeferredContinuityProof: Boolean = false
     ) {
         val kyberIk = preGeneratedKyberIdentity ?: MlKemEngine.generateKeyPair()
         val spkId = ((System.currentTimeMillis() / 1000L) % 100_000L).toInt().coerceAtLeast(2)
@@ -1822,6 +2044,26 @@ class AccountRepository(
                 throw IllegalStateException(
                     extractHttpErrorMessage(initRes, "Failed to enroll device encryption keys after recovery")
                 )
+            }
+        } else if (attachDeferredContinuityProof && continuitySigB64 != null) {
+            val b64Bundle = PrekeyBundleGenerator.toBase64Bundle(bundle)
+            SessionManager.getInstance(context).setPendingContinuityUpload(true)
+            val attachRes = runCatching {
+                NetworkModule.execute(context) { api ->
+                    api.attachContinuityProof(
+                        deviceId = deviceId,
+                        request = ContinuityProofRequest(
+                            deviceId = deviceId,
+                            identityKeyPublicBase64 = b64Bundle.identityKeyPublic,
+                            kyberIdentityKeyPublicBase64 = b64Bundle.kyberIdentityKeyPublic,
+                            continuitySignatureBase64 = continuitySigB64,
+                            pqcIdentityKeyPublicBase64 = b64Bundle.pqcIdentityKeyPublic
+                        )
+                    )
+                }
+            }.getOrNull()
+            if (attachRes is NetworkResult.Success) {
+                SessionManager.getInstance(context).setPendingContinuityUpload(false)
             }
         }
 

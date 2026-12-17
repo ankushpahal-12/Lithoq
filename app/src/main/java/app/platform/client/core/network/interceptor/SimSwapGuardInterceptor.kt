@@ -29,6 +29,8 @@ class SimSwapGuardInterceptor(
             "/api/v1/auth/sim-binding/verify",
             "/api/v1/auth/logout",
             "/api/v1/auth/panic-lock",
+            "/api/v1/auth/panic-lock/token",
+            "/api/v1/auth/emergency-revoke",
             "/api/v1/auth/lockout-account",
             "/api/v1/auth/remote-wipe",
             "/api/v1/auth/sovereign-challenge",
@@ -51,6 +53,7 @@ class SimSwapGuardInterceptor(
                 || path.startsWith("/api/v1/accounts/sna/")
                 || path.startsWith("/api/v1/accounts/username/")
                 || path == "/api/v1/accounts/attestation-challenge"
+                || path == "/api/v1/accounts/attestation/challenge"
                 || path == "/api/v1/accounts/magic-verify"
             ) {
                 return true
@@ -67,8 +70,13 @@ class SimSwapGuardInterceptor(
             throw IOException("NUMBER_CHANGE_GATE_LOCKED: All chats and APIs remain locked until mobile number verification finishes.")
         }
 
-        if (!isAllowlistedDuringSimLock(path) && SimBindingManager.isSessionHardLocked(context)) {
-            throw IOException("SIM_EJECTED_LOCK: Registered SIM is absent or mismatched.")
+        if (!isAllowlistedDuringSimLock(path)) {
+            if (SimBindingManager.isSessionHardLocked(context)) {
+                throw IOException("SIM_EJECTED_LOCK: Registered SIM is absent or mismatched.")
+            }
+            if (SimBindingManager.isAwaitingSimReadiness(context)) {
+                throw IOException("SIM_BOOT_SETTLING: Waiting for registered SIM verification after reboot before allowing network traffic.")
+            }
         }
 
         val response = chain.proceed(request)

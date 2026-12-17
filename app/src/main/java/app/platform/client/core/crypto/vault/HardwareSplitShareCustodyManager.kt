@@ -70,7 +70,7 @@ object HardwareSplitShareCustodyManager {
         val kemCiphertextBase64: String? = null
     )
 
-    internal data class WrappedKeyBundle(
+    data class WrappedKeyBundle(
         val wrappedChatKeyBase64: String,
         val chatSaltBase64: String,
         val kemCiphertextBase64: String?
@@ -191,7 +191,8 @@ object HardwareSplitShareCustodyManager {
         existingKemCiphertextBase64: String? = null,
         pqPublicKeyOverride: ByteArray? = null,
         requirePqProtection: Boolean = false,
-        useClientPqKeyWrapping: Boolean = false
+        useClientPqKeyWrapping: Boolean = false,
+        autoSealIfPqIdentityArmed: Boolean = true
     ): ArmedCustodyEnvelope {
         require(pin6.matches(Regex("^[0-9]{6}$"))) { "Backup PIN must be strictly 6 numeric digits." }
 
@@ -213,7 +214,8 @@ object HardwareSplitShareCustodyManager {
         } else {
             val pqPub = when {
                 pqPublicKeyOverride != null && pqPublicKeyOverride.isNotEmpty() -> pqPublicKeyOverride
-                useClientPqKeyWrapping || requirePqProtection -> getPqBackupPublicKey(context, accountId)
+                requirePqProtection -> getPqBackupPublicKey(context, accountId)
+                useClientPqKeyWrapping || autoSealIfPqIdentityArmed -> getPqBackupPublicKey(context, accountId)
                 else -> null
             }
             if (requirePqProtection && pqPub == null) {
@@ -264,6 +266,42 @@ object HardwareSplitShareCustodyManager {
         } finally {
             SecureZeroizer.wipe(shareA)
             SecureZeroizer.wipe(shareB)
+            SecureZeroizer.wipe(salt)
+        }
+    }
+
+    /**
+     * Re-wraps an already-decrypted [existingChatBackupKey] under [newPin6] + fresh [oprfHardeningSecret]
+     * without overwriting existing StrongBox split-shares yet, so callers can commit server rotation first.
+     */
+    fun wrapExistingChatKeyForPinRotation(
+        context: Context,
+        accountId: String,
+        newPin6: String,
+        existingChatBackupKey: ByteArray,
+        oprfHardeningSecret: ByteArray?,
+        preservePqProtection: Boolean
+    ): WrappedKeyBundle {
+        require(newPin6.matches(Regex("^[0-9]{6}$"))) { "Backup PIN must be strictly 6 numeric digits." }
+        val pqPub = if (preservePqProtection) getPqBackupPublicKey(context, accountId) else null
+        if (preservePqProtection && pqPub == null) {
+            throw PqBackupIdentityRequiredException(
+                "Enter your 24-word Sovereign Recovery Phrase to re-wrap post-quantum chat backups."
+            )
+        }
+        val random = SecureRandom()
+        val salt = ByteArray(16).also { random.nextBytes(it) }
+        return try {
+            wrapChatKeyWithSecrets(
+                accountId = accountId,
+                pin6 = newPin6,
+                chatBackupKey = existingChatBackupKey,
+                salt = salt,
+                oprfHardeningSecret = oprfHardeningSecret,
+                pqPublicKey = pqPub,
+                random = random
+            )
+        } finally {
             SecureZeroizer.wipe(salt)
         }
     }

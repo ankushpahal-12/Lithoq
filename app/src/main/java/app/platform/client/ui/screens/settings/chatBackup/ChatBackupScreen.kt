@@ -13,6 +13,7 @@ import app.platform.client.ui.screens.settings.chatBackup.sheets.BackupNotConnec
 import app.platform.client.ui.screens.settings.chatBackup.sheets.BackupProgressSheet
 import app.platform.client.ui.screens.settings.chatBackup.sheets.ChangeBackupPinSheet
 import app.platform.client.ui.screens.settings.chatBackup.sheets.DeleteCloudBackupSheet
+import app.platform.client.ui.screens.settings.chatBackup.sheets.NarrowHistoryConfirmSheet
 import app.platform.client.ui.screens.settings.chatBackup.sheets.RestoreBackupPinSheet
 import app.platform.client.ui.screens.settings.chatBackup.sheets.SetUnifiedBackupPinSheet
 import app.platform.client.ui.screens.settings.chatBackup.sheets.StorageConnectPickerSheet
@@ -130,6 +131,14 @@ fun ChatBackupScreen(
         isOpen = chatBackup.activeSheet == ChatBackupSheet.CHANGE_PIN,
         uiState = uiState,
         callbacks = callbacks
+    )
+
+    NarrowHistoryConfirmSheet(
+        isOpen = chatBackup.activeSheet == ChatBackupSheet.NARROW_HISTORY_CONFIRM,
+        warningMessage = chatBackup.pendingNarrowWarningMessage
+            ?: "This will replace a larger cloud history backup with a narrower snapshot on next upload.",
+        onConfirmNarrow = callbacks.onConfirmNarrowDateRange,
+        onKeepCurrent = callbacks.onCancelNarrowDateRange
     )
 
     DeleteCloudBackupSheet(

@@ -9,6 +9,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
@@ -32,6 +33,98 @@ class ByoWebDavDriver(
         val objectRef: String,
         val sizeBytes: Long
     )
+
+    data class WebDavProbeResult(
+        val normalizedUrl: String,
+        val davHeaderPresent: Boolean,
+        val httpStatusCode: Int
+    )
+
+    suspend fun probeConnection(
+        config: BackupStoragePreferences.WebDavConfig
+    ): WebDavProbeResult = withContext(Dispatchers.IO) {
+        val baseUrl = normalizeAndValidateServerUrl(config.serverUrl)
+        val cleanUser = config.username.trim()
+        require(cleanUser.isNotEmpty() && config.appPassword.isNotEmpty()) {
+            "WebDAV username and app password are required."
+        }
+        val authHeader = Credentials.basic(cleanUser, config.appPassword, StandardCharsets.UTF_8)
+
+        val optionsReq = Request.Builder()
+            .url("$baseUrl/")
+            .header("Authorization", authHeader)
+            .method("OPTIONS", null)
+            .build()
+
+        var optionsOk = false
+        var optionsCode = 0
+        var davHeaderPresent = false
+        httpClient.newCall(optionsReq).execute().use { resp ->
+            optionsCode = resp.code
+            if (resp.code == 401 || resp.code == 403) {
+                throw WebDavUnauthorizedException(
+                    "WebDAV authentication failed (HTTP ${resp.code}). Verify your username and app password."
+                )
+            }
+            if (resp.code == 404) {
+                throw WebDavNotFoundException("WebDAV folder URL not found (HTTP 404). Check the path.")
+            }
+            if (resp.code in 300..399) {
+                throw SecurityException(
+                    "WebDAV server redirected (HTTP ${resp.code}). Enter the final HTTPS WebDAV folder URL."
+                )
+            }
+            davHeaderPresent = !resp.header("DAV").isNullOrBlank()
+            optionsOk = resp.isSuccessful
+            if (!optionsOk && resp.code != 405 && resp.code != 501) {
+                val errBody = resp.body?.string().orEmpty()
+                throwIfWebDavError(resp.code, errBody)
+            }
+        }
+
+        val propfindXml = """<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:prop></d:propfind>"""
+            .toRequestBody("application/xml; charset=utf-8".toMediaType())
+        val propfindReq = Request.Builder()
+            .url("$baseUrl/")
+            .header("Authorization", authHeader)
+            .header("Depth", "0")
+            .method("PROPFIND", propfindXml)
+            .build()
+
+        httpClient.newCall(propfindReq).execute().use { resp ->
+            val davHeaderProp = !resp.header("DAV").isNullOrBlank()
+            davHeaderPresent = davHeaderPresent || davHeaderProp
+            if (resp.code == 404) {
+                throw WebDavNotFoundException("WebDAV folder not found (HTTP 404). Verify your target directory exists.")
+            }
+            if (resp.code in 300..399) {
+                throw SecurityException(
+                    "WebDAV server redirected (HTTP ${resp.code}). Enter the final HTTPS WebDAV folder URL."
+                )
+            }
+            if (resp.code == 207 || resp.isSuccessful) {
+                return@use WebDavProbeResult(
+                    normalizedUrl = baseUrl,
+                    davHeaderPresent = davHeaderPresent,
+                    httpStatusCode = resp.code
+                )
+            }
+            if ((resp.code == 405 || resp.code == 501) && optionsOk && davHeaderPresent) {
+                return@use WebDavProbeResult(
+                    normalizedUrl = baseUrl,
+                    davHeaderPresent = true,
+                    httpStatusCode = optionsCode
+                )
+            }
+            val errBody = resp.body?.string().orEmpty()
+            throwIfWebDavError(resp.code, errBody)
+            WebDavProbeResult(
+                normalizedUrl = baseUrl,
+                davHeaderPresent = davHeaderPresent,
+                httpStatusCode = resp.code
+            )
+        }
+    }
 
     fun normalizeAndValidateServerUrl(rawUrl: String): String {
         val trimmed = rawUrl.trim().trimEnd('/')

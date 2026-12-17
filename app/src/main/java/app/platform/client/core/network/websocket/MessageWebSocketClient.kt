@@ -9,8 +9,11 @@ import app.platform.client.core.diagnostics.FaultSource
 import app.platform.client.core.diagnostics.GlobalFaultHandler
 import app.platform.client.core.network.NetworkEnvironmentConfig
 import app.platform.client.core.network.NetworkModule
+import app.platform.client.core.network.interceptor.SessionRefreshCoordinator
+import app.platform.client.core.network.interceptor.TokenRefreshOutcome
 import app.platform.client.core.network.transport.CensorshipResilientTransportManager
 import app.platform.client.core.security.antiforensic.SecureZeroizer
+import app.platform.client.core.security.sim.SimBindingManager
 import app.platform.client.core.security.suicide.SuicideWiper
 import app.platform.client.core.session.SessionManager
 import kotlinx.coroutines.*
@@ -28,7 +31,7 @@ import okhttp3.WebSocketListener
 import okio.ByteString
 import okio.ByteString.Companion.toByteString
 import java.security.SecureRandom
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 enum class WebSocketConnectionState {
     DISCONNECTED,
@@ -91,18 +94,22 @@ class MessageWebSocketClient private constructor(
     private var lastOutboundActivityTime: Long = System.currentTimeMillis()
 
     private var reconnectJob: Job? = null
+    private var refreshJob: Job? = null
     private var chaffJob: Job? = null
     private var reconnectAttempts = 0
+    private val consecutiveAuthFailures = AtomicInteger(0)
 
     val isConnected: Boolean get() = _connectionState.value == WebSocketConnectionState.CONNECTED
 
     /**
      * Initiates the authenticated binary WebSocket connection to messaging-service.
+     * Proactively refreshes expiring 15-minute access tokens on IO before handshaking.
      */
     @Synchronized
     fun connect() {
-        if (app.platform.client.core.security.sim.SimBindingManager.isSessionHardLocked(context) ||
-            app.platform.client.core.security.sim.SimBindingManager.isSimMissingOrMismatched(context)
+        if (SimBindingManager.isSessionHardLocked(context) ||
+            SimBindingManager.isSimMissingOrMismatched(context) ||
+            SimBindingManager.isAwaitingSimReadiness(context)
         ) {
             _connectionState.value = WebSocketConnectionState.DISCONNECTED
             return
@@ -112,12 +119,10 @@ class MessageWebSocketClient private constructor(
             _connectionState.value == WebSocketConnectionState.REVOKED_OR_TOMBSTONED) {
             return
         }
-
-        isExplicitlyClosed = false
-        _connectionState.value = WebSocketConnectionState.CONNECTING
-
-        val token = sessionManager.getAccessToken()
-        val deviceId = sessionManager.getDeviceId()
+        if (!sessionManager.isLoggedIn()) {
+            _connectionState.value = WebSocketConnectionState.DISCONNECTED
+            return
+        }
 
         val baseWsUrl = NetworkModule.messagingWsUrl
         if (!NetworkEnvironmentConfig.isDebugBuild && !baseWsUrl.startsWith("wss://", ignoreCase = true)) {
@@ -134,6 +139,66 @@ class MessageWebSocketClient private constructor(
             throw SecurityException(errMsg)
         }
 
+        isExplicitlyClosed = false
+        val token = sessionManager.getAccessToken()
+        if (!sessionManager.isDemoSession() &&
+            SessionRefreshCoordinator.isAccessTokenExpiringSoon(token, sessionManager.getExpiresAt())
+        ) {
+            _connectionState.value = WebSocketConnectionState.CONNECTING
+            refreshJob?.cancel()
+            refreshJob = scope.launch {
+                val outcome = SessionRefreshCoordinator.ensureFreshAccessTokenBlocking(
+                    sessionManager = sessionManager,
+                    tokenApiProvider = { NetworkModule.getIdentityApiService(context) },
+                    forceRefresh = false,
+                    expectedOldToken = token,
+                    integrityProvider = NetworkModule.createRefreshIntegrityProvider(context)
+                )
+                handleRefreshOutcomeForConnect(outcome)
+            }
+            return
+        }
+
+        _connectionState.value = WebSocketConnectionState.CONNECTING
+        openWebSocketLocked(baseWsUrl, token)
+    }
+
+    @Synchronized
+    private fun handleRefreshOutcomeForConnect(outcome: TokenRefreshOutcome) {
+        if (isExplicitlyClosed ||
+            _connectionState.value == WebSocketConnectionState.REVOKED_OR_TOMBSTONED ||
+            SimBindingManager.isSessionHardLocked(context) ||
+            SimBindingManager.isSimMissingOrMismatched(context) ||
+            SimBindingManager.isAwaitingSimReadiness(context) ||
+            !sessionManager.isLoggedIn()
+        ) {
+            if (_connectionState.value != WebSocketConnectionState.REVOKED_OR_TOMBSTONED) {
+                _connectionState.value = WebSocketConnectionState.DISCONNECTED
+            }
+            return
+        }
+        when (outcome) {
+            is TokenRefreshOutcome.ValidToken -> {
+                val baseWsUrl = NetworkModule.messagingWsUrl
+                if (!NetworkEnvironmentConfig.isDebugBuild && !baseWsUrl.startsWith("wss://", ignoreCase = true)) {
+                    _connectionState.value = WebSocketConnectionState.DISCONNECTED
+                    return
+                }
+                openWebSocketLocked(baseWsUrl, outcome.accessToken)
+            }
+            is TokenRefreshOutcome.TransientFailure -> {
+                _connectionState.value = WebSocketConnectionState.DISCONNECTED
+                scheduleReconnect()
+            }
+            is TokenRefreshOutcome.HardRevoked,
+            TokenRefreshOutcome.NotLoggedIn -> {
+                _connectionState.value = WebSocketConnectionState.DISCONNECTED
+            }
+        }
+    }
+
+    private fun openWebSocketLocked(baseWsUrl: String, token: String?) {
+        val deviceId = sessionManager.getDeviceId()
         val (resolvedWsUrl, hostHeaderOverride) = CensorshipResilientTransportManager.resolveWebSocketTarget(baseWsUrl)
 
         val requestBuilder = Request.Builder()
@@ -177,7 +242,11 @@ class MessageWebSocketClient private constructor(
     fun disconnect() {
         isExplicitlyClosed = true
         stopChaffStreamer()
+        refreshJob?.cancel()
+        refreshJob = null
         reconnectJob?.cancel()
+        reconnectJob = null
+        consecutiveAuthFailures.set(0)
         webSocket?.close(NORMAL_CLOSURE_STATUS, "Client disconnected normally")
         webSocket = null
         _connectionState.value = WebSocketConnectionState.DISCONNECTED
@@ -210,13 +279,14 @@ class MessageWebSocketClient private constructor(
     }
 
     private fun createListener() = object : WebSocketListener() {
-        override fun onOpen(ws: WebSocket, response: Response) {
+        override fun onOpen(webSocket: WebSocket, response: Response) {
             _connectionState.value = WebSocketConnectionState.CONNECTED
             reconnectAttempts = 0
+            consecutiveAuthFailures.set(0)
             startChaffStreamer()
         }
 
-        override fun onMessage(ws: WebSocket, bytes: ByteString) {
+        override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
             val rawBytes = bytes.toByteArray()
             if (rawBytes.size != CryptoFramePadder.EXACT_FRAME_SIZE) {
                 SecureZeroizer.wipe(rawBytes)
@@ -237,11 +307,11 @@ class MessageWebSocketClient private constructor(
             }
         }
 
-        override fun onClosing(ws: WebSocket, code: Int, reason: String) {
-            ws.close(NORMAL_CLOSURE_STATUS, null)
+        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+            webSocket.close(NORMAL_CLOSURE_STATUS, null)
         }
 
-        override fun onClosed(ws: WebSocket, code: Int, reason: String) {
+        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
             stopChaffStreamer()
             if (code == HARDWARE_TOMBSTONE_STATUS || reason.contains("REVOKED", ignoreCase = true)) {
                 _connectionState.value = WebSocketConnectionState.REVOKED_OR_TOMBSTONED
@@ -252,9 +322,9 @@ class MessageWebSocketClient private constructor(
             }
         }
 
-        override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
+        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
             stopChaffStreamer()
-            val corrId = response?.header("X-Correlation-Id") ?: ws.request().header("X-Correlation-Id")
+            val corrId = response?.header("X-Correlation-Id") ?: webSocket.request().header("X-Correlation-Id")
             val statusCode = response?.code
             val isPinningViolation = t is javax.net.ssl.SSLPeerUnverifiedException
             val isCensorshipSignal = !isPinningViolation && (
@@ -268,7 +338,7 @@ class MessageWebSocketClient private constructor(
                 val reason = if (statusCode == 451) "WS HTTP 451" else "WS ${t.javaClass.simpleName}"
                 CensorshipResilientTransportManager.recordCensorshipFailureAndFailover(
                     context = context,
-                    failedHost = ws.request().url.host,
+                    failedHost = webSocket.request().url.host,
                     reason = reason
                 )
             }
@@ -279,7 +349,7 @@ class MessageWebSocketClient private constructor(
                     message = t.message ?: response?.message ?: "WebSocket connection failure",
                     correlationId = corrId,
                     severity = if (isPinningViolation) FaultSeverity.CRITICAL else FaultSeverity.ERROR,
-                    endpointOrComponent = "WS ${ws.request().url.encodedPath}",
+                    endpointOrComponent = "WS ${webSocket.request().url.encodedPath}",
                     httpStatus = statusCode,
                     throwable = t,
                     surfaceAlert = isPinningViolation
@@ -288,7 +358,51 @@ class MessageWebSocketClient private constructor(
             if (response?.code == 403) {
                 _connectionState.value = WebSocketConnectionState.REVOKED_OR_TOMBSTONED
                 SuicideWiper.wipeStorageWithoutExit(context)
+            } else if (statusCode == 401) {
+                _connectionState.value = WebSocketConnectionState.DISCONNECTED
+                val failedToken = webSocket.request().header("Authorization")?.let { header ->
+                    if (header.startsWith("Bearer ", ignoreCase = true)) {
+                        header.substring(7).trim()
+                    } else {
+                        header.trim()
+                    }
+                }?.takeIf { it.isNotEmpty() }
+                if (isExplicitlyClosed || !sessionManager.isLoggedIn() || sessionManager.isDemoSession()) {
+                    return
+                }
+                val authFailureAttempt = consecutiveAuthFailures.incrementAndGet()
+                if (authFailureAttempt <= 2) {
+                    refreshJob?.cancel()
+                    refreshJob = scope.launch {
+                        val outcome = SessionRefreshCoordinator.ensureFreshAccessTokenBlocking(
+                            sessionManager = sessionManager,
+                            tokenApiProvider = { NetworkModule.getIdentityApiService(context) },
+                            forceRefresh = true,
+                            expectedOldToken = failedToken,
+                            integrityProvider = NetworkModule.createRefreshIntegrityProvider(context)
+                        )
+                        when (outcome) {
+                            is TokenRefreshOutcome.ValidToken -> {
+                                if (!isExplicitlyClosed && sessionManager.isLoggedIn()) {
+                                    if (authFailureAttempt == 1 && outcome.accessToken != failedToken) {
+                                        connect()
+                                    } else {
+                                        scheduleReconnect()
+                                    }
+                                }
+                            }
+                            is TokenRefreshOutcome.TransientFailure -> scheduleReconnect()
+                            is TokenRefreshOutcome.HardRevoked,
+                            TokenRefreshOutcome.NotLoggedIn -> {
+                                _connectionState.value = WebSocketConnectionState.DISCONNECTED
+                            }
+                        }
+                    }
+                } else {
+                    scheduleReconnect()
+                }
             } else {
+                consecutiveAuthFailures.set(0)
                 _connectionState.value = WebSocketConnectionState.DISCONNECTED
                 scheduleReconnect()
             }
@@ -365,7 +479,10 @@ class MessageWebSocketClient private constructor(
     }
 
     private fun scheduleReconnect() {
-        if (isExplicitlyClosed || _connectionState.value == WebSocketConnectionState.REVOKED_OR_TOMBSTONED) {
+        if (isExplicitlyClosed ||
+            _connectionState.value == WebSocketConnectionState.REVOKED_OR_TOMBSTONED ||
+            !sessionManager.isLoggedIn()
+        ) {
             return
         }
 

@@ -49,6 +49,10 @@ data class NotificationPreferences(
         return mutedUntilEpochMs == Long.MAX_VALUE || mutedUntilEpochMs > nowMs
     }
 
+    fun canDeliverReminder(nowMs: Long = System.currentTimeMillis()): Boolean {
+        return notificationsEnabled && !isMutedNow(nowMs)
+    }
+
     fun remainingMuteMillis(nowMs: Long = System.currentTimeMillis()): Long {
         return when {
             mutedUntilEpochMs == Long.MAX_VALUE -> Long.MAX_VALUE
@@ -156,13 +160,21 @@ object NotificationPreferencesManager {
         current: NotificationPreferences
     ): NotificationPreferences {
         val now = System.currentTimeMillis()
-        if (current.mutedUntilEpochMs in 1L until Long.MAX_VALUE && current.mutedUntilEpochMs <= now) {
-            val cleared = current.copy(mutedUntilEpochMs = 0L)
-            persist(context, cleared)
-            _preferencesFlow.value = cleared
-            return cleared
+        if (current.mutedUntilEpochMs !in 1L until Long.MAX_VALUE || current.mutedUntilEpochMs > now) {
+            return current
         }
-        return current
+        return synchronized(lock) {
+            val latest = _preferencesFlow.value
+            val checkNow = System.currentTimeMillis()
+            if (latest.mutedUntilEpochMs in 1L until Long.MAX_VALUE && latest.mutedUntilEpochMs <= checkNow) {
+                val cleared = latest.copy(mutedUntilEpochMs = 0L)
+                persist(context, cleared)
+                _preferencesFlow.value = cleared
+                cleared
+            } else {
+                latest
+            }
+        }
     }
 
     fun setNotificationsEnabled(context: Context, enabled: Boolean): NotificationPreferences {
@@ -189,6 +201,30 @@ object NotificationPreferencesManager {
 
     fun unmute(context: Context): NotificationPreferences {
         return update(context) { it.copy(mutedUntilEpochMs = 0L) }
+    }
+
+    /**
+     * When a user schedules a chat message reminder while notifications are disabled or quiet hours
+     * are active, automatically restores active notifications so scheduled alerts can deliver.
+     */
+    fun ensureActiveForReminder(
+        context: Context,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        var changed = false
+        update(context) { current ->
+            val shouldUpdate = !current.canDeliverReminder(nowMs)
+            changed = shouldUpdate
+            if (shouldUpdate) {
+                current.copy(
+                    notificationsEnabled = true,
+                    mutedUntilEpochMs = 0L
+                )
+            } else {
+                current
+            }
+        }
+        return changed
     }
 
     fun recordPushTokenSynced(

@@ -1,7 +1,9 @@
 package app.platform.client.repository
 
 import android.content.Context
+import app.platform.client.core.crypto.oprf.HashToCurveSecp256r1
 import app.platform.client.core.crypto.oprf.OprfClient
+import app.platform.client.core.crypto.vault.BackupEnclaveOprfClient
 import app.platform.client.core.database.dao.ContactDao
 import app.platform.client.core.database.dao.ContactRecord
 import app.platform.client.core.database.engine.LithoqDatabase
@@ -10,7 +12,6 @@ import app.platform.client.core.network.api.ContactDiscoveryRequest
 import app.platform.client.core.network.api.ContactDiscoveryResponse
 import app.platform.client.core.network.api.DiscoveredUserDto
 import app.platform.client.core.network.api.IdentityApiService
-import app.platform.client.core.network.api.OprfBatchEvaluateRequest
 import app.platform.client.core.network.api.PeerProfileResponse
 import app.platform.client.core.network.model.NetworkResult
 import app.platform.client.core.session.SessionManager
@@ -18,6 +19,7 @@ import app.platform.client.ui.screens.chat.components.ContactEntry
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.security.MessageDigest
+import java.util.Base64
 
 /**
  * Result of resolving a peer by @username or canonical account ID via identity-service.
@@ -42,6 +44,10 @@ class ContactRepository(
     private val apiService: IdentityApiService? = null
 ) {
 
+    private companion object {
+        const val DISCOVERY_BATCH_CHUNK_SIZE = 250
+    }
+
     private fun getService(context: Context): IdentityApiService {
         return apiService ?: NetworkModule.getIdentityApiService(context)
     }
@@ -62,16 +68,56 @@ class ContactRepository(
     }
 
     /**
-     * Dispatches a batch of blinded points to backend EC-OPRF engine.
-     * Uses NetworkModule.execute for automatic offline guards and typed error handling.
+     * Dispatches a batch of blinded points to backend V2 Threshold VOPRF engine
+     * strictly wrapped inside an ML-KEM-1024 + AES-256-GCM envelope with signed K_pub
+     * and batched Chaum-Pedersen DLEQ proof verification.
      */
     suspend fun evaluateOprfBatch(
         context: Context,
         blindedPointsBase64: List<String>
     ): NetworkResult<List<String>> {
-        val request = OprfBatchEvaluateRequest(blindedPoints = blindedPointsBase64)
-        val result = NetworkModule.execute(context) { api ->
-            api.evaluateOprfBatch(request)
+        val accountId = SessionManager.getInstance(context).getAccountId()?.trim().orEmpty()
+        if (accountId.isBlank()) {
+            return NetworkResult.Failure.NetworkError(
+                IllegalStateException("Authenticated session required for contact discovery.")
+            )
+        }
+        val result = if (apiService != null) {
+            try {
+                val res = BackupEnclaveOprfClient.evaluateContactsWithPqcEnvelope(
+                    context = context,
+                    service = apiService,
+                    accountId = accountId,
+                    blindedPointsBase64 = blindedPointsBase64,
+                    oprfVersion = 2
+                )
+                if (res.isSuccessful && res.body() != null) {
+                    NetworkResult.Success(res.body()!!)
+                } else if (res.code() == 429) {
+                    NetworkResult.Failure.RateLimited(
+                        res.headers()["Retry-After"]?.toLongOrNull()
+                    )
+                } else {
+                    val errText = runCatching { res.errorBody()?.string() }.getOrNull()
+                    NetworkResult.Failure.HttpError(
+                        code = res.code(),
+                        rawError = errText,
+                        message = errText?.takeIf { it.isNotBlank() } ?: "OPRF Evaluation failed (HTTP ${res.code()})."
+                    )
+                }
+            } catch (e: Exception) {
+                NetworkResult.Failure.NetworkError(e)
+            }
+        } else {
+            NetworkModule.execute(context) { api ->
+                BackupEnclaveOprfClient.evaluateContactsWithPqcEnvelope(
+                    context = context,
+                    service = api,
+                    accountId = accountId,
+                    blindedPointsBase64 = blindedPointsBase64,
+                    oprfVersion = 2
+                )
+            }
         }
 
         return when (result) {
@@ -90,16 +136,16 @@ class ContactRepository(
     ): NetworkResult<ContactDiscoveryResponse> {
         val request = ContactDiscoveryRequest(lookupHashes = lookupHashesBase64)
         return NetworkModule.execute(context) { api ->
-            api.discoverContacts(request)
+            (apiService ?: api).discoverContacts(request)
         }
     }
 
     /**
-     * Executes the end-to-end 2-pass EC-OPRF Blind Address Book Discovery protocol:
-     * 1. Client blinds contacts using ephemeral random scalars r (r * HashToCurve(contact))
-     * 2. Server evaluates blinded points (k * (r * P)) without learning any contact
-     * 3. Client unblinds using r^-1 and computes final deterministic lookup hashes
-     * 4. Server matches registered accounts and returns public profiles
+     * Executes the end-to-end 2-pass VOPRF V2 Blind Address Book Discovery protocol:
+     * 1. Client canonicalizes to E.164/email, hashes via RFC 9380 SSWU V2, and blinds (r * P)
+     * 2. Server evaluates inside ML-KEM-1024 envelope and returns (c, s) DLEQ proof against signed K_pub
+     * 3. Client verifies DLEQ, unblinds using r^-1, computes SHA-256("OPRF_LOOKUP_V2:" || C || canonical)
+     * 4. Server matches registered accounts while filtering blocked pairs cleanly
      * 5. Client persists discovered contacts into encrypted SQLCipher ContactDao
      */
     suspend fun syncContactsWithServer(
@@ -107,61 +153,87 @@ class ContactRepository(
         rawContacts: List<String>
     ): Result<List<DiscoveredUserDto>> = withContext(Dispatchers.IO) {
         try {
-            if (rawContacts.isEmpty()) {
+            val canonicalContacts = rawContacts
+                .asSequence()
+                .mapNotNull { raw ->
+                    HashToCurveSecp256r1.normalizeStrictContactOrNull(raw)
+                        ?: raw.trim().takeIf { it.isNotEmpty() }
+                }
+                .distinct()
+                .toList()
+
+            if (canonicalContacts.isEmpty()) {
                 return@withContext Result.success(emptyList())
             }
 
-            // 1. Blind all candidate phone numbers / identifiers using random scalars
-            val blindedContacts = OprfClient.blindBatch(rawContacts)
-            val blindedPointsBase64 = blindedContacts.map { it.blindedPointBase64 }
-
-            // 2. Call backend /contacts/oprf-evaluate
-            val oprfResult = evaluateOprfBatch(context, blindedPointsBase64)
-            if (oprfResult !is NetworkResult.Success) {
-                return@withContext Result.failure(Exception("OPRF Evaluation failed"))
-            }
-
-            val evaluatedPoints = oprfResult.data
-            if (evaluatedPoints.size != blindedContacts.size) {
-                return@withContext Result.failure(Exception("Mismatched OPRF points count"))
-            }
-
-            // 3. Unblind evaluated points & compute client lookup hashes
-            val lookupHashesBase64 = mutableListOf<String>()
-            val lookupHashToBlinded = mutableMapOf<String, OprfClient.BlindedContact>()
-
-            for (i in blindedContacts.indices) {
-                val blinded = blindedContacts[i]
-                val evaluated = evaluatedPoints[i]
-                val lookupHash = OprfClient.unblindAndComputeLookupHash(blinded, evaluated)
-                val hashB64 = java.util.Base64.getEncoder().encodeToString(lookupHash)
-                lookupHashesBase64.add(hashB64)
-                lookupHashToBlinded[hashB64] = blinded
-            }
-
-            // 4. Query backend for matches via /contacts/discover
-            val discoverResult = discoverContacts(context, lookupHashesBase64)
-            if (discoverResult !is NetworkResult.Success) {
-                return@withContext Result.failure(Exception("Contact discovery matching failed"))
-            }
-
-            val discoveredUsers = discoverResult.data.users
+            val b64Encoder = Base64.getEncoder()
+            val discoveredByAccountId = LinkedHashMap<String, DiscoveredUserDto>()
             val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
             val contactDao = ContactDao(db)
 
-            // 5. Save all verified contacts into SQLCipher local storage
-            for (user in discoveredUsers) {
-                persistDiscoveredContactRecord(
-                    contactDao = contactDao,
-                    accountId = user.accountId,
-                    displayName = user.displayName,
-                    username = user.username
-                )
+            for (chunk in canonicalContacts.chunked(DISCOVERY_BATCH_CHUNK_SIZE)) {
+                // 1. Blind normalized contacts with fresh random scalars using RFC 9380 SSWU V2
+                val blindedContacts = OprfClient.blindBatchV2(chunk)
+                val blindedPointsBase64 = blindedContacts.map { it.blindedPointBase64 }
+
+                // 2. Evaluate inside ML-KEM-1024 envelope + verify RSA/ML-DSA-44 K_pub + verify DLEQ proof
+                val oprfResult = evaluateOprfBatch(context, blindedPointsBase64)
+                if (oprfResult !is NetworkResult.Success) {
+                    val failure = oprfResult as NetworkResult.Failure
+                    persistVerifiedUsers(contactDao, discoveredByAccountId.values)
+                    return@withContext Result.failure(Exception(failure.message))
+                }
+
+                val evaluatedPoints = oprfResult.data
+                if (evaluatedPoints.size != blindedContacts.size) {
+                    persistVerifiedUsers(contactDao, discoveredByAccountId.values)
+                    return@withContext Result.failure(Exception("Mismatched OPRF points count"))
+                }
+
+                // 3. Strictly validate evaluated points, unblind, and compute V2 lookup hashes
+                val lookupHashesBase64 = ArrayList<String>(blindedContacts.size)
+                for (i in blindedContacts.indices) {
+                    val lookupHash = OprfClient.unblindAndComputeLookupHashV2(
+                        blinded = blindedContacts[i],
+                        evaluatedPointBase64 = evaluatedPoints[i]
+                    )
+                    lookupHashesBase64.add(b64Encoder.encodeToString(lookupHash))
+                }
+
+                // 4. Query backend for matches via /contacts/discover
+                val discoverResult = discoverContacts(context, lookupHashesBase64)
+                if (discoverResult !is NetworkResult.Success) {
+                    val failure = discoverResult as NetworkResult.Failure
+                    persistVerifiedUsers(contactDao, discoveredByAccountId.values)
+                    return@withContext Result.failure(Exception(failure.message))
+                }
+
+                for (user in discoverResult.data.users) {
+                    val key = user.accountId.trim().uppercase()
+                    if (key.isNotEmpty()) {
+                        discoveredByAccountId.putIfAbsent(key, user)
+                    }
+                }
             }
+
+            val discoveredUsers = discoveredByAccountId.values.toList()
+            // 5. Save all verified contacts into SQLCipher local storage
+            persistVerifiedUsers(contactDao, discoveredUsers)
 
             Result.success(discoveredUsers)
         } catch (e: Exception) {
             Result.failure(e)
+        }
+    }
+
+    private fun persistVerifiedUsers(contactDao: ContactDao, users: Collection<DiscoveredUserDto>) {
+        for (user in users) {
+            persistDiscoveredContactRecord(
+                contactDao = contactDao,
+                accountId = user.accountId,
+                displayName = user.displayName,
+                username = user.username
+            )
         }
     }
 
@@ -406,9 +478,9 @@ class ContactRepository(
                 while (it.moveToNext()) {
                     if (numberIdx >= 0) {
                         val raw = it.getString(numberIdx)
-                        val sanitized = raw?.replace("\\s+".toRegex(), "")?.replace("-", "")
-                        if (!sanitized.isNullOrBlank()) {
-                            contacts.add(sanitized)
+                        val canonical = HashToCurveSecp256r1.normalizeStrictContactOrNull(raw)
+                        if (!canonical.isNullOrBlank()) {
+                            contacts.add(canonical)
                         }
                     }
                 }

@@ -24,6 +24,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.platform.client.core.network.NetworkEnvironmentConfig
+import app.platform.client.core.security.suicide.DuressSecurityManager
 import app.platform.client.ui.screens.settings.SettingsUiState
 import app.platform.client.ui.screens.settings.SettingsViewModel
 import app.platform.client.ui.theme.LithoqMetrics
@@ -563,6 +564,56 @@ fun DuressPinBottomSheet(
             borderColor = amberWarning.copy(alpha = 0.35f),
             textColor = Color(0xFF92400E)
         )
+
+        if (uiState.isAppLockEnabled) {
+            OutlinedTextField(
+                value = uiState.currentAppLockPinInput,
+                onValueChange = { viewModel.onCurrentAppLockPinChanged(it) },
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("Current App Unlock PIN (required to edit or disable)") },
+                singleLine = true,
+                enabled = !isBusy,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                shape = RoundedCornerShape(12.dp)
+            )
+        }
+
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                text = "Auto-Lock Timeout",
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = Color(0xFF334155)
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                DuressSecurityManager.AppLockTimeout.entries.forEach { option ->
+                    val selected = uiState.appLockTimeout == option
+                    val shortLabel = when (option) {
+                        DuressSecurityManager.AppLockTimeout.IMMEDIATE -> "Now"
+                        DuressSecurityManager.AppLockTimeout.ONE_MINUTE -> "1 min"
+                        DuressSecurityManager.AppLockTimeout.FIVE_MINUTES -> "5 min"
+                        DuressSecurityManager.AppLockTimeout.FIFTEEN_MINUTES -> "15 min"
+                    }
+                    FilterChip(
+                        selected = selected,
+                        onClick = { viewModel.selectAppLockTimeout(context, option) },
+                        enabled = !isBusy,
+                        modifier = Modifier.weight(1f),
+                        label = {
+                            Text(
+                                text = shortLabel,
+                                fontSize = 11.5.sp,
+                                maxLines = 1
+                            )
+                        }
+                    )
+                }
+            }
+        }
 
         OutlinedTextField(
             value = uiState.appLockPinInput,

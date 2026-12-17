@@ -387,7 +387,7 @@ fun ProfileScreen(
                     subtitle = "Mobile number • Tap to change",
                     iconTint = textSecondary,
                     horizontalPadding = metrics.screenPaddingH,
-                    onClick = { viewModel.openContactMigrationSheet() }
+                    onClick = { viewModel.openContactMigrationSheet(context) }
                 )
 
                 ProfileActionRow(

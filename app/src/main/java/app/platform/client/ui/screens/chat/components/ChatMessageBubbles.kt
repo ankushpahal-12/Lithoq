@@ -89,7 +89,8 @@ fun ReceivedMessageBubble(
     isBlockedSender: Boolean = false,
     isBlockedReplyTarget: Boolean = message.isReplyTargetBlocked,
     isBlockedReplyPeeked: Boolean = false,
-    onToggleBlockedReplyPeek: (() -> Unit)? = null
+    onToggleBlockedReplyPeek: (() -> Unit)? = null,
+    hasReminder: Boolean = false
 ) {
     val context = LocalContext.current
     val metrics = LithoqMetrics
@@ -241,6 +242,7 @@ fun ReceivedMessageBubble(
                     ReceivedMessageMetaRow(
                         message = message,
                         metaColor = metaColor,
+                        hasReminder = hasReminder,
                         modifier = Modifier.align(Alignment.End)
                     )
                 } else {
@@ -261,7 +263,8 @@ fun ReceivedMessageBubble(
                         metaContent = {
                             ReceivedMessageMetaRow(
                                 message = message,
-                                metaColor = metaColor
+                                metaColor = metaColor,
+                                hasReminder = hasReminder
                             )
                         }
                     )
@@ -275,13 +278,24 @@ fun ReceivedMessageBubble(
 private fun ReceivedMessageMetaRow(
     message: ChatMessage,
     metaColor: Color,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    hasReminder: Boolean = false
 ) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.End,
         modifier = modifier
     ) {
+        if (hasReminder) {
+            Icon(
+                imageVector = Icons.Default.Alarm,
+                contentDescription = "Reminder scheduled",
+                tint = Color(0xFF1E758C),
+                modifier = Modifier
+                    .size(11.dp)
+                    .padding(end = 2.dp)
+            )
+        }
         if (message.isPinned) {
             Icon(
                 imageVector = Icons.Default.PushPin,
@@ -355,7 +369,8 @@ fun SentMessageBubble(
     onLinkClick: (ChatMessage, String) -> Unit = { _, _ -> },
     isBlockedReplyTarget: Boolean = message.isReplyTargetBlocked,
     isBlockedReplyPeeked: Boolean = false,
-    onToggleBlockedReplyPeek: (() -> Unit)? = null
+    onToggleBlockedReplyPeek: (() -> Unit)? = null,
+    hasReminder: Boolean = false
 ) {
     val context = LocalContext.current
     val metrics = LithoqMetrics
@@ -427,6 +442,7 @@ fun SentMessageBubble(
                     SentMessageMetaRow(
                         message = message,
                         textSecondary = textSecondary,
+                        hasReminder = hasReminder,
                         modifier = Modifier.align(Alignment.End)
                     )
                 } else {
@@ -447,7 +463,8 @@ fun SentMessageBubble(
                         metaContent = {
                             SentMessageMetaRow(
                                 message = message,
-                                textSecondary = textSecondary
+                                textSecondary = textSecondary,
+                                hasReminder = hasReminder
                             )
                         }
                     )
@@ -461,13 +478,24 @@ fun SentMessageBubble(
 private fun SentMessageMetaRow(
     message: ChatMessage,
     textSecondary: Color,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    hasReminder: Boolean = false
 ) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.End,
         modifier = modifier
     ) {
+        if (hasReminder) {
+            Icon(
+                imageVector = Icons.Default.Alarm,
+                contentDescription = "Reminder scheduled",
+                tint = Color(0xFF145363),
+                modifier = Modifier
+                    .size(11.dp)
+                    .padding(end = 2.dp)
+            )
+        }
         if (message.isPinned) {
             Icon(
                 imageVector = Icons.Default.PushPin,

@@ -23,7 +23,10 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -33,7 +36,9 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import app.platform.client.core.crypto.vault.BackupStoragePreferences
+import app.platform.client.core.database.dao.ScheduledMessageRecord
 import app.platform.client.core.diagnostics.GlobalFaultHandler
+import app.platform.client.repository.ScheduledMessageRepository
 import app.platform.client.core.network.NetworkEnvironmentConfig
 import app.platform.client.core.notifications.SovereignNotificationChannels
 import app.platform.client.core.security.sim.SimBindingManager
@@ -46,6 +51,7 @@ import app.platform.client.ui.screens.settings.chatBackup.ChatBackupScreen
 import app.platform.client.ui.screens.settings.chatBackup.ChatBackupViewMode
 import app.platform.client.ui.screens.settings.components.*
 import app.platform.client.ui.screens.settings.notifications.NotificationSettingsDialog
+import kotlinx.coroutines.launch
 
 /**
  * Dedicated Sovereign Settings Screen.
@@ -61,11 +67,24 @@ fun SettingsScreen(
     onLogoutComplete: () -> Unit,
     onUserBlockChanged: (peerId: String, isBlocked: Boolean) -> Unit = { _, _ -> },
     onOpenBlockedUserChat: ((peerId: String, displayName: String, username: String) -> Unit)? = null,
+    onOpenSavedReminders: () -> Unit = {},
+    onOpenSavedScheduledMessages: () -> Unit = {},
     viewModel: SettingsViewModel = viewModel()
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val uiState by viewModel.uiState.collectAsState()
     val recordedFaults by GlobalFaultHandler.faults.collectAsState()
+    var activeScheduledCount by remember { mutableIntStateOf(0) }
+
+    suspend fun refreshScheduledCount() {
+        val count = runCatching {
+            ScheduledMessageRepository.getInstance()
+                .getSavedScheduledMessages(context, conversationIdFilter = null)
+                .count { it.status == ScheduledMessageRecord.STATUS_ACTIVE }
+        }.getOrDefault(0)
+        activeScheduledCount = count
+    }
 
     val bgScreen = Color.White
     val primaryTeal = Color(0xFF1E758C)
@@ -81,6 +100,13 @@ fun SettingsScreen(
 
     LaunchedEffect(Unit) {
         viewModel.loadSettings(context)
+        refreshScheduledCount()
+    }
+
+    LaunchedEffect(Unit) {
+        ScheduledMessageRepository.scheduledUpdates.collect {
+            refreshScheduledCount()
+        }
     }
 
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -88,6 +114,7 @@ fun SettingsScreen(
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 viewModel.refreshNotificationState(context)
+                scope.launch { refreshScheduledCount() }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -181,7 +208,7 @@ fun SettingsScreen(
             uiState.showPanicLockDialog -> viewModel.setPanicLockDialogVisible(false)
             uiState.showDirectP2PConfirmSheet -> viewModel.setDirectP2PConfirmSheetVisible(false)
             uiState.currentDestination == SettingsDestination.CHAT_BACKUP -> {
-                if (!isChatBackupBusy) viewModel.navigateTo(SettingsDestination.ENCRYPTION_KEYS)
+                if (!isChatBackupBusy) viewModel.navigateTo(uiState.chatBackupReturnDestination)
             }
             uiState.currentDestination != SettingsDestination.HOME -> viewModel.navigateTo(SettingsDestination.HOME)
             else -> onBackClick()
@@ -215,6 +242,7 @@ fun SettingsScreen(
                     onBackClick = onBackClick,
                     onOpenLinkedDevices = onOpenLinkedDevices,
                     onOpenEncryptionKeys = { viewModel.navigateTo(SettingsDestination.ENCRYPTION_KEYS) },
+                    onOpenChatBackup = { viewModel.openChatBackupScreen(context, SettingsDestination.HOME) },
                     onOpenCallPrivacy = {
                         viewModel.refreshCallPrivacyState(context)
                         viewModel.navigateTo(SettingsDestination.CALL_PRIVACY)
@@ -225,6 +253,9 @@ fun SettingsScreen(
                     onOpenSimBinding = { viewModel.setSimBindingDialogVisible(context, true) },
                     onOpenNotifications = { viewModel.setNotificationDialogVisible(context, true) },
                     onUnmuteNotifications = { viewModel.unmuteNotifications(context) },
+                    onOpenSavedReminders = onOpenSavedReminders,
+                    activeScheduledCount = activeScheduledCount,
+                    onOpenSavedScheduledMessages = onOpenSavedScheduledMessages,
                     onOpenWatchdog = { viewModel.setWatchdogDialogVisible(true) },
                     onOpenScreenCapture = { viewModel.setScreenCaptureSheetVisible(true) },
                     faultCount = recordedFaults.size,
@@ -240,7 +271,7 @@ fun SettingsScreen(
                     uiState = uiState,
                     onBackClick = { viewModel.navigateTo(SettingsDestination.HOME) },
                     onOpenBackupVault = { viewModel.setBackupVaultDialogVisible(context, true) },
-                    onOpenChatBackup = { viewModel.openChatBackupScreen(context) },
+                    onOpenChatBackup = { viewModel.openChatBackupScreen(context, SettingsDestination.ENCRYPTION_KEYS) },
                     onOpenDuressPin = { viewModel.setDuressDialogVisible(true) }
                 )
             }
@@ -284,13 +315,16 @@ fun SettingsScreen(
                         onSubmitRestorePin = { viewModel.downloadAndDecryptChats(context) },
                         onSubmitChangePin = { viewModel.submitChangeUnifiedPin(context) },
                         onCancelTransfer = { viewModel.cancelActiveBackupTransfer() },
-                        onConfirmDeleteCloudBackup = { viewModel.shredCloudChatBackup(context) }
+                        onConfirmDeleteCloudBackup = { viewModel.shredCloudChatBackup(context) },
+                        onConfirmNarrowDateRange = { viewModel.confirmPendingNarrowDateRange(context) },
+                        onCancelNarrowDateRange = { viewModel.dismissPendingNarrowDateRange() },
+                        onToggleSyncMaskedDriveEmail = { viewModel.toggleSyncMaskedDriveEmail(context, it) }
                     )
                 }
                 ChatBackupScreen(
                     uiState = uiState,
                     callbacks = chatBackupCallbacks,
-                    onBackToEncryption = { viewModel.navigateTo(SettingsDestination.ENCRYPTION_KEYS) }
+                    onBackToEncryption = { viewModel.navigateTo(uiState.chatBackupReturnDestination) }
                 )
             }
 
@@ -498,11 +532,15 @@ private fun SettingsHomeContent(
     onBackClick: () -> Unit,
     onOpenLinkedDevices: () -> Unit,
     onOpenEncryptionKeys: () -> Unit,
+    onOpenChatBackup: () -> Unit,
     onOpenCallPrivacy: () -> Unit,
     onOpenTransportAudit: () -> Unit,
     onOpenSimBinding: () -> Unit,
     onOpenNotifications: () -> Unit,
     onUnmuteNotifications: () -> Unit,
+    onOpenSavedReminders: () -> Unit,
+    activeScheduledCount: Int = 0,
+    onOpenSavedScheduledMessages: () -> Unit = {},
     onOpenWatchdog: () -> Unit,
     onOpenScreenCapture: () -> Unit,
     faultCount: Int,
@@ -543,6 +581,19 @@ private fun SettingsHomeContent(
                     title = "Linked devices",
                     onClick = onOpenLinkedDevices
                 )
+                val encPalette = resolveRowColors(
+                    isDanger = anyKeyShredded,
+                    isWarning = hasBackupAttention,
+                    isActive = vaultArmed || chatArmed,
+                    crimsonRed = crimsonRed,
+                    crimsonBg = crimsonBg,
+                    amberWarning = amberWarning,
+                    amberBg = amberBg,
+                    emeraldActive = emeraldActive,
+                    emeraldBg = emeraldBg,
+                    primaryTeal = primaryTeal,
+                    tealSoft = tealSoft
+                )
                 SettingsRowItem(
                     icon = Icons.Default.Shield,
                     title = "Encryption",
@@ -553,31 +604,40 @@ private fun SettingsHomeContent(
                         vaultArmed || chatArmed -> "Partial"
                         else -> "Setup"
                     },
-                    badgeContainerColor = when {
-                        anyKeyShredded -> crimsonBg
-                        hasBackupAttention -> amberBg
-                        vaultArmed || chatArmed -> emeraldBg
-                        else -> tealSoft
-                    },
-                    badgeTextColor = when {
-                        anyKeyShredded -> crimsonRed
-                        hasBackupAttention -> amberWarning
-                        vaultArmed || chatArmed -> emeraldActive
-                        else -> primaryTeal
-                    },
-                    iconTint = when {
-                        anyKeyShredded -> crimsonRed
-                        hasBackupAttention -> amberWarning
-                        vaultArmed || chatArmed -> emeraldActive
-                        else -> primaryTeal
-                    },
-                    iconBgColor = when {
-                        anyKeyShredded -> crimsonBg
-                        hasBackupAttention -> amberBg
-                        vaultArmed || chatArmed -> emeraldBg
-                        else -> tealSoft
-                    },
+                    badgeContainerColor = encPalette.bg,
+                    badgeTextColor = encPalette.fg,
+                    iconTint = encPalette.fg,
+                    iconBgColor = encPalette.bg,
                     onClick = onOpenEncryptionKeys
+                )
+                val chatShredded = uiState.chatBackupStatus?.shredded == true
+                val chatPalette = resolveRowColors(
+                    isDanger = chatShredded,
+                    isWarning = hasBackupAttention,
+                    isActive = chatArmed,
+                    crimsonRed = crimsonRed,
+                    crimsonBg = crimsonBg,
+                    amberWarning = amberWarning,
+                    amberBg = amberBg,
+                    emeraldActive = emeraldActive,
+                    emeraldBg = emeraldBg,
+                    primaryTeal = primaryTeal,
+                    tealSoft = tealSoft
+                )
+                SettingsRowItem(
+                    icon = Icons.Default.CloudUpload,
+                    title = "Chat backup",
+                    badgeText = when {
+                        chatShredded -> "Cleared"
+                        hasBackupAttention -> if (uiState.backupAttention?.code == BackupStoragePreferences.CODE_DRIVE_QUOTA_EXCEEDED) "Drive Full" else "Needs Action"
+                        chatArmed -> "Protected"
+                        else -> "Setup"
+                    },
+                    badgeContainerColor = chatPalette.bg,
+                    badgeTextColor = chatPalette.fg,
+                    iconTint = chatPalette.fg,
+                    iconBgColor = chatPalette.bg,
+                    onClick = onOpenChatBackup
                 )
             }
 
@@ -624,6 +684,26 @@ private fun SettingsHomeContent(
                             onOpenNotifications()
                         }
                     }
+                )
+                SettingsRowItem(
+                    icon = Icons.Default.Alarm,
+                    title = "Message reminders",
+                    badgeText = "Local",
+                    badgeContainerColor = tealSoft,
+                    badgeTextColor = primaryTeal,
+                    iconTint = primaryTeal,
+                    iconBgColor = tealSoft,
+                    onClick = onOpenSavedReminders
+                )
+                SettingsRowItem(
+                    icon = Icons.Default.ScheduleSend,
+                    title = "Scheduled messages",
+                    badgeText = if (activeScheduledCount > 0) "$activeScheduledCount active" else "Local",
+                    badgeContainerColor = tealSoft,
+                    badgeTextColor = primaryTeal,
+                    iconTint = primaryTeal,
+                    iconBgColor = tealSoft,
+                    onClick = onOpenSavedScheduledMessages
                 )
             }
 
@@ -770,4 +850,25 @@ private fun SettingsHomeContent(
             Spacer(modifier = Modifier.height(12.dp))
         }
     }
+}
+
+private data class StatusPalette(val fg: Color, val bg: Color)
+
+private fun resolveRowColors(
+    isDanger: Boolean,
+    isWarning: Boolean,
+    isActive: Boolean,
+    crimsonRed: Color,
+    crimsonBg: Color,
+    amberWarning: Color,
+    amberBg: Color,
+    emeraldActive: Color,
+    emeraldBg: Color,
+    primaryTeal: Color,
+    tealSoft: Color
+): StatusPalette = when {
+    isDanger -> StatusPalette(crimsonRed, crimsonBg)
+    isWarning -> StatusPalette(amberWarning, amberBg)
+    isActive -> StatusPalette(emeraldActive, emeraldBg)
+    else -> StatusPalette(primaryTeal, tealSoft)
 }

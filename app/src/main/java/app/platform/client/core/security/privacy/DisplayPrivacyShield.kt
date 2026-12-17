@@ -70,6 +70,11 @@ object DisplayPrivacyShield : Application.ActivityLifecycleCallbacks {
             WindowManager.LayoutParams.FLAG_SECURE,
             WindowManager.LayoutParams.FLAG_SECURE
         )
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+            try {
+                activity.setRecentsScreenshotEnabled(false)
+            } catch (_: Throwable) {}
+        }
     }
 
     /**

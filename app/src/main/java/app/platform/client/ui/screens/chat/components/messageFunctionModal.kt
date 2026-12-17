@@ -47,6 +47,8 @@ fun MessageFunctionModal(
     onInfo: (ChatMessage) -> Unit,
     onDeleteClick: (ChatMessage) -> Unit,
     isConfidentialChat: Boolean = false,
+    hasReminder: Boolean = false,
+    onRemindClick: (ChatMessage) -> Unit = {},
     primaryTeal: Color = Color(0xFF1E758C),
     cardWhite: Color = Color(0xFFFFFFFF),
     textPrimary: Color = Color(0xFF111B21),
@@ -188,6 +190,10 @@ fun MessageFunctionModal(
             // Action Grid: Row 1 — Reply & Star stay allowed inside Confidential chat; Copy & Forward hidden when locked
             val isViewOnce = app.platform.client.core.network.api.SovereignChunkCrypto
                 .isViewOnceDescriptor(message.text)
+            val isBurned = app.platform.client.core.network.api.SovereignChunkCrypto
+                .isBurnedViewOnceText(message.text) || message.messageType == "VIEW_ONCE_BURNED"
+            val isExpired = message.expiresAt in 1L..System.currentTimeMillis()
+            val canRemind = !isViewOnce && !isBurned && !isExpired
             val isConfidentialLocked = isConfidentialChat || message.isConfidential
             val allowCopyAndForward = !isViewOnce && !isConfidentialLocked
 
@@ -332,7 +338,21 @@ fun MessageFunctionModal(
                         }
                     )
 
-                    Spacer(modifier = Modifier.weight(1f))
+                    if (canRemind) {
+                        MessageActionButton(
+                            icon = Icons.Default.Alarm,
+                            label = if (hasReminder) "Edit alert" else "Remind me",
+                            iconTint = if (hasReminder) primaryTeal else Color(0xFF334155),
+                            textColor = if (hasReminder) primaryTeal else Color(0xFF334155),
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                onDismiss()
+                                onRemindClick(message)
+                            }
+                        )
+                    } else {
+                        Spacer(modifier = Modifier.weight(1f))
+                    }
                 }
             } else if (isConfidentialLocked && !isViewOnce) {
                 Spacer(modifier = Modifier.height(16.dp))
@@ -351,7 +371,22 @@ fun MessageFunctionModal(
                             onDeleteClick(message)
                         }
                     )
-                    Spacer(modifier = Modifier.weight(3f))
+                    if (canRemind) {
+                        MessageActionButton(
+                            icon = Icons.Default.Alarm,
+                            label = if (hasReminder) "Edit alert" else "Remind me",
+                            iconTint = if (hasReminder) primaryTeal else Color(0xFF334155),
+                            textColor = if (hasReminder) primaryTeal else Color(0xFF334155),
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                onDismiss()
+                                onRemindClick(message)
+                            }
+                        )
+                        Spacer(modifier = Modifier.weight(2f))
+                    } else {
+                        Spacer(modifier = Modifier.weight(3f))
+                    }
                 }
                 Spacer(modifier = Modifier.height(10.dp))
                 Row(

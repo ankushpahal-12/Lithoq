@@ -7,6 +7,8 @@ import app.platform.client.core.diagnostics.FaultSource
 import app.platform.client.core.diagnostics.GlobalFaultHandler
 import app.platform.client.core.network.NetworkModule
 import app.platform.client.core.network.api.NotificationEventDto
+import app.platform.client.core.network.interceptor.SessionRefreshCoordinator
+import app.platform.client.core.network.interceptor.TokenRefreshOutcome
 import app.platform.client.core.network.transport.CensorshipResilientTransportManager
 import app.platform.client.core.session.SessionManager
 import kotlinx.coroutines.CoroutineScope
@@ -161,6 +163,23 @@ object SseNotificationStreamClient {
             _status.value = SseConnectionStatus.CONNECTING
             try {
                 NetworkModule.initialize(context)
+                if (!session.isDemoSession() &&
+                    SessionRefreshCoordinator.isAccessTokenExpiringSoon(
+                        accessToken = session.getAccessToken(),
+                        fallbackExpiresAtIso = session.getExpiresAt()
+                    )
+                ) {
+                    val outcome = SessionRefreshCoordinator.ensureFreshAccessTokenBlocking(
+                        sessionManager = session,
+                        tokenApiProvider = { NetworkModule.getIdentityApiService(context) },
+                        forceRefresh = false,
+                        integrityProvider = NetworkModule.createRefreshIntegrityProvider(context)
+                    )
+                    if (outcome is TokenRefreshOutcome.HardRevoked || !session.isLoggedIn()) {
+                        _status.value = SseConnectionStatus.IDLE
+                        return
+                    }
+                }
                 val base = NetworkModule.baseUrl.removeSuffix("/")
                 val sseUrl = "$base/api/v1/notifications/stream"
                 val streamingClient = NetworkModule.getOkHttpClient(context)

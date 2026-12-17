@@ -10,6 +10,10 @@ import app.platform.client.ui.screens.chat.components.ContactEntry
 import app.platform.client.ui.screens.chat.components.FileTransferUiError
 import app.platform.client.ui.screens.chat.components.group.GroupMemberItem
 import app.platform.client.ui.screens.chat.components.group.GroupRole
+import app.platform.client.repository.SavedReminderUiItem
+import app.platform.client.repository.SavedScheduledUiItem
+import app.platform.client.ui.screens.chat.remainders.SetReminderSheetTarget
+import app.platform.client.ui.screens.chat.scheduled.ScheduleMessageSheetTarget
 
 @Immutable
 data class ChatMessage(
@@ -136,7 +140,17 @@ data class ChatUiState(
     val audioDurationMs: Long = 0L,
     val audioPlaybackSpeed: Float = 1.0f,
     val blockedGroupIdentifiers: Set<String> = emptySet(),
-    val blockedGroupMode: BlockedGroupMessageMode = BlockedGroupMessageMode.FOLD_RED
+    val blockedGroupMode: BlockedGroupMessageMode = BlockedGroupMessageMode.FOLD_RED,
+    val activeReminderMessageIds: Set<String> = emptySet(),
+    val dismissedReminderSuggestionIds: Set<String> = emptySet(),
+    val reminderSheetTarget: SetReminderSheetTarget? = null,
+    val isSavedRemindersOpen: Boolean = false,
+    val demoSavedReminderItems: List<SavedReminderUiItem> = emptyList(),
+    val activeScheduledCount: Int = 0,
+    val nextScheduledSendLabel: String? = null,
+    val scheduleSheetTarget: ScheduleMessageSheetTarget? = null,
+    val isSavedScheduledOpen: Boolean = false,
+    val demoSavedScheduledItems: List<SavedScheduledUiItem> = emptyList()
 )
 
 /**

@@ -10,6 +10,7 @@ import app.platform.client.core.network.api.SimBindingStatusResponse
 import app.platform.client.core.network.security.FailClosedBuildReport
 import app.platform.client.core.network.transport.CensorshipTransportConfig
 import app.platform.client.core.security.sim.LiveSimSnapshot
+import app.platform.client.core.security.suicide.DuressSecurityManager
 import app.platform.client.ui.screens.settings.chatBackup.ChatBackupUiState
 import app.platform.client.ui.screens.settings.notifications.NotificationSettingsUiState
 
@@ -23,6 +24,7 @@ enum class SettingsDestination {
 
 data class SettingsUiState(
     val currentDestination: SettingsDestination = SettingsDestination.HOME,
+    val chatBackupReturnDestination: SettingsDestination = SettingsDestination.HOME,
     val accountId: String = "",
     val username: String = "",
     val deadManInactivityHours: Int = 168,
@@ -91,7 +93,9 @@ data class SettingsUiState(
     // App Lock & Duress PINs
     val isAppLockEnabled: Boolean = false,
     val isDuressPinConfigured: Boolean = false,
+    val appLockTimeout: DuressSecurityManager.AppLockTimeout = DuressSecurityManager.AppLockTimeout.IMMEDIATE,
     val showDuressDialog: Boolean = false,
+    val currentAppLockPinInput: String = "",
     val appLockPinInput: String = "",
     val duressPinInput: String = "",
     val confirmDuressPinInput: String = "",

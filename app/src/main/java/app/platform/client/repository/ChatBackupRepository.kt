@@ -27,6 +27,7 @@ import app.platform.client.core.network.api.ChatBackupStatusResponse
 import app.platform.client.core.network.api.ConfigureDuressPinRequest
 import app.platform.client.core.network.api.DownloadChatBackupRequest
 import app.platform.client.core.network.api.PrekeyInitRequest
+import app.platform.client.core.network.api.RotateChatBackupPinRequest
 import app.platform.client.core.network.api.ShredBackupVaultResponse
 import app.platform.client.core.network.api.UploadChatBackupRequest
 import app.platform.client.repository.backup.ByoWebDavDriver
@@ -49,6 +50,7 @@ import app.platform.client.core.security.suicide.DuressSecurityManager
 import app.platform.client.core.session.SessionManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import java.util.Base64
 
@@ -195,9 +197,33 @@ class ChatBackupRepository(
 
             val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
             val dateCfg = BackupStoragePreferences.getDateRangeConfig(context, accountId)
-            val (minTs, maxTs) = BackupStoragePreferences.computeTimestampBounds(dateCfg, target)
+            val dateValidation = BackupStoragePreferences.validateDateRange(dateCfg, target)
+            if (!dateValidation.isValid) {
+                BackupStoragePreferences.saveBackupAttention(
+                    context,
+                    accountId,
+                    "INVALID_DATE_RANGE",
+                    dateValidation.errorMessage ?: "Select a valid backup date range."
+                )
+                return
+            }
+            val (minTs, maxTs) = dateValidation.minTimestampMs to dateValidation.maxTimestampMs
             val msgCount = MessageDao(db).estimateBackupStatsInRange(minTs, maxTs).messageCount
             if (msgCount <= 0) return
+            val narrowingCheck = BackupStoragePreferences.assessCloudHistoryNarrowing(
+                target = target,
+                hasActiveRemoteBackup = BackupStoragePreferences.getLastCloudRangeOption(context, accountId) != null,
+                remoteMessageCount = 0,
+                previousCloudRangeOption = BackupStoragePreferences.getLastCloudRangeOption(context, accountId),
+                previousCloudSinceDate = BackupStoragePreferences.getLastCloudSinceDate(context, accountId),
+                candidateConfig = dateCfg,
+                estimatedFilteredMessageCount = msgCount
+            )
+            if (narrowingCheck.isNarrowing &&
+                !BackupStoragePreferences.isCloudNarrowingConfirmed(context, accountId, dateCfg)
+            ) {
+                return
+            }
             if (!BackupStoragePreferences.shouldRunSilentSync(context, accountId, msgCount)) return
 
             val silentToken = if (target == BackupStorageTarget.GOOGLE_DRIVE_APPDATA) {
@@ -384,13 +410,15 @@ class ChatBackupRepository(
 
             onProgress?.invoke("Encrypting & signing chats...", 0L, 0L, 5)
             val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
-            val resolvedBounds = if (minTimestampMs != null || maxTimestampMs != null) {
-                minTimestampMs to maxTimestampMs
-            } else if (applySavedDateRangeFilter) {
-                val rangeCfg = BackupStoragePreferences.getDateRangeConfig(context, accountId)
-                BackupStoragePreferences.computeTimestampBounds(rangeCfg, chosenTarget)
+            val savedRangeConfig = if (applySavedDateRangeFilter && minTimestampMs == null && maxTimestampMs == null) {
+                BackupStoragePreferences.getDateRangeConfig(context, accountId)
             } else {
-                null to null
+                null
+            }
+            val resolvedBounds = if (savedRangeConfig != null) {
+                BackupStoragePreferences.computeTimestampBounds(savedRangeConfig, chosenTarget)
+            } else {
+                minTimestampMs to maxTimestampMs
             }
             val (filterMinTs, filterMaxTs) = resolvedBounds
             val allConversations = ConversationDao(db).getAllConversations()
@@ -428,7 +456,8 @@ class ChatBackupRepository(
                     signerDeviceId = deviceId,
                     manifestTimestampMs = manifestTimestampMs,
                     mldsaPrivateKey = activeMldsa.first,
-                    mldsaPublicKey = activeMldsa.second
+                    mldsaPublicKey = activeMldsa.second,
+                    storageProvider = chosenTarget.wireValue
                 )
 
                 var externalFileRef: String? = null
@@ -436,6 +465,7 @@ class ChatBackupRepository(
                 var uploadedDriveFileId: String? = null
                 var uploadedWebDavRef: String? = null
                 var driveMaskedEmailHint: String? = null
+                var commitSucceeded = false
                 val progressReporter: (Long, Long) -> Unit = { written, total ->
                     val safeTotal = total.coerceAtLeast(1L)
                     val pct = 15 + ((written.coerceAtLeast(0L) * 73L) / safeTotal).toInt().coerceIn(0, 73)
@@ -509,7 +539,13 @@ class ChatBackupRepository(
                                         BackupStoragePreferences.saveDriveMaskedEmailHint(context, accountId, hint)
                                     }
                             }
-                            driveMaskedEmailHint = refreshedDriveHint
+                            driveMaskedEmailHint = if (
+                                BackupStoragePreferences.isSyncMaskedDriveEmailEnabled(context, accountId)
+                            ) {
+                                refreshedDriveHint
+                            } else {
+                                null
+                            }
                         }
                         BackupStorageTarget.LOCAL_FILE -> {
                             val targetUri = localExportUri
@@ -598,6 +634,7 @@ class ChatBackupRepository(
                     }
 
                     if (uploadRes is NetworkResult.Success) {
+                        commitSucceeded = true
                         HardwareSplitShareCustodyManager.recordCommittedBackupVersion(
                             context,
                             accountId,
@@ -605,6 +642,16 @@ class ChatBackupRepository(
                         )
                         BackupStoragePreferences.saveSelectedTarget(context, accountId, chosenTarget)
                         BackupStoragePreferences.clearBackupAttention(context)
+                        BackupStoragePreferences.recordSilentSyncCompleted(context, accountId, encrypted.messageCount)
+                        savedRangeConfig?.let { cfg ->
+                            BackupStoragePreferences.recordUploadedCloudHistoryScope(
+                                context, accountId, chosenTarget, cfg
+                            )
+                        }
+                        app.platform.client.core.crypto.prekey.ChatBackupAutoSyncJobService.scheduleOrCancel(
+                            context = context,
+                            forceReschedule = false
+                        )
                         uploadRes.data.maskedDriveEmail?.let { hint ->
                             BackupStoragePreferences.saveDriveMaskedEmailHint(context, accountId, hint)
                         }
@@ -639,25 +686,6 @@ class ChatBackupRepository(
                         break
                     }
 
-                    // Server rejected commit: clean up newly uploaded draft so stale revisions do not accumulate
-                    if (uploadedDriveFileId != null && !activeDriveToken.isNullOrBlank()) {
-                        try {
-                            val previousId = BackupStoragePreferences.getLastDriveFileRef(context, accountId)
-                            driveDriver.deleteSnapshotsExcept(
-                                activeDriveToken!!,
-                                accountId,
-                                keepFileId = previousId
-                            )
-                        } catch (_: Exception) {
-                        }
-                    }
-                    if (uploadedWebDavRef != null && activeWebDavConfig != null) {
-                        try {
-                            webDavDriver.deleteSnapshot(activeWebDavConfig, uploadedWebDavRef)
-                        } catch (_: Exception) {
-                        }
-                    }
-
                     if (attempt == 0 && uploadRes is NetworkResult.Failure.HttpError) {
                         val errText = "${uploadRes.rawError.orEmpty()} ${uploadRes.message}"
                         if (uploadRes.code == 409 && errText.contains("BACKUP_VERSION_STALE", ignoreCase = true)) {
@@ -682,6 +710,14 @@ class ChatBackupRepository(
                     break
                 } finally {
                     SecureZeroizer.wipe(encrypted.blobBytes)
+                    if (!commitSucceeded) {
+                        rollbackUncommittedExternalDrafts(
+                            driveAccessToken = activeDriveToken,
+                            uploadedDriveFileId = uploadedDriveFileId,
+                            webDavConfig = activeWebDavConfig,
+                            uploadedWebDavRef = uploadedWebDavRef
+                        )
+                    }
                 }
             }
             finalOutcome ?: ChatBackupUploadOutcome.Failure("Chat backup upload failed.")
@@ -693,6 +729,29 @@ class ChatBackupRepository(
             envelope?.chatBackupKey?.let { SecureZeroizer.wipe(it) }
             oprfMaterial?.wipe()
             mldsaKeyPair?.first?.let { SecureZeroizer.wipe(it) }
+        }
+    }
+
+    internal suspend fun rollbackUncommittedExternalDrafts(
+        driveAccessToken: String?,
+        uploadedDriveFileId: String?,
+        webDavConfig: BackupStoragePreferences.WebDavConfig? = null,
+        uploadedWebDavRef: String? = null
+    ) = withContext(NonCancellable) {
+        val draftDriveId = uploadedDriveFileId?.trim()?.takeIf { it.isNotEmpty() }
+        val token = driveAccessToken?.trim()?.takeIf { it.isNotEmpty() }
+        if (draftDriveId != null && token != null) {
+            try {
+                driveDriver.deleteSnapshotById(token, draftDriveId)
+            } catch (_: Exception) {
+            }
+        }
+        val draftWebDavRef = uploadedWebDavRef?.trim()?.takeIf { it.isNotEmpty() }
+        if (draftWebDavRef != null && webDavConfig != null) {
+            try {
+                webDavDriver.deleteSnapshot(webDavConfig, draftWebDavRef)
+            } catch (_: Exception) {
+            }
         }
     }
 
@@ -910,7 +969,8 @@ class ChatBackupRepository(
                 signerContinuitySignatureBase64 = manifest.signerContinuitySignatureBase64,
                 signerIdentityKeyPublicBase64 = manifest.signerIdentityKeyPublicBase64,
                 signerKyberIdentityKeyPublicBase64 = manifest.signerKyberIdentityKeyPublicBase64,
-                localMasterRecoveryPublicKey = localMasterPub
+                localMasterRecoveryPublicKey = localMasterPub,
+                storageProvider = manifest.storageProvider
             )
             RestorePreparationResult.ReadyExternal(manifest, blobBytes)
         } catch (e: Exception) {
@@ -1074,8 +1134,9 @@ class ChatBackupRepository(
     }
 
     /**
-     * Rotates the 6-digit Backup PIN after strictly verifying [currentPin6] first so the
-     * underlying 256-bit `chatBackupKey` stays intact while re-wrapping under a fresh OPRF scalar.
+     * Rotates ONLY the 6-digit PIN key-wrapping custody (`/api/v1/backup/chats/rotate-pin`)
+     * after verifying [currentPin6] and re-sealing local StrongBox split-shares, without
+     * re-uploading or overwriting Drive / WebDAV / Local `.lqb3` backup snapshots.
      */
     suspend fun changeBackupPinWithVerification(
         context: Context,
@@ -1103,29 +1164,174 @@ class ChatBackupRepository(
             return@withContext ChatBackupUploadOutcome.Failure("No existing cloud backup found to rotate.")
         }
 
-        onProgress?.invoke("Verifying current PIN...", 0L, 0L, 4)
-        when (val res = verifyPinAndFetchCloudKeyMaterial(context, accountId, cleanCurrent)) {
-            is CloudKeyVerificationResult.Failure -> ChatBackupUploadOutcome.Failure(res.message)
-            is CloudKeyVerificationResult.DuressTriggered -> {
-                ChatBackupUploadOutcome.Failure("Unable to rotate Backup PIN.")
-            }
-            is CloudKeyVerificationResult.Verified -> {
-                try {
-                    armCustodyAndUploadEncryptedChatsWithTarget(
-                        context = context,
-                        pin6 = cleanNew,
-                        targetProvider = targetProvider,
-                        driveAccessToken = driveAccessToken,
-                        localExportUri = localExportUri,
-                        webDavOverride = webDavOverride,
-                        existingChatBackupKeyOverride = res.chatBackupKey,
-                        onProgress = onProgress
-                    )
-                } finally {
-                    SecureZeroizer.wipe(res.chatBackupKey)
-                    res.oprfMaterial?.wipe()
+        var chatBackupKey: ByteArray? = null
+        var oldOprfMaterial: BackupEnclaveOprfClient.OprfDerivedMaterials? = null
+        var duressMaterial: BackupEnclaveOprfClient.OprfDerivedMaterials? = null
+        var newOprfMaterial: BackupEnclaveOprfClient.OprfDerivedMaterials? = null
+        try {
+            onProgress?.invoke("Verifying current PIN...", 0L, 0L, 12)
+            val localEnvelope = HardwareSplitShareCustodyManager.reconstructZeroFrictionCustodyEnvelope(context, accountId)
+            val preservePqProtection: Boolean
+            if (localEnvelope != null) {
+                chatBackupKey = localEnvelope.chatBackupKey
+                preservePqProtection = !localEnvelope.kemCiphertextBase64.isNullOrBlank()
+            } else {
+                when (val res = verifyPinAndFetchCloudKeyMaterial(context, accountId, cleanCurrent)) {
+                    is CloudKeyVerificationResult.Failure -> {
+                        return@withContext ChatBackupUploadOutcome.Failure(res.message)
+                    }
+                    is CloudKeyVerificationResult.DuressTriggered -> {
+                        return@withContext ChatBackupUploadOutcome.Failure("Unable to rotate Backup PIN.")
+                    }
+                    is CloudKeyVerificationResult.Verified -> {
+                        chatBackupKey = res.chatBackupKey.copyOf()
+                        preservePqProtection = !res.downloadResponse.kemCiphertextBase64.isNullOrBlank()
+                        SecureZeroizer.wipe(res.chatBackupKey)
+                        res.oprfMaterial?.wipe()
+                    }
                 }
             }
+
+            onProgress?.invoke("Verifying current PIN custody...", 0L, 0L, 32)
+            val blindedOld = BackupEnclaveOprfClient.blindPin(
+                BackupEnclaveOprfClient.SCOPE_CHAT_BACKUP, accountId, cleanCurrent
+            )
+            val blindedDuress = BackupEnclaveOprfClient.blindPin(
+                BackupEnclaveOprfClient.SCOPE_DURESS, accountId, cleanCurrent
+            )
+            val oldEvalRes = NetworkModule.execute(context) { api ->
+                BackupEnclaveOprfClient.evaluateWithPqcEnvelope(
+                    context = context,
+                    service = api,
+                    accountId = accountId,
+                    scope = BackupEnclaveOprfClient.SCOPE_CHAT_BACKUP,
+                    purpose = "RECOVER",
+                    blindedPointBase64 = blindedOld.blindedPointBase64,
+                    duressBlindedPointBase64 = blindedDuress.blindedPointBase64
+                )
+            }
+            if (oldEvalRes is NetworkResult.Failure) {
+                return@withContext ChatBackupUploadOutcome.Failure(oldEvalRes.message)
+            }
+            val oldEvalBody = (oldEvalRes as NetworkResult.Success).data
+            val currentChallengeId: String?
+            val currentVaultAuthProof: String?
+            val currentDuressAuthProof: String?
+            val currentLegacyPin: String?
+            if (oldEvalBody.oprfVersion >= 2 && oldEvalBody.evaluatedPointBase64.isNotBlank()) {
+                oldOprfMaterial = BackupEnclaveOprfClient.unblindPinChallenge(blindedOld, oldEvalBody.evaluatedPointBase64)
+                currentChallengeId = oldEvalBody.challengeId
+                currentVaultAuthProof = oldOprfMaterial.authProofBase64
+                currentDuressAuthProof = oldEvalBody.duressEvaluatedPointBase64
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { evalPt ->
+                        BackupEnclaveOprfClient.unblindPinChallenge(blindedDuress, evalPt)
+                            .also { duressMaterial = it }
+                            .authProofBase64
+                    }
+                currentLegacyPin = null
+            } else {
+                currentChallengeId = null
+                currentVaultAuthProof = null
+                currentDuressAuthProof = null
+                currentLegacyPin = cleanCurrent
+            }
+
+            onProgress?.invoke("Deriving new PIN custody key...", 0L, 0L, 58)
+            val blindedNew = BackupEnclaveOprfClient.blindPin(
+                BackupEnclaveOprfClient.SCOPE_CHAT_BACKUP, accountId, cleanNew
+            )
+            val newEvalRes = NetworkModule.execute(context) { api ->
+                BackupEnclaveOprfClient.evaluateWithPqcEnvelope(
+                    context = context,
+                    service = api,
+                    accountId = accountId,
+                    scope = BackupEnclaveOprfClient.SCOPE_CHAT_BACKUP,
+                    purpose = "REGISTER",
+                    blindedPointBase64 = blindedNew.blindedPointBase64
+                )
+            }
+            if (newEvalRes is NetworkResult.Failure) {
+                return@withContext ChatBackupUploadOutcome.Failure(newEvalRes.message)
+            }
+            val newEvalBody = (newEvalRes as NetworkResult.Success).data
+            val newPinToSend: String?
+            val newAuthProofToSend: String?
+            val newTicketToSend: String?
+            val newKeyWrapSecret: ByteArray?
+            if (newEvalBody.oprfVersion >= 2 && newEvalBody.evaluatedPointBase64.isNotBlank()) {
+                newOprfMaterial = BackupEnclaveOprfClient.unblindPinChallenge(blindedNew, newEvalBody.evaluatedPointBase64)
+                newPinToSend = null
+                newAuthProofToSend = newOprfMaterial.authProofBase64
+                newTicketToSend = newEvalBody.registrationScalarTicket
+                newKeyWrapSecret = newOprfMaterial.keyWrapSecret
+            } else {
+                newPinToSend = cleanNew
+                newAuthProofToSend = null
+                newTicketToSend = null
+                newKeyWrapSecret = null
+            }
+
+            val effectivelyPreservePq = preservePqProtection ||
+                HardwareSplitShareCustodyManager.isPqBackupIdentityArmedLocally(context, accountId)
+            val wrapped = HardwareSplitShareCustodyManager.wrapExistingChatKeyForPinRotation(
+                context = context,
+                accountId = accountId,
+                newPin6 = cleanNew,
+                existingChatBackupKey = chatBackupKey!!,
+                oprfHardeningSecret = newKeyWrapSecret,
+                preservePqProtection = effectivelyPreservePq
+            )
+
+            onProgress?.invoke("Updating encrypted PIN custody...", 0L, 0L, 80)
+            val rotateRes = NetworkModule.execute(context) { api ->
+                api.rotateEncryptedChatBackupPin(
+                    RotateChatBackupPinRequest(
+                        currentPin = currentLegacyPin,
+                        currentChallengeId = currentChallengeId,
+                        currentVaultAuthProofBase64 = currentVaultAuthProof,
+                        duressAuthProofBase64 = currentDuressAuthProof,
+                        newPin = newPinToSend,
+                        newChatSaltBase64 = wrapped.chatSaltBase64,
+                        newWrappedChatKeyBase64 = wrapped.wrappedChatKeyBase64,
+                        newVaultAuthProofBase64 = newAuthProofToSend,
+                        newRegistrationScalarTicket = newTicketToSend,
+                        newKemCiphertextBase64 = wrapped.kemCiphertextBase64
+                    )
+                )
+            }
+            if (rotateRes is NetworkResult.Failure) {
+                return@withContext ChatBackupUploadOutcome.Failure(rotateRes.message)
+            }
+            val rotatedStatus = (rotateRes as NetworkResult.Success).data
+            if (rotatedStatus.shredded || !rotatedStatus.configured) {
+                DuressSecurityManager.populateDecoyAfterRemoteDuress(context)
+                silentBestEffortDrivePurge(context, accountId)
+                BackupStoragePreferences.clearAll(context)
+                return@withContext ChatBackupUploadOutcome.Failure("Unable to rotate Backup PIN.")
+            }
+
+            onProgress?.invoke("Sealing local enclave split-shares...", 0L, 0L, 95)
+            HardwareSplitShareCustodyManager.armSplitShareCustody(
+                context = context,
+                accountId = accountId,
+                pin6 = cleanNew,
+                existingChatBackupKey = chatBackupKey,
+                existingWrappedKeyBase64 = wrapped.wrappedChatKeyBase64,
+                existingSaltBase64 = wrapped.chatSaltBase64,
+                existingKemCiphertextBase64 = wrapped.kemCiphertextBase64
+            )
+            onProgress?.invoke("Backup PIN rotated cleanly", 1L, 1L, 100)
+            ChatBackupUploadOutcome.Success(rotatedStatus)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            ChatBackupUploadOutcome.Failure(e.message ?: "Unable to rotate Backup PIN.")
+        } finally {
+            chatBackupKey?.let { SecureZeroizer.wipe(it) }
+            oldOprfMaterial?.wipe()
+            duressMaterial?.wipe()
+            newOprfMaterial?.wipe()
         }
     }
 
@@ -1319,7 +1525,8 @@ class ChatBackupRepository(
                                 signerContinuitySignatureBase64 = data.signerContinuitySignatureBase64,
                                 signerIdentityKeyPublicBase64 = data.signerIdentityKeyPublicBase64,
                                 signerKyberIdentityKeyPublicBase64 = data.signerKyberIdentityKeyPublicBase64,
-                                localMasterRecoveryPublicKey = localMasterPub
+                                localMasterRecoveryPublicKey = localMasterPub,
+                                storageProvider = data.storageProvider
                             )
                         }
                         inlineBytesOrNull = decoded
@@ -1346,7 +1553,8 @@ class ChatBackupRepository(
                             signerContinuitySignatureBase64 = data.signerContinuitySignatureBase64,
                             signerIdentityKeyPublicBase64 = data.signerIdentityKeyPublicBase64,
                             signerKyberIdentityKeyPublicBase64 = data.signerKyberIdentityKeyPublicBase64,
-                            localMasterRecoveryPublicKey = localMasterPub
+                            localMasterRecoveryPublicKey = localMasterPub,
+                            storageProvider = data.storageProvider
                         )
                         inlineBytesOrNull = externalBytes
                     }
@@ -1538,20 +1746,35 @@ class ChatBackupRepository(
         }
     }
 
+    suspend fun probeWebDavServer(
+        config: BackupStoragePreferences.WebDavConfig
+    ): Result<ByoWebDavDriver.WebDavProbeResult> = try {
+        Result.success(webDavDriver.probeConnection(config))
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Result.failure(e)
+    }
+
     suspend fun shredCloudChatBackup(
         context: Context,
-        reason: String = "User requested chat backup shredding"
+        reason: String = "User requested chat backup shredding",
+        fallbackExternalFileRef: String? = null
     ): NetworkResult<ShredBackupVaultResponse> {
         val accountId = SessionManager.getInstance(context).getAccountId()
         if (!accountId.isNullOrBlank()) {
-            silentBestEffortDrivePurge(context, accountId)
+            silentBestEffortDrivePurge(context, accountId, fallbackExternalFileRef)
         }
         BackupStoragePreferences.clearAll(context)
         HardwareSplitShareCustodyManager.purgeCustodyShares(context)
         return NetworkModule.execute(context) { api -> api.shredEncryptedChats(reason) }
     }
 
-    private suspend fun silentBestEffortDrivePurge(context: Context, accountId: String) {
+    private suspend fun silentBestEffortDrivePurge(
+        context: Context,
+        accountId: String,
+        fallbackExternalFileRef: String? = null
+    ) {
         try {
             val token = GoogleDriveAuthManager.trySilentTokenOnly(context)
             if (!token.isNullOrBlank()) {
@@ -1561,9 +1784,20 @@ class ChatBackupRepository(
         }
         try {
             val davConfig = BackupStoragePreferences.getWebDavConfig(context, accountId)
-            val davObj = BackupStoragePreferences.getLastWebDavObjectRef(context, accountId)
-            if (davConfig != null && !davObj.isNullOrBlank()) {
-                webDavDriver.deleteSnapshot(davConfig, davObj)
+            if (davConfig != null) {
+                var davObj = BackupStoragePreferences.getLastWebDavObjectRef(context, accountId)
+                    ?: fallbackExternalFileRef?.trim()?.takeIf { it.isNotEmpty() }
+                if (davObj == null) {
+                    val statusRes = NetworkModule.execute(context) { api -> api.getEncryptedChatsStatus() }
+                    if (statusRes is NetworkResult.Success &&
+                        BackupStorageTarget.fromWire(statusRes.data.storageProvider) == BackupStorageTarget.BYO_WEBDAV
+                    ) {
+                        davObj = statusRes.data.externalFileRef?.trim()?.takeIf { it.isNotEmpty() }
+                    }
+                }
+                if (!davObj.isNullOrBlank()) {
+                    webDavDriver.deleteSnapshot(davConfig, davObj)
+                }
             }
         } catch (_: Exception) {
         }
