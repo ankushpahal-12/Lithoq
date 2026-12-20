@@ -16,6 +16,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.ErrorOutline
@@ -57,6 +58,7 @@ import app.platform.client.ui.theme.responsiveMaxWidth
 fun EmergencyPanicLockScreen(
     isOpen: Boolean,
     onBackClick: () -> Unit,
+    onRestoreClick: () -> Unit = {},
     viewModel: EmergencyPanicLockViewModel = viewModel()
 ) {
     val uiState by viewModel.uiState.collectAsState()
@@ -84,6 +86,7 @@ fun EmergencyPanicLockScreen(
         val surfaceMuted = Color(0xFFF4F6F8)
         val borderLight = Color(0xFFE2E8F0)
         val primaryTeal = Color(0xFF1E758C)
+        val tealSoft = Color(0xFFE6F4F8)
         val textPrimary = Color(0xFF0F172A)
         val textSecondary = Color(0xFF64748B)
         val textMuted = Color(0xFF94A3B8)
@@ -422,6 +425,93 @@ fun EmergencyPanicLockScreen(
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.Bold
                             )
+                        }
+
+                        Spacer(modifier = Modifier.height(26.dp))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            HorizontalDivider(
+                                modifier = Modifier.weight(1f),
+                                color = borderLight
+                            )
+                            Text(
+                                text = "OR RECOVER ACCESS",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 0.6.sp,
+                                color = textMuted
+                            )
+                            HorizontalDivider(
+                                modifier = Modifier.weight(1f),
+                                color = borderLight
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.height(14.dp))
+
+                        Surface(
+                            onClick = {
+                                if (!uiState.isLoading) {
+                                    focusManager.clearFocus()
+                                    viewModel.resetState()
+                                    onBackClick()
+                                    onRestoreClick()
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(16.dp),
+                            color = Color.White,
+                            border = BorderStroke(1.dp, borderLight)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 13.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(40.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(tealSoft),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Key,
+                                        contentDescription = null,
+                                        tint = primaryTeal,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = "Restore account",
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = textPrimary
+                                    )
+                                    Text(
+                                        text = "Recover identity & chats with your 24-word phrase",
+                                        fontSize = 12.sp,
+                                        color = textSecondary,
+                                        lineHeight = 16.sp
+                                    )
+                                }
+                                Icon(
+                                    imageVector = Icons.Default.ChevronRight,
+                                    contentDescription = "Open restore account",
+                                    tint = textMuted,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
                         }
                     }
                 }

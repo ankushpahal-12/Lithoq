@@ -69,6 +69,7 @@ import java.util.Locale
 @Composable
 fun NotificationSettingsDialog(
     state: NotificationSettingsUiState,
+    appLockEnabled: Boolean = false,
     onDismiss: () -> Unit,
     onToggleNotifications: (Boolean) -> Unit,
     onSelectMutePreset: (Int) -> Unit,
@@ -466,9 +467,13 @@ fun NotificationSettingsDialog(
                         NotificationSwitchRow(
                             icon = Icons.Default.VisibilityOff,
                             title = "Zero-Knowledge Blind Previews",
-                            subtitle = "Hide sender names & message previews on lock screen",
-                            checked = state.blindWakeupPreviewOnly,
-                            enabled = controlsEnabled,
+                            subtitle = if (appLockEnabled) {
+                                "Enforced by App Lock — lock-screen senders, previews & caller names remain hidden"
+                            } else {
+                                "Hide sender names & message previews on lock screen"
+                            },
+                            checked = state.blindWakeupPreviewOnly || appLockEnabled,
+                            enabled = controlsEnabled && !appLockEnabled,
                             accentColor = primaryTeal,
                             onCheckedChange = onToggleBlindPreview
                         )

@@ -101,4 +101,24 @@ class PeerIdentityTrustDao(private val db: SQLiteDatabase) {
         }
         return ids.toList()
     }
+
+    fun getUnverifiedKeyChangedPeerIds(): Set<String> {
+        val ids = LinkedHashSet<String>()
+        db.rawQuery("SELECT peer_account_id FROM peer_identity_trust WHERE key_changed_unverified = 1", null).use { cursor ->
+            while (cursor.moveToNext()) {
+                val id = cursor.getString(0)?.trim()
+                if (!id.isNullOrBlank()) ids.add(id)
+            }
+        }
+        return ids
+    }
+
+    fun isKeyChangedUnverified(peerAccountId: String): Boolean {
+        val clean = peerAccountId.trim()
+        if (clean.isEmpty()) return false
+        return db.rawQuery(
+            "SELECT 1 FROM peer_identity_trust WHERE UPPER(peer_account_id) = UPPER(?) AND key_changed_unverified = 1 LIMIT 1",
+            arrayOf(clean)
+        ).use { cursor -> cursor.moveToFirst() }
+    }
 }

@@ -2,6 +2,7 @@ package app.platform.client.ui.screens.chat.scheduled
 
 import android.app.TimePickerDialog
 import android.text.format.DateFormat
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
@@ -20,11 +21,16 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ScheduleSend
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CalendarToday
 import androidx.compose.material.icons.filled.DeleteOutline
@@ -34,7 +40,6 @@ import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Schedule
-import androidx.compose.material.icons.filled.ScheduleSend
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -58,6 +63,7 @@ import app.platform.client.core.database.scheduled.ScheduledValidationResult
 import app.platform.client.core.notifications.NotificationPreferencesManager
 import app.platform.client.repository.SavedScheduledUiItem
 import app.platform.client.ui.theme.LithoqMetrics
+import app.platform.client.ui.theme.LithoqMotion
 import app.platform.client.ui.theme.responsiveMaxWidth
 import kotlinx.coroutines.delay
 import java.time.DayOfWeek
@@ -97,280 +103,312 @@ fun ScheduleMessageBottomSheet(
     textPrimary: Color = Color(0xFF0F172A),
     textSecondary: Color = Color(0xFF64748B)
 ) {
-    if (target == null) return
-
-    val context = LocalContext.current
-    val haptics = LocalHapticFeedback.current
-    val deviceZoneId = remember { ZoneId.systemDefault() }
-    val todayDate = remember(deviceZoneId) { LocalDate.now(deviceZoneId) }
-
-    val existing = target.existingSchedule
-    val initialZoneId = remember(target, deviceZoneId) {
-        if (existing != null) ScheduledRuleCalculator.safeZoneId(existing.zoneId) else deviceZoneId
-    }
-    var selectedZoneId by remember(target) { mutableStateOf(initialZoneId) }
-
-    var nowClockTickMs by remember(target) { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(target) {
-        while (true) {
-            delay(30_000L)
-            nowClockTickMs = System.currentTimeMillis()
-        }
+    var lastRenderedTarget by remember { mutableStateOf(target) }
+    if (target != null) {
+        lastRenderedTarget = target
     }
 
-    val initialDefaults = remember(target, selectedZoneId) {
-        val nowZdt = Instant.ofEpochMilli(System.currentTimeMillis()).atZone(selectedZoneId)
-        val defaultFutureZdt = nowZdt.plusHours(1).withMinute(0).withSecond(0).withNano(0)
-        if (existing != null) {
-            val existingZdt = if (existing.nextTriggerAtMs > 0L) {
-                Instant.ofEpochMilli(existing.nextTriggerAtMs).atZone(selectedZoneId)
-            } else {
-                defaultFutureZdt
-            }
-            Triple(
-                existing.repeatType,
-                existingZdt.toLocalDate(),
-                Triple(existing.triggerHour, existing.triggerMinute, existing.rawEditableContent)
-            )
-        } else {
-            Triple(
-                ScheduledRepeatType.ONCE,
-                defaultFutureZdt.toLocalDate(),
-                Triple(defaultFutureZdt.hour, defaultFutureZdt.minute, target.initialDraftText)
-            )
-        }
-    }
-
-    var repeatType by remember(target) { mutableStateOf(initialDefaults.first) }
-    var onceDate by remember(target) { mutableStateOf(initialDefaults.second) }
-    var selectedHour by remember(target) { mutableIntStateOf(initialDefaults.third.first) }
-    var selectedMinute by remember(target) { mutableIntStateOf(initialDefaults.third.second) }
-    var draftText by remember(target) { mutableStateOf(initialDefaults.third.third) }
-    var weekdaysMask by remember(target) {
-        mutableIntStateOf(
-            existing?.weekdaysMask?.takeIf { it != 0 }
-                ?: ReminderRuleCalculator.dayBit(todayDate.dayOfWeek)
-        )
-    }
-    var dayOfMonth by remember(target) {
-        mutableIntStateOf(existing?.dayOfMonth?.coerceIn(1, 31) ?: todayDate.dayOfMonth)
-    }
-    var endRule by remember(target) {
-        mutableStateOf(existing?.endRule ?: ScheduledEndRule.NEVER)
-    }
-    var endDateLocal by remember(target) {
-        mutableStateOf(
-            existing?.endDateMs?.takeIf { it > 0L }?.let { ms ->
-                Instant.ofEpochMilli(ms).atZone(selectedZoneId).toLocalDate()
-            } ?: todayDate.plusMonths(1)
-        )
-    }
-    var maxCount by remember(target) {
-        val minAllowed = ((existing?.sentCount ?: 0) + 1).coerceAtLeast(5)
-        mutableIntStateOf(
-            existing?.maxCount?.takeIf { it > 0 } ?: minAllowed
-        )
-    }
-    var explicitOnceEpochMs by remember(target) {
-        mutableStateOf<Long?>(null)
-    }
-    var showOnceDatePicker by remember { mutableStateOf(false) }
-    var showEndDatePicker by remember { mutableStateOf(false) }
-
-    val maxContentBytes = if (target.isGroup) {
-        ScheduledRuleCalculator.MAX_CONTENT_BYTES_GROUP
-    } else {
-        ScheduledRuleCalculator.MAX_CONTENT_BYTES_DIRECT
-    }
-    val draftTrimmed = remember(draftText) { draftText.trim() }
-    val draftBytes = remember(draftTrimmed) { draftTrimmed.toByteArray(Charsets.UTF_8).size }
-    val isOverByteLimit = draftBytes > maxContentBytes
-
-    val currentSpec = remember(
-        draftText,
-        repeatType,
-        onceDate,
-        explicitOnceEpochMs,
-        weekdaysMask,
-        dayOfMonth,
-        selectedHour,
-        selectedMinute,
-        selectedZoneId,
-        endRule,
-        endDateLocal,
-        maxCount,
-        target.isGroup
+    AnimatedVisibility(
+        visible = target != null,
+        enter = LithoqMotion.overlayPushEnter(),
+        exit = LithoqMotion.overlayPopExit()
     ) {
-        ScheduledRuleSpec(
-            content = draftText,
-            repeatType = repeatType,
-            onceDate = onceDate,
-            explicitOnceEpochMs = if (repeatType == ScheduledRepeatType.ONCE) explicitOnceEpochMs else null,
-            weekdaysMask = weekdaysMask,
-            dayOfMonth = dayOfMonth,
-            hour = selectedHour,
-            minute = selectedMinute,
-            zoneId = selectedZoneId,
-            endRule = if (repeatType == ScheduledRepeatType.ONCE) ScheduledEndRule.NEVER else endRule,
-            endDateLocal = endDateLocal,
-            maxCount = maxCount,
-            isGroup = target.isGroup
-        )
-    }
+        val activeTarget = target ?: lastRenderedTarget ?: return@AnimatedVisibility
 
-    val liveNowMs = remember(currentSpec, nowClockTickMs) {
-        maxOf(nowClockTickMs, System.currentTimeMillis())
-    }
-    val validationResult = remember(currentSpec, liveNowMs) {
-        val base = ScheduledRuleCalculator.validateAndComputeInitialTrigger(currentSpec, liveNowMs)
-        if (base is ScheduledValidationResult.Valid &&
-            existing != null &&
-            currentSpec.repeatType != ScheduledRepeatType.ONCE &&
-            currentSpec.endRule == ScheduledEndRule.COUNT &&
-            currentSpec.maxCount <= existing.sentCount
-        ) {
-            ScheduledValidationResult.InvalidRule(
-                "Max sends (${currentSpec.maxCount}) must be greater than ${existing.sentCount} already sent."
-            )
-        } else {
-            base
+        val context = LocalContext.current
+        val haptics = LocalHapticFeedback.current
+        val deviceZoneId = remember { ZoneId.systemDefault() }
+        val todayDate = remember(deviceZoneId) { LocalDate.now(deviceZoneId) }
+
+        val existing = activeTarget.existingSchedule
+        val initialZoneId = remember(activeTarget, deviceZoneId) {
+            if (existing != null) ScheduledRuleCalculator.safeZoneId(existing.zoneId) else deviceZoneId
         }
-    }
+        var selectedZoneId by remember(activeTarget) { mutableStateOf(initialZoneId) }
 
-    val previewDates = remember(currentSpec, validationResult, liveNowMs) {
-        if (validationResult is ScheduledValidationResult.Valid) {
-            ScheduledRuleCalculator.computeNextOccurrencesPreview(
-                spec = currentSpec,
-                count = if (currentSpec.repeatType == ScheduledRepeatType.ONCE) 1 else 3,
-                nowMs = liveNowMs
-            )
-        } else {
-            emptyList()
+        var nowClockTickMs by remember(activeTarget) { mutableLongStateOf(System.currentTimeMillis()) }
+        LaunchedEffect(activeTarget) {
+            while (true) {
+                delay(30_000L)
+                nowClockTickMs = System.currentTimeMillis()
+            }
         }
-    }
 
-    val notificationsNeedAutoEnable = remember(target.conversationId, existing?.scheduleId) {
-        !NotificationPreferencesManager.getPreferences(context).canDeliverReminder()
-    }
+        val initialDefaults = remember(activeTarget, selectedZoneId) {
+            val nowZdt = Instant.ofEpochMilli(System.currentTimeMillis()).atZone(selectedZoneId)
+            val defaultFutureZdt = nowZdt.plusHours(1).withMinute(0).withSecond(0).withNano(0)
+            if (existing != null) {
+                val existingZdt = if (existing.nextTriggerAtMs > 0L) {
+                    Instant.ofEpochMilli(existing.nextTriggerAtMs).atZone(selectedZoneId)
+                } else {
+                    defaultFutureZdt
+                }
+                Triple(
+                    existing.repeatType,
+                    existingZdt.toLocalDate(),
+                    Triple(existing.triggerHour, existing.triggerMinute, existing.rawEditableContent)
+                )
+            } else {
+                Triple(
+                    ScheduledRepeatType.ONCE,
+                    defaultFutureZdt.toLocalDate(),
+                    Triple(defaultFutureZdt.hour, defaultFutureZdt.minute, activeTarget.initialDraftText)
+                )
+            }
+        }
 
-    fun openTimePicker() {
-        val is24h = DateFormat.is24HourFormat(context)
-        TimePickerDialog(
-            context,
-            { _, hourOfDay, minute ->
-                explicitOnceEpochMs = null
-                selectedHour = hourOfDay
-                selectedMinute = minute
-            },
+        var repeatType by remember(activeTarget) { mutableStateOf(initialDefaults.first) }
+        var onceDate by remember(activeTarget) { mutableStateOf(initialDefaults.second) }
+        var selectedHour by remember(activeTarget) { mutableIntStateOf(initialDefaults.third.first) }
+        var selectedMinute by remember(activeTarget) { mutableIntStateOf(initialDefaults.third.second) }
+        var draftText by remember(activeTarget) { mutableStateOf(initialDefaults.third.third) }
+        var weekdaysMask by remember(activeTarget) {
+            mutableIntStateOf(
+                existing?.weekdaysMask?.takeIf { it != 0 }
+                    ?: ReminderRuleCalculator.dayBit(todayDate.dayOfWeek)
+            )
+        }
+        var dayOfMonth by remember(activeTarget) {
+            mutableIntStateOf(existing?.dayOfMonth?.coerceIn(1, 31) ?: todayDate.dayOfMonth)
+        }
+        var endRule by remember(activeTarget) {
+            mutableStateOf(existing?.endRule ?: ScheduledEndRule.NEVER)
+        }
+        var endDateLocal by remember(activeTarget) {
+            mutableStateOf(
+                existing?.endDateMs?.takeIf { it > 0L }?.let { ms ->
+                    Instant.ofEpochMilli(ms).atZone(selectedZoneId).toLocalDate()
+                } ?: todayDate.plusMonths(1)
+            )
+        }
+        var maxCount by remember(activeTarget) {
+            val minAllowed = ((existing?.sentCount ?: 0) + 1).coerceAtLeast(5)
+            mutableIntStateOf(
+                existing?.maxCount?.takeIf { it > 0 } ?: minAllowed
+            )
+        }
+        var explicitOnceEpochMs by remember(activeTarget) {
+            mutableStateOf<Long?>(null)
+        }
+        var showOnceDatePicker by remember { mutableStateOf(false) }
+        var showEndDatePicker by remember { mutableStateOf(false) }
+
+        BackHandler(enabled = target != null) {
+            when {
+                showOnceDatePicker -> showOnceDatePicker = false
+                showEndDatePicker -> showEndDatePicker = false
+                else -> onDismiss()
+            }
+        }
+
+        val maxContentBytes = if (activeTarget.isGroup) {
+            ScheduledRuleCalculator.MAX_CONTENT_BYTES_GROUP
+        } else {
+            ScheduledRuleCalculator.MAX_CONTENT_BYTES_DIRECT
+        }
+        val draftTrimmed = remember(draftText) { draftText.trim() }
+        val draftBytes = remember(draftTrimmed) { draftTrimmed.toByteArray(Charsets.UTF_8).size }
+        val isOverByteLimit = draftBytes > maxContentBytes
+
+        val currentSpec = remember(
+            draftText,
+            repeatType,
+            onceDate,
+            explicitOnceEpochMs,
+            weekdaysMask,
+            dayOfMonth,
             selectedHour,
             selectedMinute,
-            is24h
-        ).show()
-    }
-
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = cardWhite,
-        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
-        dragHandle = {
-            Box(
-                modifier = Modifier
-                    .padding(vertical = 12.dp)
-                    .size(width = 40.dp, height = 4.dp)
-                    .clip(RoundedCornerShape(2.dp))
-                    .background(Color(0xFFCBD5E1))
+            selectedZoneId,
+            endRule,
+            endDateLocal,
+            maxCount,
+            activeTarget.isGroup
+        ) {
+            ScheduledRuleSpec(
+                content = draftText,
+                repeatType = repeatType,
+                onceDate = onceDate,
+                explicitOnceEpochMs = if (repeatType == ScheduledRepeatType.ONCE) explicitOnceEpochMs else null,
+                weekdaysMask = weekdaysMask,
+                dayOfMonth = dayOfMonth,
+                hour = selectedHour,
+                minute = selectedMinute,
+                zoneId = selectedZoneId,
+                endRule = if (repeatType == ScheduledRepeatType.ONCE) ScheduledEndRule.NEVER else endRule,
+                endDateLocal = endDateLocal,
+                maxCount = maxCount,
+                isGroup = activeTarget.isGroup
             )
         }
-    ) {
-        val metrics = LithoqMetrics
-        Box(
-            modifier = Modifier.fillMaxWidth(),
-            contentAlignment = Alignment.TopCenter
+
+        val liveNowMs = remember(currentSpec, nowClockTickMs) {
+            maxOf(nowClockTickMs, System.currentTimeMillis())
+        }
+        val validationResult = remember(currentSpec, liveNowMs) {
+            val base = ScheduledRuleCalculator.validateAndComputeInitialTrigger(currentSpec, liveNowMs)
+            if (base is ScheduledValidationResult.Valid &&
+                existing != null &&
+                currentSpec.repeatType != ScheduledRepeatType.ONCE &&
+                currentSpec.endRule == ScheduledEndRule.COUNT &&
+                currentSpec.maxCount <= existing.sentCount
+            ) {
+                ScheduledValidationResult.InvalidRule(
+                    "Max sends (${currentSpec.maxCount}) must be greater than ${existing.sentCount} already sent."
+                )
+            } else {
+                base
+            }
+        }
+
+        val previewDates = remember(currentSpec, validationResult, liveNowMs) {
+            if (validationResult is ScheduledValidationResult.Valid) {
+                ScheduledRuleCalculator.computeNextOccurrencesPreview(
+                    spec = currentSpec,
+                    count = if (currentSpec.repeatType == ScheduledRepeatType.ONCE) 1 else 3,
+                    nowMs = liveNowMs
+                )
+            } else {
+                emptyList()
+            }
+        }
+
+        val notificationsNeedAutoEnable = remember(activeTarget.conversationId, existing?.scheduleId) {
+            !NotificationPreferencesManager.getPreferences(context).canDeliverReminder()
+        }
+
+        fun openTimePicker() {
+            val is24h = DateFormat.is24HourFormat(context)
+            TimePickerDialog(
+                context,
+                { _, hourOfDay, minute ->
+                    explicitOnceEpochMs = null
+                    selectedHour = hourOfDay
+                    selectedMinute = minute
+                },
+                selectedHour,
+                selectedMinute,
+                is24h
+            ).show()
+        }
+
+        Surface(
+            modifier = Modifier.fillMaxSize(),
+            color = cardWhite
         ) {
+            val metrics = LithoqMetrics
             Column(
                 modifier = Modifier
-                    .responsiveMaxWidth(metrics.maxSheetWidth)
+                    .fillMaxSize()
                     .navigationBarsPadding()
                     .imePadding()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = metrics.modalPaddingH)
-                    .padding(bottom = 24.dp)
-                    .animateContentSize(animationSpec = spring(stiffness = Spring.StiffnessMediumLow)),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                // Header
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(42.dp)
-                            .clip(CircleShape)
-                            .background(Color(0xFFE6F4F8)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.ScheduleSend,
-                            contentDescription = null,
-                            tint = primaryTeal,
-                            modifier = Modifier.size(21.dp)
-                        )
-                    }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = if (existing != null) "Edit scheduled message" else "Schedule message",
-                            fontSize = 17.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = textPrimary
-                        )
-                        Text(
-                            text = "To ${target.peerName.ifBlank { "Chat" }}",
-                            fontSize = 12.5.sp,
-                            color = textSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    val tzShort = remember(selectedZoneId) {
-                        selectedZoneId.getDisplayName(TextStyle.SHORT, Locale.getDefault())
-                    }
-                    Surface(
-                        shape = RoundedCornerShape(20.dp),
-                        color = Color(0xFFF1F5F9),
-                        border = BorderStroke(0.5.dp, Color(0xFFE2E8F0)),
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(20.dp))
-                            .clickable(enabled = selectedZoneId != deviceZoneId) {
-                                selectedZoneId = deviceZoneId
-                            }
-                    ) {
+                TopAppBar(
+                    title = {
                         Row(
-                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0xFFE6F4F8)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.ScheduleSend,
+                                    contentDescription = null,
+                                    tint = primaryTeal,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                            Column {
+                                Text(
+                                    text = if (existing != null) "Edit scheduled message" else "Schedule message",
+                                    fontSize = 17.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "To ${activeTarget.peerName.ifBlank { "Chat" }}",
+                                    fontSize = 12.sp,
+                                    color = textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    },
+                    navigationIcon = {
+                        IconButton(onClick = onDismiss) {
                             Icon(
-                                imageVector = Icons.Default.Public,
-                                contentDescription = null,
-                                tint = primaryTeal,
-                                modifier = Modifier.size(13.dp)
-                            )
-                            Text(
-                                text = if (selectedZoneId != deviceZoneId) "$tzShort · Reset" else tzShort,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (selectedZoneId != deviceZoneId) primaryTeal else textSecondary
+                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = "Back",
+                                tint = textPrimary
                             )
                         }
-                    }
-                }
+                    },
+                    actions = {
+                        val tzShort = remember(selectedZoneId) {
+                            selectedZoneId.getDisplayName(TextStyle.SHORT, Locale.getDefault())
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(20.dp),
+                            color = Color(0xFFF1F5F9),
+                            border = BorderStroke(0.5.dp, Color(0xFFE2E8F0)),
+                            modifier = Modifier
+                                .padding(end = 12.dp)
+                                .clip(RoundedCornerShape(20.dp))
+                                .clickable(enabled = selectedZoneId != deviceZoneId) {
+                                    selectedZoneId = deviceZoneId
+                                }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Public,
+                                    contentDescription = null,
+                                    tint = primaryTeal,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Text(
+                                    text = if (selectedZoneId != deviceZoneId) "$tzShort · Reset" else tzShort,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (selectedZoneId != deviceZoneId) primaryTeal else textSecondary
+                                )
+                            }
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = cardWhite)
+                )
+
+                HorizontalDivider(thickness = 0.6.dp, color = Color(0xFFE2E8F0))
+
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    contentAlignment = Alignment.TopCenter
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .responsiveMaxWidth(metrics.maxFormWidth)
+                            .fillMaxHeight()
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = metrics.screenPaddingH, vertical = 16.dp)
+                            .animateContentSize(animationSpec = spring(stiffness = Spring.StiffnessMediumLow)),
+                        verticalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
 
                 // Confidential badge (matches user's privacy model without verbose internal plumbing copy)
-                AnimatedVisibility(visible = target.isConfidential) {
+                AnimatedVisibility(visible = activeTarget.isConfidential) {
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(10.dp),
@@ -425,7 +463,7 @@ fun ScheduleMessageBottomSheet(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = if (target.isGroup) "End-to-end group message" else "End-to-end direct message",
+                            text = if (activeTarget.isGroup) "End-to-end group message" else "End-to-end direct message",
                             fontSize = 11.sp,
                             color = textSecondary
                         )
@@ -758,14 +796,19 @@ fun ScheduleMessageBottomSheet(
                                     }
                                 }
 
-                                // 1..31 horizontal quick-day wheel / scroller
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .horizontalScroll(rememberScrollState()),
+                                // 1..31 horizontal quick-day wheel / scroller (auto-scrolls to selected day)
+                                val monthlyRowState = rememberLazyListState()
+                                LaunchedEffect(activeMode, dayOfMonth) {
+                                    if (activeMode == ScheduledRepeatType.MONTHLY && dayOfMonth > 6) {
+                                        monthlyRowState.animateScrollToItem((dayOfMonth - 3).coerceIn(0, 30))
+                                    }
+                                }
+                                LazyRow(
+                                    state = monthlyRowState,
+                                    modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    (1..31).forEach { dom ->
+                                    items((1..31).toList(), key = { it }) { dom ->
                                         val isChosen = dom == dayOfMonth
                                         val bg by animateColorAsState(
                                             targetValue = if (isChosen) primaryTeal else Color(0xFFF8FAFC),
@@ -1103,58 +1146,70 @@ fun ScheduleMessageBottomSheet(
                     }
                 }
 
-                // Footer Action Buttons
-                val isValid = validationResult is ScheduledValidationResult.Valid && !isOverByteLimit
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    if (existing != null && onDeleteSchedule != null) {
-                        OutlinedButton(
-                            onClick = { onDeleteSchedule(target) },
-                            modifier = Modifier
-                                .weight(0.75f)
-                                .heightIn(min = 48.dp),
-                            shape = RoundedCornerShape(14.dp),
-                            border = BorderStroke(1.dp, Color(0xFFFECACA)),
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFDC2626))
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.DeleteOutline,
-                                contentDescription = "Delete",
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("Delete", fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp)
-                        }
-                    }
+                }
+            }
 
-                    Button(
-                        onClick = {
-                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                            onSaveSchedule(target, currentSpec)
-                        },
-                        enabled = isValid,
+        // Pinned Footer Action Bar
+        val isValid = validationResult is ScheduledValidationResult.Valid && !isOverByteLimit
+        HorizontalDivider(thickness = 0.6.dp, color = Color(0xFFE2E8F0))
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(cardWhite),
+            contentAlignment = Alignment.Center
+        ) {
+            Row(
+                modifier = Modifier
+                    .responsiveMaxWidth(metrics.maxFormWidth)
+                    .padding(horizontal = metrics.screenPaddingH, vertical = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (existing != null && onDeleteSchedule != null) {
+                    OutlinedButton(
+                        onClick = { onDeleteSchedule(activeTarget) },
                         modifier = Modifier
-                            .weight(1.35f)
+                            .weight(0.75f)
                             .heightIn(min = 48.dp),
                         shape = RoundedCornerShape(14.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = primaryTeal,
-                            disabledContainerColor = Color(0xFFCBD5E1)
-                        )
+                        border = BorderStroke(1.dp, Color(0xFFFECACA)),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFDC2626))
                     ) {
-                        Text(
-                            text = if (existing != null) "Update Schedule" else "Schedule Send",
-                            color = Color.White,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 14.5.sp
+                        Icon(
+                            imageVector = Icons.Default.DeleteOutline,
+                            contentDescription = "Delete",
+                            modifier = Modifier.size(18.dp)
                         )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Delete", fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp)
                     }
+                }
+
+                Button(
+                    onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onSaveSchedule(activeTarget, currentSpec)
+                    },
+                    enabled = isValid,
+                    modifier = Modifier
+                        .weight(1.35f)
+                        .heightIn(min = 48.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = primaryTeal,
+                        disabledContainerColor = Color(0xFFCBD5E1)
+                    )
+                ) {
+                    Text(
+                        text = if (existing != null) "Update Schedule" else "Schedule Send",
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.5.sp
+                    )
                 }
             }
         }
-    }
+            }
+        }
 
     if (showOnceDatePicker) {
         val initialUtcMs = remember(onceDate) {
@@ -1230,6 +1285,7 @@ fun ScheduleMessageBottomSheet(
             DatePicker(state = state)
         }
     }
+}
 }
 
 @Composable

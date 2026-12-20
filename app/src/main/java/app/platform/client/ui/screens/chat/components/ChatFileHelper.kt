@@ -15,6 +15,7 @@ import android.widget.Toast
 import androidx.core.content.FileProvider
 import app.platform.client.core.audio.ByteArrayMediaDataSource
 import app.platform.client.core.audio.WaveformCodec
+import app.platform.client.core.database.polls.PollWireCodec
 import app.platform.client.core.network.api.FileTransferException
 import app.platform.client.core.network.api.FileTransferFailureReason
 import app.platform.client.core.security.antiforensic.SecureZeroizer
@@ -23,6 +24,7 @@ import app.platform.client.core.security.privacy.SenderFileAliasStore
 import app.platform.client.core.security.privacy.SovereignFileSanitizer
 import app.platform.client.core.security.storage.FailClosedEncryptedPrefs
 import app.platform.client.core.security.storage.SovereignMediaCache
+import app.platform.client.core.text.LithoqRichTextCodec
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -156,7 +158,8 @@ object ChatFileHelper {
             val display = resolveDisplayNames(context, rawText, isFromMe)
             return display.primaryName
         }
-        if (!rawText.startsWith("[MEDIA:")) return rawText
+        if (PollWireCodec.isPollMessage(rawText)) return PollWireCodec.plainSummary(rawText)
+        if (!rawText.startsWith("[MEDIA:")) return LithoqRichTextCodec.plainText(rawText)
         if (rawText.startsWith("[MEDIA:audio/", ignoreCase = true)) return "🎤 Voice note"
         val display = resolveDisplayNames(context, rawText, isFromMe)
         return "📎 ${display.primaryName}"

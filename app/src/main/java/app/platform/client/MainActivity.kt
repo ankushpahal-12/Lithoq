@@ -29,10 +29,13 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.SimCardAlert
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -48,8 +51,12 @@ import app.platform.client.core.crypto.prekey.PrekeyReplenishmentManager
 import app.platform.client.core.diagnostics.GlobalFaultHandler
 import app.platform.client.core.network.NetworkEnvironmentConfig
 import app.platform.client.core.network.NetworkModule
+import app.platform.client.core.network.interceptor.SessionRefreshCoordinator
+import app.platform.client.core.session.ClientSessionState
+import app.platform.client.core.session.HardRevokeCause
 import app.platform.client.core.session.SessionExpiredSignal
 import app.platform.client.core.session.SessionManager
+import app.platform.client.core.session.SoftLockReason
 import app.platform.client.core.network.interceptor.SovereignCertificatePinner
 import app.platform.client.core.network.model.NetworkResult
 import app.platform.client.core.network.monitor.NetworkStatus
@@ -71,7 +78,9 @@ import app.platform.client.core.security.suicide.DuressSecurityManager
 import app.platform.client.core.security.suicide.SuicideWiper
 import app.platform.client.repository.AccountRepository
 import app.platform.client.ui.screens.chat.components.ChatFileHelper
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import app.platform.client.ui.screens.components.BanDeviceModal
 import app.platform.client.ui.screens.components.PinUnlockOverlay
 import app.platform.client.ui.screens.components.SimLockScreen
@@ -173,6 +182,7 @@ class MainActivity : FragmentActivity() {
                     val networkStatus by networkMonitor.status.collectAsState()
 
                     val isOffline = networkStatus.isOffline
+                    val currentIsOffline by rememberUpdatedState(isOffline)
 
                     val initialSessionManager = remember { SessionManager.getInstance(this@MainActivity) }
                     var currentDestination by rememberSaveable {
@@ -188,9 +198,32 @@ class MainActivity : FragmentActivity() {
                         mutableStateOf(!DuressSecurityManager.isAppLockEnabled(this@MainActivity))
                     }
                     val hardwareAuthRequired by UnifiedDatabaseKeyManager.authenticationRequired.collectAsState()
+                    val awaitingBootSimSettle by SimBindingManager.awaitingBootSimSettle.collectAsState()
+                    val numberChangeGateActive by SimBindingManager.numberChangeGateActive.collectAsState()
+                    val appLockEnabledNow = DuressSecurityManager.isAppLockEnabled(this@MainActivity)
+                    val softLockReason = if (currentDestination == AppDestination.MAIN) {
+                        SessionManager.resolveSoftLockReason(
+                            isSimSettling = awaitingBootSimSettle || numberChangeGateActive,
+                            isAppLockLocked = appLockEnabledNow && !isAppUnlocked,
+                            isStrongBoxLocked = hardwareAuthRequired
+                        )
+                    } else {
+                        null
+                    }
+                    val clientSessionState = SessionManager.resolveClientSessionState(
+                        isLoggedIn = initialSessionManager.isLoggedIn(),
+                        isSoftLocked = softLockReason != null,
+                        isHardRevoked = currentDestination == AppDestination.WELCOME && !initialSessionManager.isLoggedIn()
+                    )
+                    SideEffect {
+                        SessionManager.setAppLockLocked(
+                            currentDestination == AppDestination.MAIN && appLockEnabledNow && !isAppUnlocked
+                        )
+                    }
                     var decoyReloadNonce by remember { mutableIntStateOf(0) }
                     var magicVerifyToken by rememberSaveable { mutableStateOf<String?>(null) }
                     var magicLoginToken by rememberSaveable { mutableStateOf<String?>(null) }
+                    var prefillLoginIdentifier by rememberSaveable { mutableStateOf<String?>(null) }
                     var emergencyDialogTitle by remember { mutableStateOf<String?>(null) }
                     var emergencyDialogMessage by remember { mutableStateOf<String?>(null) }
                     var pendingSensitiveDeepLink by remember { mutableStateOf<Pair<DeepLinkAction, String>?>(null) }
@@ -211,7 +244,10 @@ class MainActivity : FragmentActivity() {
                         val sm = SessionManager.getInstance(this@MainActivity)
                         val isDemo = NetworkEnvironmentConfig.isDebugBuild &&
                             (sm.getAccountId() == "TEST-8842-DEM9" || sm.getAccessToken()?.startsWith("test_") == true)
+                        val unlockedNow = !DuressSecurityManager.isAppLockEnabled(this@MainActivity) ||
+                            !SessionManager.isAppLockLocked()
                         if (!isDemo &&
+                            unlockedNow &&
                             !SimBindingManager.hasPhoneStatePermission(this@MainActivity) &&
                             !SimBindingManager.hasPromptedStartupPermission(this@MainActivity)
                         ) {
@@ -220,14 +256,40 @@ class MainActivity : FragmentActivity() {
                         }
                     }
 
-                    LaunchedEffect(isOffline) {
+                    LaunchedEffect(isOffline, currentDestination, softLockReason) {
                         if (!isOffline) {
                             accountRepository.flushPendingServerRevokeIfAny(this@MainActivity)
+                            val sm = SessionManager.getInstance(this@MainActivity)
+                            if (currentDestination == AppDestination.MAIN &&
+                                softLockReason == null &&
+                                sm.isLoggedIn() &&
+                                !sm.isDemoSession()
+                            ) {
+                                withContext(Dispatchers.IO) {
+                                    if (SessionRefreshCoordinator.isAccessTokenExpiringSoon(
+                                            accessToken = sm.getAccessToken(),
+                                            fallbackExpiresAtIso = sm.getExpiresAt()
+                                        )
+                                    ) {
+                                        SessionRefreshCoordinator.ensureFreshAccessTokenBlocking(
+                                            sessionManager = sm,
+                                            tokenApiProvider = { NetworkModule.getIdentityApiService(this@MainActivity) },
+                                            integrityProvider = NetworkModule.createRefreshIntegrityProvider(this@MainActivity)
+                                        )
+                                    }
+                                    if (sm.currentClientState(this@MainActivity) == ClientSessionState.ACTIVE) {
+                                        runCatching { MessageWebSocketClient.getInstance(this@MainActivity).connect() }
+                                        runCatching { PushNotificationCoordinator.initializeAndSync(this@MainActivity) }
+                                        runCatching { PrekeyReplenishmentManager.triggerPassiveSync(this@MainActivity) }
+                                        runCatching { app.platform.client.repository.MessageRepository().flushQueuedOfflineMessages(this@MainActivity) }
+                                    }
+                                }
+                            }
                         }
                     }
 
-                    LaunchedEffect(currentDestination, isAppUnlocked, hardwareAuthRequired) {
-                        if (currentDestination == AppDestination.MAIN && isAppUnlocked && !hardwareAuthRequired) {
+                    LaunchedEffect(currentDestination, softLockReason) {
+                        if (currentDestination == AppDestination.MAIN && softLockReason == null) {
                             app.platform.client.repository.ReminderRepository.getInstance()
                                 .rescheduleAllActiveReminders(this@MainActivity)
                             app.platform.client.repository.ScheduledMessageRepository.getInstance()
@@ -260,13 +322,23 @@ class MainActivity : FragmentActivity() {
                                     "Signed out automatically because your registered SIM card is missing or changed."
                                 }
                                 accountRepository.logoutOnSimViolation(this@MainActivity, title, msg)
-                                isAppUnlocked = true
-                                currentDestination = AppDestination.WELCOME
                                 return@LaunchedEffect
                             }
-                            CensorshipResilientTransportManager.triggerSilentBridgeSync(this@MainActivity)
-                            PushNotificationCoordinator.initializeAndSync(this@MainActivity)
+                            if (softLockReason == null) {
+                                CensorshipResilientTransportManager.triggerSilentBridgeSync(this@MainActivity)
+                                if (!isOffline) {
+                                    PushNotificationCoordinator.initializeAndSync(this@MainActivity)
+                                }
+                            }
                             SimBindingManager.recheckNow(this@MainActivity)
+                        }
+                    }
+
+                    LaunchedEffect(currentDestination, softLockReason) {
+                        if (currentDestination == AppDestination.MAIN && softLockReason == null) {
+                            val sm = SessionManager.getInstance(this@MainActivity)
+                            val isDemo = NetworkEnvironmentConfig.isDebugBuild &&
+                                (sm.getAccountId() == "TEST-8842-DEM9" || sm.getAccessToken()?.startsWith("test_") == true)
                             if (!notificationPermissionPrompted &&
                                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                                 !SovereignNotificationChannels.hasPostNotificationsPermission(this@MainActivity)
@@ -302,26 +374,14 @@ class MainActivity : FragmentActivity() {
                                         noticeTitle = signal.title,
                                         noticeMessage = signal.message
                                     )
+                                } else {
+                                    sm.consumeSimLogoutNotice()
+                                    isAppUnlocked = true
+                                    currentDestination = AppDestination.WELCOME
+                                    emergencyDialogTitle = signal.title
+                                    emergencyDialogMessage = signal.message
                                 }
-                                sm.consumeSimLogoutNotice()
-                                isAppUnlocked = true
-                                currentDestination = AppDestination.WELCOME
-                                emergencyDialogTitle = signal.title
-                                emergencyDialogMessage = signal.message
                             }
-                        }
-                    }
-
-                    LaunchedEffect(Unit) {
-                        PushNotificationCoordinator.sessionTerminationSignals.collect { signal ->
-                            isAppUnlocked = true
-                            currentDestination = AppDestination.WELCOME
-                            emergencyDialogTitle = if (signal.wipedStorage) {
-                                "Emergency Wipe Executed"
-                            } else {
-                                "Device Session Revoked"
-                            }
-                            emergencyDialogMessage = signal.reason
                         }
                     }
 
@@ -334,14 +394,27 @@ class MainActivity : FragmentActivity() {
                             try {
                                 SseNotificationStreamClient.stop(pausedByUser = false)
                             } catch (_: Throwable) {}
+                            sm.consumeSimLogoutNotice()
                             isAppUnlocked = true
                             currentDestination = AppDestination.WELCOME
-                            emergencyDialogTitle = if (signal.isSimViolation) {
-                                "SIM Security Alert"
+                            if (signal.showNoticeDialog) {
+                                emergencyDialogTitle = signal.titleOverride ?: when (signal.cause) {
+                                    HardRevokeCause.SIM_SWAP_OR_EJECTED -> "SIM Security Alert"
+                                    HardRevokeCause.PANIC_LOCK -> "Panic Lock Activated"
+                                    HardRevokeCause.REMOTE_REVOCATION -> "Device Session Revoked"
+                                    HardRevokeCause.USER_LOGOUT -> "Signed Out"
+                                    HardRevokeCause.REFRESH_REJECTED -> "Session Expired"
+                                }
+                                emergencyDialogMessage = signal.reason
                             } else {
-                                "Session Expired"
+                                emergencyDialogTitle = null
+                                emergencyDialogMessage = null
+                                android.widget.Toast.makeText(
+                                    this@MainActivity,
+                                    signal.reason,
+                                    android.widget.Toast.LENGTH_SHORT
+                                ).show()
                             }
-                            emergencyDialogMessage = signal.reason
                         }
                         sm.consumePendingSessionExpiredSignal()?.let(handleSessionExpired)
                         sm.sessionExpiredEvents.collect { signal ->
@@ -367,14 +440,17 @@ class MainActivity : FragmentActivity() {
                                         isAppUnlocked = true
                                     }
                                     if (currentDestination == AppDestination.MAIN && isAppUnlocked) {
-                                        PrekeyReplenishmentManager.triggerPassiveSync(this@MainActivity)
-                                        AvatarSyncManager.triggerPassiveSync(this@MainActivity)
                                         SimBindingManager.checkAndSyncOnResume(this@MainActivity)
+                                        if (!currentIsOffline) {
+                                            PrekeyReplenishmentManager.triggerPassiveSync(this@MainActivity)
+                                            AvatarSyncManager.triggerPassiveSync(this@MainActivity)
+                                        }
                                     }
                                 }
                                 Lifecycle.Event.ON_STOP -> {
                                     PushNotificationCoordinator.setActiveConversation(this@MainActivity, null)
-                                    if (currentDestination == AppDestination.MAIN &&
+                                    if (!this@MainActivity.isChangingConfigurations &&
+                                        currentDestination == AppDestination.MAIN &&
                                         DuressSecurityManager.isAppLockEnabled(this@MainActivity)
                                     ) {
                                         DuressSecurityManager.recordAppBackgrounded(this@MainActivity)
@@ -464,29 +540,53 @@ class MainActivity : FragmentActivity() {
                     when (destination) {
                         AppDestination.WELCOME -> {
                             WelcomeScreen(
-                                onLoginClick = { currentDestination = AppDestination.LOGIN },
-                                onRegisterClick = { currentDestination = AppDestination.CREATE_ACCOUNT },
-                                onRestoreClick = { currentDestination = AppDestination.RESTORE_ACCOUNT }
+                                onLoginClick = {
+                                    prefillLoginIdentifier = null
+                                    currentDestination = AppDestination.LOGIN
+                                },
+                                onPrefilledLoginClick = { savedAccountId ->
+                                    prefillLoginIdentifier = savedAccountId
+                                    currentDestination = AppDestination.LOGIN
+                                },
+                                onRegisterClick = {
+                                    prefillLoginIdentifier = null
+                                    currentDestination = AppDestination.CREATE_ACCOUNT
+                                },
+                                onRestoreClick = {
+                                    prefillLoginIdentifier = null
+                                    currentDestination = AppDestination.RESTORE_ACCOUNT
+                                },
+                                onQuickLoginSuccess = {
+                                    prefillLoginIdentifier = null
+                                    isAppUnlocked = true
+                                    currentDestination = AppDestination.MAIN
+                                }
                             )
                         }
 
                         AppDestination.LOGIN -> {
                             LoginScreen(
                                 initialMagicLoginToken = magicLoginToken,
+                                initialIdentifier = prefillLoginIdentifier,
                                 onBackClick = {
                                     magicLoginToken = null
+                                    prefillLoginIdentifier = null
                                     currentDestination = AppDestination.WELCOME
                                 },
                                 onNavigateToRegister = {
                                     magicLoginToken = null
+                                    prefillLoginIdentifier = null
                                     currentDestination = AppDestination.CREATE_ACCOUNT
                                 },
                                 onNavigateToRestore = {
                                     magicLoginToken = null
+                                    prefillLoginIdentifier = null
                                     currentDestination = AppDestination.RESTORE_ACCOUNT
                                 },
                                 onLoginSuccess = {
                                     magicLoginToken = null
+                                    prefillLoginIdentifier = null
+                                    isAppUnlocked = true
                                     currentDestination = AppDestination.MAIN
                                 }
                             )
@@ -515,41 +615,70 @@ class MainActivity : FragmentActivity() {
                         }
 
                         AppDestination.MAIN -> {
-                            if (!isAppUnlocked && DuressSecurityManager.isAppLockEnabled(this@MainActivity)) {
-                                PinUnlockOverlay(
-                                    onUnlocked = { duressTriggered ->
-                                        DuressSecurityManager.clearAppBackgroundedTimestamp(this@MainActivity)
-                                        isAppUnlocked = true
-                                        if (duressTriggered) {
-                                            decoyReloadNonce++
-                                        }
-                                    }
-                                )
-                            } else {
-                                key(decoyReloadNonce) {
-                                    androidx.compose.foundation.layout.Box(modifier = Modifier.fillMaxSize()) {
-                                        MainScreen(
-                                            pendingOpenConversationId = if (isAppUnlocked && !hardwareAuthRequired) {
-                                                pendingNotificationChatId
-                                            } else {
-                                                null
-                                            },
-                                            onConsumePendingConversationId = { pendingNotificationChatId = null },
-                                            pendingFocusMessageId = if (isAppUnlocked && !hardwareAuthRequired) {
-                                                pendingFocusMessageId
-                                            } else {
-                                                null
-                                            },
-                                            onConsumePendingFocusMessageId = { pendingFocusMessageId = null },
-                                            onLogoutClick = {
-                                                isAppUnlocked = true
-                                                currentDestination = AppDestination.WELCOME
+                            when (softLockReason) {
+                                SoftLockReason.APP_LOCK -> {
+                                    PinUnlockOverlay(
+                                        onUnlocked = { duressTriggered ->
+                                            DuressSecurityManager.clearAppBackgroundedTimestamp(this@MainActivity)
+                                            isAppUnlocked = true
+                                            if (duressTriggered) {
+                                                decoyReloadNonce++
                                             }
-                                        )
+                                        },
+                                        onForgotPinSignOutComplete = {
+                                            pendingNotificationChatId = null
+                                            pendingFocusMessageId = null
+                                            pendingDeepLinkUri = null
+                                            showFullScreenCallPrompt = false
+                                            isAppUnlocked = true
+                                            currentDestination = AppDestination.WELCOME
+                                        }
+                                    )
+                                }
 
-                                        ActiveCallOverlayHost(
-                                            coordinator = CallCoordinator.getInstance(this@MainActivity)
-                                        )
+                                SoftLockReason.SIM_SETTLING -> {
+                                    SimSettlingGateOverlay(
+                                        onRecheckClick = {
+                                            SimBindingManager.recheckNow(this@MainActivity)
+                                        }
+                                    )
+                                }
+
+                                SoftLockReason.STRONGBOX_AUTH_REQUIRED -> {
+                                    // Keep MainScreen unmounted while the biometric custody gate handles unlock below.
+                                    Surface(
+                                        modifier = Modifier.fillMaxSize(),
+                                        color = Color(0xFFF8FAFC)
+                                    ) {}
+                                }
+
+                                null -> {
+                                    key(decoyReloadNonce) {
+                                        androidx.compose.foundation.layout.Box(modifier = Modifier.fillMaxSize()) {
+                                            MainScreen(
+                                                isOffline = isOffline,
+                                                pendingOpenConversationId = if (clientSessionState == ClientSessionState.ACTIVE) {
+                                                    pendingNotificationChatId
+                                                } else {
+                                                    null
+                                                },
+                                                onConsumePendingConversationId = { pendingNotificationChatId = null },
+                                                pendingFocusMessageId = if (clientSessionState == ClientSessionState.ACTIVE) {
+                                                    pendingFocusMessageId
+                                                } else {
+                                                    null
+                                                },
+                                                onConsumePendingFocusMessageId = { pendingFocusMessageId = null },
+                                                onLogoutClick = {
+                                                    isAppUnlocked = true
+                                                    currentDestination = AppDestination.WELCOME
+                                                }
+                                            )
+
+                                            ActiveCallOverlayHost(
+                                                coordinator = CallCoordinator.getInstance(this@MainActivity)
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -558,7 +687,7 @@ class MainActivity : FragmentActivity() {
                 }
 
                     SettingsBottomSheet(
-                        isOpen = showFullScreenCallPrompt,
+                        isOpen = showFullScreenCallPrompt && softLockReason == null,
                         onDismiss = { showFullScreenCallPrompt = false },
                         title = "Allow Lockscreen Call Alerts",
                         subtitle = "Android 14+ Full-Screen Incoming Call Permission",
@@ -739,9 +868,13 @@ class MainActivity : FragmentActivity() {
                         }
                     }
 
-                    // Global Sovereign Network Lost Half-Sheet Overlay
+                    // Block ONLY unauthenticated network-bound onboarding/recovery flows when offline;
+                    // ACTIVE logged-in sessions open local SQLCipher chats immediately in airplane mode.
                     NetworkLostBottomSheet(
-                        isOpen = isOffline
+                        isOpen = isOffline &&
+                            (currentDestination == AppDestination.LOGIN ||
+                                currentDestination == AppDestination.CREATE_ACCOUNT ||
+                                currentDestination == AppDestination.RESTORE_ACCOUNT)
                     )
 
                     // Global Correlated Fault Bottom-to-Up Overlay (crashes, background faults & HTTP 5xx)
@@ -867,6 +1000,60 @@ class MainActivity : FragmentActivity() {
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SimSettlingGateOverlay(
+    onRecheckClick: () -> Unit
+) {
+    Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = Color(0xFFF8FAFC)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(32.dp),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally
+        ) {
+            androidx.compose.material3.Icon(
+                imageVector = Icons.Default.SimCardAlert,
+                contentDescription = "Verifying Registered SIM",
+                tint = Color(0xFF1E758C),
+                modifier = Modifier.size(52.dp)
+            )
+            Spacer(modifier = Modifier.height(16.dp))
+            CircularProgressIndicator(
+                color = Color(0xFF1E758C),
+                strokeWidth = 2.5.dp,
+                modifier = Modifier.size(28.dp)
+            )
+            Spacer(modifier = Modifier.height(16.dp))
+            Text(
+                text = "Verifying Registered SIM",
+                fontSize = 19.sp,
+                fontWeight = FontWeight.ExtraBold,
+                color = Color(0xFF0F172A)
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = "Waiting for mobile carrier radio after reboot. Your 90-day session stays active while chats remain locked until verification completes.",
+                fontSize = 13.sp,
+                color = Color(0xFF475569),
+                lineHeight = 19.sp,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center
+            )
+            Spacer(modifier = Modifier.height(22.dp))
+            OutlinedButton(
+                onClick = onRecheckClick,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.heightIn(min = LithoqMetrics.smallButtonMinHeight)
+            ) {
+                Text("Recheck SIM", color = Color(0xFF1E758C), fontWeight = FontWeight.SemiBold)
             }
         }
     }

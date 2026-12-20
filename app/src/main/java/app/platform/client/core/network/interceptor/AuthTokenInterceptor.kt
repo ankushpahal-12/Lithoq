@@ -32,6 +32,7 @@ class AuthTokenInterceptor(
                                 path == "/api/v1/auth/refresh" ||
                                 path == "/api/v1/auth/logout" ||
                                 path == "/api/v1/auth/login" ||
+                                path == "/api/v1/auth/quick-login" ||
                                 path == "/api/v1/auth/magic-login" ||
                                 path == "/api/v1/auth/emergency-revoke" ||
                                 path == "/api/v1/auth/panic-lock/token" ||

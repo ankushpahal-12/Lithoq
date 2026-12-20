@@ -31,6 +31,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.platform.client.core.database.polls.PollWireCodec
+import app.platform.client.core.text.LithoqRichTextCodec
 import app.platform.client.ui.screens.chat.ChatMessage
 import app.platform.client.ui.theme.LithoqMetrics
 import app.platform.client.ui.theme.LithoqMotion
@@ -69,8 +71,13 @@ fun StarMessageInfoScreen(
             starredMessages
         } else {
             starredMessages.filter { msg ->
-                msg.text.contains(searchQuery, ignoreCase = true) ||
-                msg.senderName.contains(searchQuery, ignoreCase = true)
+                val searchable = if (PollWireCodec.isPollMessage(msg.text)) {
+                    PollWireCodec.copyableText(msg.text)
+                } else {
+                    LithoqRichTextCodec.plainText(msg.text)
+                }
+                searchable.contains(searchQuery, ignoreCase = true) ||
+                    msg.senderName.contains(searchQuery, ignoreCase = true)
             }
         }
     }
@@ -333,9 +340,14 @@ fun StarredMessageCard(
                     .padding(8.dp)
             ) {
                 if (searchQuery.isNotBlank()) {
+                    val displayBody = if (PollWireCodec.isPollMessage(message.text)) {
+                        PollWireCodec.plainSummary(message.text)
+                    } else {
+                        LithoqRichTextCodec.plainText(message.text)
+                    }
                     Text(
                         text = buildSearchHighlightedText(
-                            fullText = message.text,
+                            fullText = displayBody,
                             query = searchQuery,
                             textColor = textPrimary
                         ),

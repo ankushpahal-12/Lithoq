@@ -84,6 +84,7 @@ private enum class MainViewport(val depth: Int) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MainScreen(
+    isOffline: Boolean = false,
     pendingOpenConversationId: String? = null,
     onConsumePendingConversationId: () -> Unit = {},
     pendingFocusMessageId: String? = null,
@@ -100,8 +101,15 @@ fun MainScreen(
     val startEncryptedCall = rememberEncryptedCallLauncher(context, callScope)
     var showNewCallPickerSheet by remember { mutableStateOf(false) }
 
+    var previouslyOffline by remember { mutableStateOf(isOffline) }
     LaunchedEffect(Unit) {
         viewModel.loadConversations(context)
+    }
+    LaunchedEffect(isOffline) {
+        if (previouslyOffline && !isOffline) {
+            viewModel.syncWhenNetworkRestored(context)
+        }
+        previouslyOffline = isOffline
     }
 
     val contactsPermissionLauncher = rememberLauncherForActivityResult(
@@ -429,6 +437,40 @@ fun MainScreen(
             Column(
                 modifier = contentModifier
             ) {
+                androidx.compose.animation.AnimatedVisibility(visible = isOffline) {
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .let { if (uiState.selectedTab == LithoqTab.PROFILE) it.statusBarsPadding() else it }
+                            .padding(horizontal = 16.dp, vertical = 6.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        color = Color(0xFFFFFBEB),
+                        border = BorderStroke(0.8.dp, Color(0xFFFDE68A))
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.CloudOff,
+                                contentDescription = null,
+                                tint = Color(0xFFB45309),
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "Offline mode — Encrypted local chats ready. Sends & token refresh retry automatically when connected.",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = Color(0xFF92400E),
+                                lineHeight = 15.sp
+                            )
+                        }
+                    }
+                }
+
                 uiState.reactivatedBannerMessage?.let { bannerMsg ->
                     Surface(
                         modifier = Modifier

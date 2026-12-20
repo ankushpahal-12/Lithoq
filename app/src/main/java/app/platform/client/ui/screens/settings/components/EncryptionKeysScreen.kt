@@ -9,6 +9,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.EnhancedEncryption
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.Icon
@@ -29,6 +30,7 @@ fun EncryptionKeysScreen(
     uiState: SettingsUiState,
     onBackClick: () -> Unit,
     onOpenBackupVault: () -> Unit,
+    onOpenRecoveryPhraseExport: () -> Unit,
     onOpenChatBackup: () -> Unit,
     onOpenDuressPin: () -> Unit
 ) {
@@ -155,6 +157,22 @@ fun EncryptionKeysScreen(
                 )
 
                 SettingsRowItem(
+                    icon = Icons.Default.Key,
+                    title = "24-word recovery phrase",
+                    subtitle = if (uiState.hasLocalRecoveryPhraseSealed) {
+                        "Hardware-sealed on device — view or export with Biometric + PIN"
+                    } else {
+                        "Export your 24 recovery words with Biometric + PIN"
+                    },
+                    badgeText = if (uiState.hasLocalRecoveryPhraseSealed) "Sealed" else "Export",
+                    badgeContainerColor = if (uiState.hasLocalRecoveryPhraseSealed) emeraldBg else tealSoft,
+                    badgeTextColor = if (uiState.hasLocalRecoveryPhraseSealed) emeraldActive else primaryTeal,
+                    iconTint = if (uiState.hasLocalRecoveryPhraseSealed) emeraldActive else primaryTeal,
+                    iconBgColor = if (uiState.hasLocalRecoveryPhraseSealed) emeraldBg else tealSoft,
+                    onClick = onOpenRecoveryPhraseExport
+                )
+
+                SettingsRowItem(
                     icon = Icons.Default.CloudUpload,
                     title = "Encrypted chat backup",
                     subtitle = when {
@@ -200,27 +218,46 @@ fun EncryptionKeysScreen(
                     onClick = onOpenChatBackup
                 )
 
+                val lockActive = uiState.isAppLockEnabled
+                val duressDormant = uiState.isDuressPinConfigured && !lockActive
                 SettingsRowItem(
                     icon = Icons.Default.EnhancedEncryption,
                     title = "App lock & emergency PIN",
                     subtitle = when {
-                        uiState.isDuressPinConfigured && uiState.isAppLockEnabled ->
-                            "App lock and emergency PIN active"
-                        uiState.isDuressPinConfigured ->
-                            "Emergency PIN set"
-                        uiState.isAppLockEnabled ->
-                            "PIN lock enabled"
+                        uiState.isDuressPinConfigured && lockActive ->
+                            "App lock (${uiState.appLockTimeout.label}) and emergency PIN active"
+                        duressDormant ->
+                            "App lock off • emergency PIN is dormant"
+                        lockActive ->
+                            "PIN lock enabled • ${uiState.appLockTimeout.label}"
                         else -> "Set up an app unlock or emergency PIN"
                     },
                     badgeText = when {
-                        uiState.isDuressPinConfigured -> "Emergency"
-                        uiState.isAppLockEnabled -> "On"
+                        uiState.isDuressPinConfigured && lockActive -> "Emergency"
+                        duressDormant -> "Dormant"
+                        lockActive -> "On"
                         else -> "Off"
                     },
-                    badgeContainerColor = if (uiState.isDuressPinConfigured || uiState.isAppLockEnabled) emeraldBg else tealSoft,
-                    badgeTextColor = if (uiState.isDuressPinConfigured || uiState.isAppLockEnabled) emeraldActive else primaryTeal,
-                    iconTint = if (uiState.isDuressPinConfigured || uiState.isAppLockEnabled) emeraldActive else primaryTeal,
-                    iconBgColor = if (uiState.isDuressPinConfigured || uiState.isAppLockEnabled) emeraldBg else tealSoft,
+                    badgeContainerColor = when {
+                        duressDormant -> amberBg
+                        lockActive -> emeraldBg
+                        else -> tealSoft
+                    },
+                    badgeTextColor = when {
+                        duressDormant -> amberWarning
+                        lockActive -> emeraldActive
+                        else -> primaryTeal
+                    },
+                    iconTint = when {
+                        duressDormant -> amberWarning
+                        lockActive -> emeraldActive
+                        else -> primaryTeal
+                    },
+                    iconBgColor = when {
+                        duressDormant -> amberBg
+                        lockActive -> emeraldBg
+                        else -> tealSoft
+                    },
                     onClick = onOpenDuressPin
                 )
             }

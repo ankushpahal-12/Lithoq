@@ -31,7 +31,7 @@ class LithoqDatabase private constructor(
 
     companion object {
         const val DATABASE_NAME = "lithoq_sovereign_identity.db"
-        const val DATABASE_VERSION = 16
+        const val DATABASE_VERSION = 17
 
         @Volatile
         private var instance: LithoqDatabase? = null
@@ -383,6 +383,7 @@ class LithoqDatabase private constructor(
         applyConfidentialChatSchemaV13(db)
         applyMessageRemindersSchemaV15(db)
         applyScheduledMessagesSchemaV16(db)
+        applyPollsSchemaV17(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -563,6 +564,9 @@ class LithoqDatabase private constructor(
         if (oldVersion < 16) {
             applyScheduledMessagesSchemaV16(db)
         }
+        if (oldVersion < 17) {
+            applyPollsSchemaV17(db)
+        }
     }
 
     private fun applyMessageRemindersSchemaV15(db: SQLiteDatabase) {
@@ -622,6 +626,74 @@ class LithoqDatabase private constructor(
         )
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_scheduled_messages_due ON scheduled_messages (status, next_trigger_at_ms);")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_scheduled_messages_conv ON scheduled_messages (conversation_id, status, next_trigger_at_ms);")
+    }
+
+    private fun applyPollsSchemaV17(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS polls (
+                poll_id TEXT PRIMARY KEY NOT NULL,
+                message_id TEXT NOT NULL,
+                conversation_id TEXT NOT NULL,
+                creator_account_id TEXT NOT NULL,
+                creator_role_snapshot TEXT NOT NULL DEFAULT 'MEMBER',
+                mode TEXT NOT NULL DEFAULT 'CHOICE',
+                choice_cap INTEGER NOT NULL DEFAULT 1,
+                question TEXT NOT NULL,
+                visibility_rule TEXT NOT NULL DEFAULT 'OWNER_AND_ADMINS',
+                shield_mode TEXT NOT NULL DEFAULT 'NONE',
+                close_rule TEXT NOT NULL DEFAULT 'MANUAL',
+                close_at_ms INTEGER NOT NULL DEFAULT 0,
+                quorum_target INTEGER NOT NULL DEFAULT 0,
+                eligibility TEXT NOT NULL DEFAULT 'ALL',
+                snapshot_member_ids_json TEXT NOT NULL DEFAULT '[]',
+                allow_change INTEGER NOT NULL DEFAULT 1,
+                allow_suggest_options INTEGER NOT NULL DEFAULT 0,
+                auto_pin INTEGER NOT NULL DEFAULT 0,
+                verified_only INTEGER NOT NULL DEFAULT 0,
+                redact_preview INTEGER NOT NULL DEFAULT 0,
+                shuffle_options INTEGER NOT NULL DEFAULT 0,
+                allow_note INTEGER NOT NULL DEFAULT 1,
+                is_closed INTEGER NOT NULL DEFAULT 0,
+                closed_by_account_id TEXT,
+                closed_at_ms INTEGER NOT NULL DEFAULT 0,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
+            """.trimIndent()
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS poll_options (
+                poll_id TEXT NOT NULL,
+                option_id TEXT NOT NULL,
+                option_index INTEGER NOT NULL,
+                label TEXT NOT NULL,
+                added_by_account_id TEXT NOT NULL DEFAULT '',
+                created_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (poll_id, option_id)
+            );
+            """.trimIndent()
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS poll_votes (
+                poll_id TEXT NOT NULL,
+                voter_account_id TEXT NOT NULL,
+                selected_option_ids_json TEXT NOT NULL,
+                note TEXT NOT NULL DEFAULT '',
+                vote_seq INTEGER NOT NULL DEFAULT 1,
+                updated_at_ms INTEGER NOT NULL,
+                sync_status TEXT NOT NULL DEFAULT 'SYNCED',
+                PRIMARY KEY (poll_id, voter_account_id)
+            );
+            """.trimIndent()
+        )
+        db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS idx_polls_msg_unique ON polls (message_id);")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_polls_conv ON polls (conversation_id, created_at_ms);")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_polls_autoclose ON polls (is_closed, close_at_ms);")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_poll_options_order ON poll_options (poll_id, option_index);")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_poll_votes_pending ON poll_votes (sync_status, updated_at_ms);")
     }
 
     private fun applyConfidentialChatSchemaV13(db: SQLiteDatabase) {

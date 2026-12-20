@@ -7,6 +7,7 @@ import app.platform.client.core.database.dao.MessageDao
 import app.platform.client.core.database.dao.MessageReminderDao
 import app.platform.client.core.database.dao.MessageReminderDisplayItem
 import app.platform.client.core.database.dao.MessageReminderRecord
+import app.platform.client.core.database.polls.PollWireCodec
 import app.platform.client.core.database.engine.LithoqDatabase
 import app.platform.client.core.database.remainders.AlarmSchedulePrecision
 import app.platform.client.core.database.remainders.ReminderAlarmScheduler
@@ -20,6 +21,7 @@ import app.platform.client.core.notifications.PushNotificationCoordinator
 import app.platform.client.core.notifications.SovereignNotificationChannels
 import app.platform.client.core.security.storage.FailClosedEncryptedPrefs
 import app.platform.client.core.session.SessionManager
+import app.platform.client.core.text.LithoqRichTextCodec
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -85,11 +87,12 @@ class ReminderRepository {
             return when {
                 SovereignChunkCrypto.isBurnedViewOnceText(text) -> "Opened attachment"
                 SovereignChunkCrypto.isViewOnceDescriptor(text) -> "View-once attachment"
+                PollWireCodec.isPollMessage(text) -> PollWireCodec.plainSummary(text)
                 text.startsWith("[MEDIA:audio/", ignoreCase = true) -> "Voice note"
                 text.startsWith("[MEDIA:image/", ignoreCase = true) -> "Photo"
                 text.startsWith("[MEDIA:video/", ignoreCase = true) -> "Video"
                 text.startsWith("[MEDIA:", ignoreCase = true) -> "Attachment"
-                else -> text.replace('\n', ' ').take(140)
+                else -> LithoqRichTextCodec.plainText(text).replace('\n', ' ').take(140)
             }
         }
     }

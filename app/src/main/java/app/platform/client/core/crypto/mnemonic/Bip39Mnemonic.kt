@@ -18,37 +18,97 @@ object Bip39Mnemonic {
      */
     fun generateMnemonic(random: SecureRandom = SecureRandom()): List<String> {
         val entropy = ByteArray(32) // 256 bits
-        random.nextBytes(entropy)
+        return try {
+            random.nextBytes(entropy)
+            entropyToMnemonic(entropy)
+        } finally {
+            entropy.fill(0)
+        }
+    }
 
-        // SHA-256 checksum: 256 / 32 = 8 bits
+    /**
+     * Encodes 32-byte (256-bit) BIP-39 entropy into its exact 24 English recovery words.
+     */
+    fun entropyToMnemonic(entropy: ByteArray): List<String> {
+        require(entropy.size == 32) { "Expected 32 bytes (256 bits) of BIP-39 entropy." }
         val hash = MessageDigest.getInstance("SHA-256").digest(entropy)
         val checksumByte = hash[0]
 
-        // Combine entropy + 8-bit checksum = 264 bits
         val combinedBits = BooleanArray(264)
-        for (i in 0 until 256) {
-            val byteIndex = i / 8
-            val bitIndex = 7 - (i % 8)
-            combinedBits[i] = ((entropy[byteIndex].toInt() ushr bitIndex) and 1) == 1
-        }
-        for (i in 0 until 8) {
-            val bitIndex = 7 - i
-            combinedBits[256 + i] = ((checksumByte.toInt() ushr bitIndex) and 1) == 1
-        }
+        return try {
+            for (i in 0 until 256) {
+                val byteIndex = i / 8
+                val bitIndex = 7 - (i % 8)
+                combinedBits[i] = ((entropy[byteIndex].toInt() ushr bitIndex) and 1) == 1
+            }
+            for (i in 0 until 8) {
+                val bitIndex = 7 - i
+                combinedBits[256 + i] = ((checksumByte.toInt() ushr bitIndex) and 1) == 1
+            }
 
-        // Split into 24 chunks of 11 bits
-        val words = mutableListOf<String>()
-        for (chunk in 0 until 24) {
-            var index = 0
-            for (bit in 0 until 11) {
-                index = index shl 1
-                if (combinedBits[chunk * 11 + bit]) {
-                    index = index or 1
+            val words = mutableListOf<String>()
+            for (chunk in 0 until 24) {
+                var index = 0
+                for (bit in 0 until 11) {
+                    index = index shl 1
+                    if (combinedBits[chunk * 11 + bit]) {
+                        index = index or 1
+                    }
+                }
+                words.add(Bip39EnglishWordList.WORDS[index])
+            }
+            words
+        } finally {
+            combinedBits.fill(false)
+            hash.fill(0)
+        }
+    }
+
+    /**
+     * Decodes 24 BIP-39 English recovery words back to verified 32-byte entropy.
+     */
+    fun mnemonicToEntropy(mnemonicWords: List<String>): ByteArray {
+        val normalized = mnemonicWords.map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+        require(normalized.size == 24) { "Expected exactly 24 BIP-39 recovery words." }
+
+        val combinedBits = BooleanArray(264)
+        val entropy = ByteArray(32)
+        return try {
+            val wordIndexMap = Bip39EnglishWordList.WORDS.withIndex().associate { it.value to it.index }
+            for ((chunk, word) in normalized.withIndex()) {
+                val index = wordIndexMap[word]
+                    ?: throw IllegalArgumentException("Invalid BIP-39 word at position ${chunk + 1}.")
+                for (bit in 0 until 11) {
+                    val shift = 10 - bit
+                    combinedBits[chunk * 11 + bit] = ((index ushr shift) and 1) == 1
                 }
             }
-            words.add(Bip39EnglishWordList.WORDS[index])
+            for (i in 0 until 256) {
+                if (combinedBits[i]) {
+                    val byteIndex = i / 8
+                    val bitIndex = 7 - (i % 8)
+                    entropy[byteIndex] = (entropy[byteIndex].toInt() or (1 shl bitIndex)).toByte()
+                }
+            }
+            val expectedHash = MessageDigest.getInstance("SHA-256").digest(entropy)
+            var actualChecksum = 0
+            for (i in 0 until 8) {
+                actualChecksum = (actualChecksum shl 1) or (if (combinedBits[256 + i]) 1 else 0)
+            }
+            expectedHash.let { hash ->
+                val expectedChecksum = hash[0].toInt() and 0xFF
+                hash.fill(0)
+                require(actualChecksum == expectedChecksum) {
+                    "24-word recovery phrase checksum verification failed."
+                }
+            }
+            entropy
+        } catch (t: Throwable) {
+            entropy.fill(0)
+            throw t
+        } finally {
+            combinedBits.fill(false)
         }
-        return words
     }
 
     /**

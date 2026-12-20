@@ -35,6 +35,8 @@ data class LinkedDevicesUiState(
     val showCompanionLinkSheet: Boolean = false,
     val companionUriInput: String = "",
     val parsedCompanionPreview: CompanionDeviceSyncManager.ParsedCompanionLinkUri? = null,
+    val companionPinInput: String = "",
+    val isCompanionPinVisible: Boolean = false,
     val companionLinkError: String? = null,
     val isSyncingHistory: Boolean = false,
     val lastSyncSummary: String? = null
@@ -49,8 +51,6 @@ class LinkedDevicesViewModel(
 
     private val _uiState = MutableStateFlow(LinkedDevicesUiState())
     val uiState: StateFlow<LinkedDevicesUiState> = _uiState.asStateFlow()
-
-    private var companionLinkBiometricAuthorized: Boolean = false
 
     fun loadSessions(context: Context) {
         val sessionManager = SessionManager.getInstance(context)
@@ -244,20 +244,20 @@ class LinkedDevicesViewModel(
         HardwareBiometricUnlocker.verifySensitiveAction(
             context = context,
             title = "Link a New Device",
-            subtitle = "Confirm your biometric or device screen lock to authorize companion pairing",
+            subtitle = "Confirm your biometric or device screen lock to open companion pairing",
             onVerified = {
-                companionLinkBiometricAuthorized = true
                 _uiState.update {
                     it.copy(
                         showCompanionLinkSheet = true,
                         companionUriInput = "",
                         parsedCompanionPreview = null,
+                        companionPinInput = "",
+                        isCompanionPinVisible = false,
                         companionLinkError = null
                     )
                 }
             },
             onDenied = { reason ->
-                companionLinkBiometricAuthorized = false
                 _uiState.update { it.copy(feedbackMessage = reason) }
             }
         )
@@ -265,15 +265,25 @@ class LinkedDevicesViewModel(
 
     fun dismissCompanionLinkSheet() {
         if (_uiState.value.isSubmittingAction) return
-        companionLinkBiometricAuthorized = false
         _uiState.update {
             it.copy(
                 showCompanionLinkSheet = false,
                 companionUriInput = "",
                 parsedCompanionPreview = null,
+                companionPinInput = "",
+                isCompanionPinVisible = false,
                 companionLinkError = null
             )
         }
+    }
+
+    fun onCompanionPinChanged(rawPin: String) {
+        val digits = rawPin.filter(Char::isDigit).take(8)
+        _uiState.update { it.copy(companionPinInput = digits, companionLinkError = null) }
+    }
+
+    fun toggleCompanionPinVisibility() {
+        _uiState.update { it.copy(isCompanionPinVisible = !it.isCompanionPinVisible) }
     }
 
     fun onCompanionUriChanged(rawUri: String) {
@@ -297,8 +307,10 @@ class LinkedDevicesViewModel(
     }
 
     fun approveCompanionLink(context: Context) {
-        val rawUri = _uiState.value.companionUriInput.trim()
-        if (rawUri.isBlank() || _uiState.value.isSubmittingAction) return
+        val state = _uiState.value
+        val rawUri = state.companionUriInput.trim()
+        val enteredPin = state.companionPinInput.trim()
+        if (rawUri.isBlank() || state.isSubmittingAction) return
 
         val parsed = runCatching { CompanionDeviceSyncManager.parseCompanionPairingUri(rawUri) }
             .getOrElse { err ->
@@ -306,24 +318,34 @@ class LinkedDevicesViewModel(
                 return
             }
 
-        if (!companionLinkBiometricAuthorized) {
-            HardwareBiometricUnlocker.verifySensitiveAction(
-                context = context,
-                title = "Approve Companion Access",
-                subtitle = "Confirm your biometric or device screen lock to link ${parsed.companionDeviceName}",
-                onVerified = {
-                    companionLinkBiometricAuthorized = true
-                    approveCompanionLink(context)
-                },
-                onDenied = { reason ->
-                    _uiState.update { it.copy(companionLinkError = reason) }
-                }
-            )
-            return
-        }
-        companionLinkBiometricAuthorized = false
+        accountRepository.verifyBiometricAndSovereignPin(
+            context = context,
+            scope = viewModelScope,
+            title = "Approve Companion Access",
+            subtitle = "Confirm your biometric and Sovereign PIN to link ${parsed.companionDeviceName}",
+            enteredPin = enteredPin,
+            onVerified = {
+                executeApproveCompanionLink(context, rawUri, parsed.companionDeviceName)
+            },
+            onError = { reason ->
+                _uiState.update { it.copy(companionLinkError = reason) }
+            }
+        )
+    }
 
-        _uiState.update { it.copy(isSubmittingAction = true, companionLinkError = null) }
+    private fun executeApproveCompanionLink(
+        context: Context,
+        rawUri: String,
+        companionDeviceName: String
+    ) {
+        _uiState.update {
+            it.copy(
+                isSubmittingAction = true,
+                companionPinInput = "",
+                isCompanionPinVisible = false,
+                companionLinkError = null
+            )
+        }
         viewModelScope.launch {
             val res = CompanionDeviceSyncManager.approveCompanionLinkFromPrimary(context, rawUri)
             res.onSuccess {
@@ -333,8 +355,10 @@ class LinkedDevicesViewModel(
                         showCompanionLinkSheet = false,
                         companionUriInput = "",
                         parsedCompanionPreview = null,
+                        companionPinInput = "",
+                        isCompanionPinVisible = false,
                         companionLinkError = null,
-                        lastSyncSummary = "Linked ${parsed.companionDeviceName} • Syncing chats",
+                        lastSyncSummary = "Linked $companionDeviceName • Syncing chats",
                         feedbackMessage = "Device linked. Syncing recent chats."
                     )
                 }

@@ -15,6 +15,8 @@ import app.platform.client.core.network.model.NetworkResult
 import app.platform.client.core.notifications.ChatNotificationSettingsManager
 import app.platform.client.core.notifications.PushNotificationCoordinator
 import app.platform.client.core.notifications.SovereignNotificationChannels
+import app.platform.client.core.network.NetworkModule
+import app.platform.client.core.session.ClientSessionState
 import app.platform.client.core.session.SessionManager
 import app.platform.client.repository.AccountRepository
 import app.platform.client.repository.ChatBackupConsentRequiredException
@@ -143,25 +145,16 @@ class MainViewModel(
                     }
                     return@launch
                 }
+                val sessionManager = SessionManager.getInstance(context)
+                if (sessionManager.currentClientState(context) != ClientSessionState.ACTIVE) {
+                    return@launch
+                }
+
+                // Offline-tolerant first paint: immediately load local SQLCipher chats & contacts even in airplane mode
                 val dbChats = messageRepository.getConversations(context)
                 val dbContacts = contactRepository.getLocalContacts(context)
                 _uiState.update { it.copy(chats = dbChats, contacts = dbContacts) }
-                // Flush any offline queued messages when opening the app
-                messageRepository.flushQueuedOfflineMessages(context)
-                // Sovereign Push Engine: Batch sync active mailbox hashes (POST /api/v1/messages/sync/batch)
-                val batchSyncMessages = messageRepository.executeBatchSync(context)
-                if (batchSyncMessages.isNotEmpty()) {
-                    val refreshedChats = messageRepository.getConversations(context)
-                    _uiState.update { it.copy(chats = refreshedChats) }
-                }
-                // Start binary socket and observe realtime incoming messages / handshakes
-                startObservingRealtime(context)
-                PushNotificationCoordinator.initializeAndSync(context)
 
-                // Silent Process-Scoped 7-Day Prekey Rotation & Replenishment Daemon
-                PrekeyReplenishmentManager.initialize(context)
-
-                val sessionManager = SessionManager.getInstance(context)
                 if (sessionManager.consumeReactivatedNotice()) {
                     _uiState.update {
                         it.copy(
@@ -169,56 +162,95 @@ class MainViewModel(
                         )
                     }
                 }
-                val accessToken = sessionManager.getAccessToken()
-                if (sessionManager.isLoggedIn() && !accessToken.isNullOrBlank() && !accessToken.startsWith("test_")) {
-                    viewModelScope.launch(Dispatchers.IO) {
-                        try {
-                            keyTransparencyRepository.runSilentBackgroundAudits(context, force = true)
-                        } catch (e: Exception) {
-                            if (e is kotlinx.coroutines.CancellationException) throw e
-                        }
-                        try {
-                            AccountRepository().verifySimBindingWithServer(context)
-                        } catch (e: Exception) {
-                            if (e is kotlinx.coroutines.CancellationException) throw e
-                        }
-                        try {
-                            if (dbChats.any { !it.isGroup && it.id.startsWith("peer_", ignoreCase = true) }) {
-                                var healedAny = false
-                                for (legacyChat in dbChats) {
-                                    if (!legacyChat.isGroup && legacyChat.id.startsWith("peer_", ignoreCase = true)) {
-                                        val (healedConvId, _) = messageRepository.healLegacyPeerConversation(
-                                            context = context,
-                                            conversationId = legacyChat.id,
-                                            peerAccountId = legacyChat.id
-                                        )
-                                        if (healedConvId != legacyChat.id) {
-                                            healedAny = true
-                                        }
-                                    }
-                                }
-                                if (healedAny) {
-                                    val refreshedChats = messageRepository.getConversations(context)
-                                    _uiState.update { it.copy(chats = refreshedChats) }
-                                }
-                            }
-                        } catch (_: Exception) {}
-                        try {
-                            if (dbChats.isEmpty() && !chatBackupRepository.isZeroFrictionCustodyArmed(context)) {
-                                val statusRes = chatBackupRepository.getChatBackupStatus(context)
-                                if (statusRes is NetworkResult.Success &&
-                                    statusRes.data.configured &&
-                                    !statusRes.data.shredded
-                                ) {
-                                    _uiState.update { it.copy(pendingChatRestoreStatus = statusRes.data) }
-                                }
-                            } else if (dbChats.isNotEmpty() && chatBackupRepository.isZeroFrictionCustodyArmed(context)) {
-                                chatBackupRepository.silentZeroFrictionBackupSync(context)
-                            }
-                        } catch (_: Exception) {}
-                    }
+
+                // Silent network catchup only when online; queued sends & /refresh wait until connectivity returns
+                if (!NetworkModule.isOnline(context)) {
+                    return@launch
                 }
+
+                syncOnlineConversationState(context, dbChats)
             } catch (_: Exception) {}
+        }
+    }
+
+    fun syncWhenNetworkRestored(context: Context) {
+        viewModelScope.launch {
+            try {
+                if (isUiTestSession(context)) return@launch
+                val sessionManager = SessionManager.getInstance(context)
+                if (sessionManager.currentClientState(context) != ClientSessionState.ACTIVE) {
+                    return@launch
+                }
+                if (!NetworkModule.isOnline(context)) return@launch
+                val dbChats = messageRepository.getConversations(context)
+                syncOnlineConversationState(context, dbChats)
+            } catch (_: Exception) {}
+        }
+    }
+
+    private suspend fun syncOnlineConversationState(
+        context: Context,
+        initialDbChats: List<ChatItem>
+    ) {
+        val sessionManager = SessionManager.getInstance(context)
+        messageRepository.flushQueuedOfflineMessages(context)
+        val batchSyncMessages = messageRepository.executeBatchSync(context)
+        if (batchSyncMessages.isNotEmpty()) {
+            val refreshedChats = messageRepository.getConversations(context)
+            _uiState.update { it.copy(chats = refreshedChats) }
+        }
+        startObservingRealtime(context)
+        PushNotificationCoordinator.initializeAndSync(context)
+        PrekeyReplenishmentManager.initialize(context)
+
+        val accessToken = sessionManager.getAccessToken()
+        if (sessionManager.isLoggedIn() && !accessToken.isNullOrBlank() && !accessToken.startsWith("test_")) {
+            viewModelScope.launch(Dispatchers.IO) {
+                try {
+                    keyTransparencyRepository.runSilentBackgroundAudits(context, force = true)
+                } catch (e: Exception) {
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                }
+                try {
+                    AccountRepository().verifySimBindingWithServer(context)
+                } catch (e: Exception) {
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                }
+                try {
+                    if (initialDbChats.any { !it.isGroup && it.id.startsWith("peer_", ignoreCase = true) }) {
+                        var healedAny = false
+                        for (legacyChat in initialDbChats) {
+                            if (!legacyChat.isGroup && legacyChat.id.startsWith("peer_", ignoreCase = true)) {
+                                val (healedConvId, _) = messageRepository.healLegacyPeerConversation(
+                                    context = context,
+                                    conversationId = legacyChat.id,
+                                    peerAccountId = legacyChat.id
+                                )
+                                if (healedConvId != legacyChat.id) {
+                                    healedAny = true
+                                }
+                            }
+                        }
+                        if (healedAny) {
+                            val refreshedChats = messageRepository.getConversations(context)
+                            _uiState.update { it.copy(chats = refreshedChats) }
+                        }
+                    }
+                } catch (_: Exception) {}
+                try {
+                    if (initialDbChats.isEmpty() && !chatBackupRepository.isZeroFrictionCustodyArmed(context)) {
+                        val statusRes = chatBackupRepository.getChatBackupStatus(context)
+                        if (statusRes is NetworkResult.Success &&
+                            statusRes.data.configured &&
+                            !statusRes.data.shredded
+                        ) {
+                            _uiState.update { it.copy(pendingChatRestoreStatus = statusRes.data) }
+                        }
+                    } else if (initialDbChats.isNotEmpty() && chatBackupRepository.isZeroFrictionCustodyArmed(context)) {
+                        chatBackupRepository.silentZeroFrictionBackupSync(context)
+                    }
+                } catch (_: Exception) {}
+            }
         }
     }
 

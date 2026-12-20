@@ -93,7 +93,12 @@ class SettingsViewModel(
     }
 
     fun resetNavigation() {
-        _uiState.update { it.copy(currentDestination = SettingsDestination.HOME) }
+        _uiState.update {
+            it.copy(
+                currentDestination = SettingsDestination.HOME,
+                appLockSheetMode = AppLockSheetMode.NONE
+            )
+        }
     }
 
     fun loadSettings(context: Context) {
@@ -142,10 +147,8 @@ class SettingsViewModel(
                 webDavUrlInput = it.webDavUrlInput.ifBlank { chatBackupRepository.getSavedWebDavConfig(context)?.serverUrl.orEmpty() },
                 webDavUsernameInput = it.webDavUsernameInput.ifBlank { chatBackupRepository.getSavedWebDavConfig(context)?.username.orEmpty() },
                 webDavPasswordInput = it.webDavPasswordInput.ifBlank { chatBackupRepository.getSavedWebDavConfig(context)?.appPassword.orEmpty() },
-                isAppLockEnabled = DuressSecurityManager.isAppLockEnabled(context),
-                isDuressPinConfigured = DuressSecurityManager.hasDuressPinConfiguredLocally(context),
-                appLockTimeout = DuressSecurityManager.getAppLockTimeout(context)
-            )
+                hasLocalRecoveryPhraseSealed = accountRepository.hasLocalSealedRecoveryPhrase(context)
+            ).withAppLockSnapshot(context)
         }
 
         if (isDemo) {
@@ -347,7 +350,27 @@ class SettingsViewModel(
     }
 
     fun setDeactivateDialogVisible(show: Boolean) {
-        _uiState.update { it.copy(showDeactivateDialog = show) }
+        _uiState.update {
+            it.copy(
+                showDeactivateDialog = show,
+                deactivatePinInput = "",
+                isDeactivatePinVisible = false,
+                deactivateError = null
+            )
+        }
+    }
+
+    fun onDeactivatePinChanged(v: String) {
+        _uiState.update {
+            it.copy(
+                deactivatePinInput = v.filter(Char::isDigit).take(8),
+                deactivateError = null
+            )
+        }
+    }
+
+    fun toggleDeactivatePinVisibility() {
+        _uiState.update { it.copy(isDeactivatePinVisible = !it.isDeactivatePinVisible) }
     }
 
     fun setLogoutConfirmDialogVisible(show: Boolean) {
@@ -511,6 +534,7 @@ class SettingsViewModel(
                         it.copy(
                             isSavingBackupVault = false,
                             backupVaultStatus = result.data,
+                            hasLocalRecoveryPhraseSealed = accountRepository.hasLocalSealedRecoveryPhrase(context),
                             vaultMnemonicInput = "",
                             vaultPinInput = "",
                             confirmVaultPinInput = "",
@@ -659,26 +683,177 @@ class SettingsViewModel(
         }
     }
 
-    fun deactivateAccount(context: Context, onDeactivated: () -> Unit) {
-        if (_uiState.value.isDeactivating) return
-
+    fun openRecoveryPhraseExportSheet(context: Context) {
+        val openSheet = {
+            _uiState.update {
+                it.copy(
+                    hasLocalRecoveryPhraseSealed = accountRepository.hasLocalSealedRecoveryPhrase(context),
+                    showRecoveryPhraseSheet = true,
+                    recoveryPhrasePinInput = "",
+                    isRecoveryPhrasePinVisible = false,
+                    isVerifyingRecoveryPhrase = false,
+                    recoveryPhraseError = null,
+                    exportedRecoveryWords = emptyList()
+                )
+            }
+        }
         if (_uiState.value.isDemoMode) {
-            viewModelScope.launch {
-                accountRepository.logout(context)
-                _uiState.value = SettingsUiState()
-                loadedForAccountId = null
-                onDeactivated()
+            openSheet()
+            return
+        }
+        HardwareBiometricUnlocker.verifySensitiveAction(
+            context = context,
+            title = "24-Word Recovery Phrase",
+            subtitle = "Confirm your biometric or device screen lock to prepare phrase export",
+            onVerified = openSheet,
+            onDenied = { reason ->
+                _uiState.update { it.copy(feedbackMessage = reason) }
+            }
+        )
+    }
+
+    fun dismissRecoveryPhraseExportSheet() {
+        _uiState.update {
+            it.copy(
+                showRecoveryPhraseSheet = false,
+                recoveryPhrasePinInput = "",
+                isRecoveryPhrasePinVisible = false,
+                isVerifyingRecoveryPhrase = false,
+                recoveryPhraseError = null,
+                exportedRecoveryWords = emptyList()
+            )
+        }
+    }
+
+    fun clearSensitiveTransientSecrets() {
+        _uiState.update {
+            it.copy(
+                exportedRecoveryWords = emptyList(),
+                recoveryPhrasePinInput = "",
+                isRecoveryPhrasePinVisible = false,
+                deactivatePinInput = "",
+                isDeactivatePinVisible = false,
+                simBindingPinInput = "",
+                isSimBindingPinVisible = false,
+                currentAppLockPinInput = "",
+                appLockPinInput = "",
+                confirmAppLockPinInput = "",
+                duressPinInput = "",
+                confirmDuressPinInput = ""
+            )
+        }
+    }
+
+    fun onRecoveryPhrasePinChanged(v: String) {
+        _uiState.update {
+            it.copy(
+                recoveryPhrasePinInput = v.filter(Char::isDigit).take(8),
+                recoveryPhraseError = null
+            )
+        }
+    }
+
+    fun toggleRecoveryPhrasePinVisibility() {
+        _uiState.update { it.copy(isRecoveryPhrasePinVisible = !it.isRecoveryPhrasePinVisible) }
+    }
+
+    fun revealRecoveryPhraseWords(context: Context) {
+        val state = _uiState.value
+        if (state.isVerifyingRecoveryPhrase) return
+        val enteredPin = state.recoveryPhrasePinInput.trim()
+
+        if (state.isDemoMode) {
+            _uiState.update {
+                it.copy(
+                    recoveryPhraseError = "Demo accounts use ephemeral keys. Sign in with or create a real Sovereign account to export your 24 recovery words."
+                )
             }
             return
         }
 
-        HardwareBiometricUnlocker.verifySensitiveAction(
+        accountRepository.verifyBiometricAndSovereignPin(
             context = context,
+            scope = viewModelScope,
+            title = "Export 24-Word Recovery Phrase",
+            subtitle = "Confirm your biometric and Sovereign PIN to decrypt your 24 recovery words",
+            enteredPin = enteredPin,
+            onVerified = {
+                _uiState.update {
+                    it.copy(
+                        isVerifyingRecoveryPhrase = true,
+                        recoveryPhrasePinInput = "",
+                        isRecoveryPhrasePinVisible = false,
+                        recoveryPhraseError = null
+                    )
+                }
+                viewModelScope.launch {
+                    accountRepository.unsealRecoveryPhraseWords(context).fold(
+                        onSuccess = { words ->
+                            _uiState.update {
+                                it.copy(
+                                    isVerifyingRecoveryPhrase = false,
+                                    hasLocalRecoveryPhraseSealed = true,
+                                    exportedRecoveryWords = words,
+                                    recoveryPhraseError = null
+                                )
+                            }
+                        },
+                        onFailure = { err ->
+                            _uiState.update {
+                                it.copy(
+                                    isVerifyingRecoveryPhrase = false,
+                                    recoveryPhraseError = err.message
+                                        ?: "Unable to decrypt 24-word recovery phrase on this device."
+                                )
+                            }
+                        }
+                    )
+                }
+            },
+            onError = { reason ->
+                _uiState.update { it.copy(recoveryPhraseError = reason) }
+            }
+        )
+    }
+
+    fun deactivateAccount(context: Context, onDeactivated: () -> Unit) {
+        val state = _uiState.value
+        if (state.isDeactivating) return
+        val enteredPin = state.deactivatePinInput.trim()
+
+        accountRepository.verifyBiometricAndSovereignPin(
+            context = context,
+            scope = viewModelScope,
             title = "Confirm Account Deactivation",
-            subtitle = "Verify your biometric or device screen lock to deactivate your Sovereign account",
-            onVerified = { executeDeactivateAccount(context, onDeactivated) },
-            onDenied = { reason ->
-                _uiState.update { it.copy(feedbackMessage = reason) }
+            subtitle = "Confirm your biometric and Sovereign PIN to deactivate your Sovereign account",
+            enteredPin = enteredPin,
+            bypassBiometricIfDemo = state.isDemoMode,
+            onVerified = {
+                _uiState.update {
+                    it.copy(
+                        deactivatePinInput = "",
+                        isDeactivatePinVisible = false,
+                        deactivateError = null
+                    )
+                }
+                if (state.isDemoMode) {
+                    viewModelScope.launch {
+                        accountRepository.logout(context)
+                        _uiState.value = SettingsUiState()
+                        loadedForAccountId = null
+                        onDeactivated()
+                    }
+                } else {
+                    executeDeactivateAccount(context, onDeactivated)
+                }
+            },
+            onError = { reason ->
+                _uiState.update {
+                    it.copy(
+                        deactivateError = reason,
+                        feedbackMessage = reason
+                    )
+                }
             }
         )
     }
@@ -965,9 +1140,13 @@ class SettingsViewModel(
         }
 
         val armed = state.isCustodySplitArmedLocally
+        val isLocalExport = state.selectedBackupStorageTarget == BackupStorageTarget.LOCAL_FILE
         val startUploadFlow = {
+            if (isLocalExport) {
+                pendingUploadPin = null
+            }
             when {
-                armed -> uploadEncryptedChats(context, useZeroFrictionSplitShare = true)
+                !isLocalExport && armed -> uploadEncryptedChats(context, useZeroFrictionSplitShare = true)
                 hasCloudBackup -> _uiState.update {
                     it.copy(
                         chatBackupPinInput = "",
@@ -976,7 +1155,7 @@ class SettingsViewModel(
                     )
                 }
                 else -> {
-                    val stagedPin = pendingUploadPin?.takeIf { it.matches(Regex("^[0-9]{6}$")) }
+                    val stagedPin = if (isLocalExport) null else pendingUploadPin?.takeIf { it.matches(Regex("^[0-9]{6}$")) }
                     if (stagedPin != null) {
                         uploadEncryptedChatsInternal(
                             context = context,
@@ -1001,11 +1180,11 @@ class SettingsViewModel(
                 }
             }
         }
-        if (state.selectedBackupStorageTarget == BackupStorageTarget.LOCAL_FILE && !state.isDemoMode) {
+        if (isLocalExport && !state.isDemoMode && HardwareBiometricUnlocker.isDeviceAuthAvailable(context)) {
             HardwareBiometricUnlocker.verifySensitiveAction(
                 context = context,
                 title = "Authorize Local .lqb3 Export",
-                subtitle = "Verify your biometric or device screen lock to export an encrypted backup file",
+                subtitle = "Verify your biometric or device screen lock before confirming your 6-digit Backup PIN",
                 onVerified = startUploadFlow,
                 onDenied = { reason ->
                     _uiState.update {
@@ -2560,8 +2739,146 @@ class SettingsViewModel(
     }
 
     // =========================================================================
-    // App Lock & Duress PIN Controls
+    // Dedicated App Lock Screen & Decoupled Duress Controls
     // =========================================================================
+
+    private fun SettingsUiState.withAppLockSnapshot(context: Context): SettingsUiState {
+        val appCtx = context.applicationContext
+        return copy(
+            isAppLockEnabled = DuressSecurityManager.isAppLockEnabled(appCtx),
+            isDuressPinConfigured = DuressSecurityManager.hasDuressPinConfiguredLocally(appCtx),
+            isBiometricUnlockEnabled = DuressSecurityManager.isBiometricUnlockEnabled(appCtx),
+            isAppLockDeviceAuthAvailable = HardwareBiometricUnlocker.isDeviceAuthAvailable(appCtx),
+            hasLegacyExtendedAppLockPin = DuressSecurityManager.hasLegacyExtendedPinLength(appCtx),
+            appLockTimeout = DuressSecurityManager.getAppLockTimeout(appCtx)
+        )
+    }
+
+    fun refreshAppLockState(context: Context) {
+        _uiState.update { it.withAppLockSnapshot(context) }
+    }
+
+    fun openAppLockScreen(
+        context: Context,
+        returnDestination: SettingsDestination = SettingsDestination.HOME
+    ) {
+        _uiState.update {
+            it.withAppLockSnapshot(context).copy(
+                currentDestination = SettingsDestination.APP_LOCK,
+                appLockReturnDestination = returnDestination,
+                showDuressDialog = false,
+                appLockSheetMode = AppLockSheetMode.NONE,
+                pendingAppLockTimeout = null,
+                currentAppLockPinInput = "",
+                appLockPinInput = "",
+                confirmAppLockPinInput = "",
+                duressPinInput = "",
+                confirmDuressPinInput = "",
+                duressError = null
+            )
+        }
+    }
+
+    fun navigateBackFromAppLock() {
+        _uiState.update {
+            it.copy(
+                currentDestination = it.appLockReturnDestination,
+                showDuressDialog = false,
+                appLockSheetMode = AppLockSheetMode.NONE,
+                pendingAppLockTimeout = null,
+                currentAppLockPinInput = "",
+                appLockPinInput = "",
+                confirmAppLockPinInput = "",
+                duressPinInput = "",
+                confirmDuressPinInput = "",
+                duressError = null
+            )
+        }
+    }
+
+    fun openAppLockModal(
+        mode: AppLockSheetMode,
+        pendingTimeout: DuressSecurityManager.AppLockTimeout? = null
+    ) {
+        _uiState.update {
+            it.copy(
+                showDuressDialog = true,
+                appLockSheetMode = mode,
+                pendingAppLockTimeout = pendingTimeout,
+                currentAppLockPinInput = "",
+                appLockPinInput = "",
+                confirmAppLockPinInput = "",
+                duressPinInput = "",
+                confirmDuressPinInput = "",
+                duressError = null
+            )
+        }
+    }
+
+    fun onAppLockMasterToggle(wantEnabled: Boolean) {
+        if (wantEnabled) {
+            openAppLockModal(AppLockSheetMode.SET_PIN)
+        } else {
+            openAppLockModal(AppLockSheetMode.DISABLE_LOCK)
+        }
+    }
+
+    fun toggleBiometricUnlock(context: Context, enabled: Boolean) {
+        val state = _uiState.value
+        if (!state.isAppLockEnabled || state.isSavingDuressSettings) return
+        val appCtx = context.applicationContext
+        if (!enabled) {
+            DuressSecurityManager.setBiometricUnlockEnabled(appCtx, false)
+            _uiState.update {
+                it.copy(
+                    isBiometricUnlockEnabled = false,
+                    duressError = null,
+                    feedbackMessage = "Biometric unlock disabled (PIN-only)."
+                )
+            }
+            return
+        }
+        if (!HardwareBiometricUnlocker.isDeviceAuthAvailable(appCtx)) {
+            _uiState.update {
+                it.copy(
+                    isAppLockDeviceAuthAvailable = false,
+                    feedbackMessage = "Enroll a fingerprint or screen lock in Android Settings first."
+                )
+            }
+            return
+        }
+        if (state.isDemoMode) {
+            DuressSecurityManager.setBiometricUnlockEnabled(appCtx, true)
+            _uiState.update {
+                it.copy(
+                    isBiometricUnlockEnabled = true,
+                    isAppLockDeviceAuthAvailable = true,
+                    duressError = null,
+                    feedbackMessage = "Biometric unlock enabled."
+                )
+            }
+            return
+        }
+        HardwareBiometricUnlocker.verifySensitiveAction(
+            context = context,
+            title = "Enable Biometric Unlock",
+            subtitle = "Confirm your biometric or device screen lock to unlock Lithoq with biometrics",
+            onVerified = {
+                DuressSecurityManager.setBiometricUnlockEnabled(appCtx, true)
+                _uiState.update {
+                    it.copy(
+                        isBiometricUnlockEnabled = true,
+                        isAppLockDeviceAuthAvailable = true,
+                        duressError = null,
+                        feedbackMessage = "Biometric unlock enabled."
+                    )
+                }
+            },
+            onDenied = { reason ->
+                _uiState.update { it.copy(feedbackMessage = reason) }
+            }
+        )
+    }
 
     fun setDuressDialogVisible(show: Boolean) {
         if (show) {
@@ -2576,8 +2893,11 @@ class SettingsViewModel(
             _uiState.update {
                 it.copy(
                     showDuressDialog = false,
+                    appLockSheetMode = AppLockSheetMode.NONE,
+                    pendingAppLockTimeout = null,
                     currentAppLockPinInput = "",
                     appLockPinInput = "",
+                    confirmAppLockPinInput = "",
                     duressPinInput = "",
                     confirmDuressPinInput = "",
                     duressError = null
@@ -2590,30 +2910,46 @@ class SettingsViewModel(
         _uiState.update { it.copy(currentAppLockPinInput = v.filter(Char::isDigit).take(8), duressError = null) }
     }
 
+    fun onConfirmAppLockPinChanged(v: String) {
+        _uiState.update { it.copy(confirmAppLockPinInput = v.filter(Char::isDigit).take(6), duressError = null) }
+    }
+
     fun selectAppLockTimeout(context: Context, timeout: DuressSecurityManager.AppLockTimeout) {
         val state = _uiState.value
-        if (state.appLockTimeout == timeout) return
+        if (state.appLockTimeout == timeout || state.isSavingDuressSettings) return
         val looseningTimeout = state.isAppLockEnabled && timeout.durationMs > state.appLockTimeout.durationMs
         if (looseningTimeout) {
+            if (!state.showDuressDialog && state.currentAppLockPinInput.isBlank()) {
+                openAppLockModal(AppLockSheetMode.EXTEND_TIMEOUT, pendingTimeout = timeout)
+                return
+            }
+            val currentPinValid = DuressSecurityManager.verifyCurrentAppLockPin(
+                context,
+                state.currentAppLockPinInput
+            )
             val precheckError = DuressSecurityManager.validateSecurityMutationPrecheck(
                 appLockCurrentlyEnabled = true,
-                currentPinValid = DuressSecurityManager.verifyCurrentAppLockPin(
-                    context,
-                    state.currentAppLockPinInput
-                )
+                currentPinValid = currentPinValid,
+                remainingLockoutMs = DuressSecurityManager.getRemainingLockoutMs(context)
             )
             if (precheckError != null) {
                 _uiState.update { it.copy(duressError = precheckError) }
                 return
             }
-            if (!state.isDemoMode) {
+            if (!state.isDemoMode && HardwareBiometricUnlocker.isDeviceAuthAvailable(context)) {
                 HardwareBiometricUnlocker.verifySensitiveAction(
                     context = context,
                     title = "Change Auto-Lock Timeout",
                     subtitle = "Confirm your biometric or device screen lock to extend auto-lock delay",
                     onVerified = {
                         DuressSecurityManager.setAppLockTimeout(context, timeout)
-                        _uiState.update { it.copy(appLockTimeout = timeout, duressError = null) }
+                        _uiState.update {
+                            it.copy(
+                                appLockTimeout = timeout,
+                                pendingAppLockTimeout = null,
+                                duressError = null
+                            )
+                        }
                     },
                     onDenied = { reason ->
                         _uiState.update { it.copy(duressError = reason) }
@@ -2623,66 +2959,236 @@ class SettingsViewModel(
             }
         }
         DuressSecurityManager.setAppLockTimeout(context, timeout)
-        _uiState.update { it.copy(appLockTimeout = timeout, duressError = null) }
+        _uiState.update {
+            it.copy(
+                appLockTimeout = timeout,
+                pendingAppLockTimeout = null,
+                duressError = null
+            )
+        }
     }
 
     fun onAppLockPinChanged(v: String) {
-        _uiState.update { it.copy(appLockPinInput = v.filter(Char::isDigit).take(8), duressError = null) }
+        _uiState.update { it.copy(appLockPinInput = v.filter(Char::isDigit).take(6), duressError = null) }
     }
 
     fun onDuressPinChanged(v: String) {
-        _uiState.update { it.copy(duressPinInput = v.filter(Char::isDigit).take(8), duressError = null) }
+        _uiState.update { it.copy(duressPinInput = v.filter(Char::isDigit).take(6), duressError = null) }
     }
 
     fun onConfirmDuressPinChanged(v: String) {
-        _uiState.update { it.copy(confirmDuressPinInput = v.filter(Char::isDigit).take(8), duressError = null) }
+        _uiState.update { it.copy(confirmDuressPinInput = v.filter(Char::isDigit).take(6), duressError = null) }
     }
 
-    fun saveAppLockAndDuressSettings(context: Context) {
+    fun clearAppLockErrorOnCooldownExpired() {
+        _uiState.update { state ->
+            if (state.duressError?.startsWith("Too many wrong PIN") == true) {
+                state.copy(duressError = null)
+            } else {
+                state
+            }
+        }
+    }
+
+    fun submitEnableAppLockPin(context: Context) {
         val state = _uiState.value
         if (state.isSavingDuressSettings) return
-        val appLock = state.appLockPinInput.trim().takeIf { it.isNotEmpty() }
-        val duress = state.duressPinInput.trim().takeIf { it.isNotEmpty() }
-        val confirmDuress = state.confirmDuressPinInput.trim()
+        val pin1 = state.appLockPinInput.trim()
+        val pin2 = state.confirmAppLockPinInput.trim()
+        if (!DuressSecurityManager.isValidNewPin(pin1)) {
+            _uiState.update { it.copy(duressError = "Enter a 6-digit App Lock PIN.") }
+            return
+        }
+        if (pin1 != pin2) {
+            _uiState.update { it.copy(duressError = "App Lock PIN confirmation does not match.") }
+            return
+        }
+        executeConfigureLockOrDuress(
+            context = context,
+            appLock = pin1,
+            duress = null,
+            successMessage = "6-digit App Lock enabled."
+        )
+    }
 
+    fun submitChangeAppLockPin(context: Context) {
+        val state = _uiState.value
+        if (state.isSavingDuressSettings) return
+        val nextPin = state.appLockPinInput.trim()
+        val confirmPin = state.confirmAppLockPinInput.trim()
+        if (!DuressSecurityManager.isValidNewPin(nextPin)) {
+            _uiState.update { it.copy(duressError = "New App Lock PIN must be strictly 6 digits.") }
+            return
+        }
+        if (nextPin != confirmPin) {
+            _uiState.update { it.copy(duressError = "New PIN confirmation does not match.") }
+            return
+        }
+        if (state.isAppLockEnabled && nextPin == state.currentAppLockPinInput.trim()) {
+            _uiState.update { it.copy(duressError = "Choose a new 6-digit PIN different from your current PIN.") }
+            return
+        }
+        verifyCurrentPinAndOptionallyBiometric(
+            context = context,
+            requireCurrentPin = state.isAppLockEnabled,
+            biometricTitle = "Change App Lock PIN",
+            biometricSubtitle = "Confirm your biometric or device screen lock to update your PIN"
+        ) {
+            executeConfigureLockOrDuress(
+                context = context,
+                appLock = nextPin,
+                duress = null,
+                successMessage = "6-digit App Lock PIN updated."
+            )
+        }
+    }
+
+    fun submitExtendAppLockTimeout(context: Context) {
+        val state = _uiState.value
+        if (state.isSavingDuressSettings) return
+        val targetTimeout = state.pendingAppLockTimeout ?: run {
+            setDuressDialogVisible(false)
+            return
+        }
+        verifyCurrentPinAndOptionallyBiometric(
+            context = context,
+            requireCurrentPin = state.isAppLockEnabled,
+            biometricTitle = "Change Auto-Lock Timeout",
+            biometricSubtitle = "Confirm your biometric or device screen lock to extend auto-lock delay"
+        ) {
+            DuressSecurityManager.setAppLockTimeout(context, targetTimeout)
+            _uiState.update {
+                it.withAppLockSnapshot(context).copy(
+                    showDuressDialog = false,
+                    appLockSheetMode = AppLockSheetMode.NONE,
+                    pendingAppLockTimeout = null,
+                    currentAppLockPinInput = "",
+                    appLockPinInput = "",
+                    confirmAppLockPinInput = "",
+                    duressPinInput = "",
+                    confirmDuressPinInput = "",
+                    duressError = null,
+                    feedbackMessage = "Auto-lock delay updated to ${targetTimeout.label}."
+                )
+            }
+        }
+    }
+
+    fun submitDisableAppLockOnly(context: Context) {
+        val state = _uiState.value
+        if (state.isSavingDuressSettings) return
+        verifyCurrentPinAndOptionallyBiometric(
+            context = context,
+            requireCurrentPin = state.isAppLockEnabled,
+            biometricTitle = "Turn Off App Lock",
+            biometricSubtitle = "Confirm your biometric or device screen lock to disable App Lock"
+        ) {
+            executeClearLockOrDuress(
+                context = context,
+                clearAppLock = true,
+                clearDuress = false,
+                successMessage = if (DuressSecurityManager.hasDuressPinConfiguredLocally(context)) {
+                    "App Lock disabled (Emergency Duress PIN kept dormant)."
+                } else {
+                    "App Lock disabled."
+                }
+            )
+        }
+    }
+
+    fun submitSetOrChangeDuressPin(context: Context) {
+        val state = _uiState.value
+        if (state.isSavingDuressSettings) return
+        if (!state.isAppLockEnabled) {
+            _uiState.update { it.copy(duressError = "Enable App Lock first before setting an Emergency Duress PIN.") }
+            return
+        }
+        val duress1 = state.duressPinInput.trim()
+        val duress2 = state.confirmDuressPinInput.trim()
+        if (!DuressSecurityManager.isValidNewPin(duress1)) {
+            _uiState.update { it.copy(duressError = "Duress PIN must be strictly 6 digits.") }
+            return
+        }
+        if (duress1 != duress2) {
+            _uiState.update { it.copy(duressError = "Duress PIN confirmation does not match.") }
+            return
+        }
+        val isUpdatingExisting = state.isDuressPinConfigured
+        verifyCurrentPinAndOptionallyBiometric(
+            context = context,
+            requireCurrentPin = true,
+            biometricTitle = if (isUpdatingExisting) "Update Emergency Duress PIN" else "Set Emergency Duress PIN",
+            biometricSubtitle = "Confirm your biometric or device screen lock to configure Duress PIN"
+        ) {
+            executeConfigureLockOrDuress(
+                context = context,
+                appLock = null,
+                duress = duress1,
+                successMessage = "6-digit Duress PIN armed; biometric unlock turned off for coercion protection."
+            )
+        }
+    }
+
+    fun submitRemoveDuressPinOnly(context: Context) {
+        val state = _uiState.value
+        if (state.isSavingDuressSettings) return
+        verifyCurrentPinAndOptionallyBiometric(
+            context = context,
+            requireCurrentPin = state.isAppLockEnabled,
+            biometricTitle = "Remove Emergency Duress PIN",
+            biometricSubtitle = "Confirm your biometric or device screen lock to clear only your Duress PIN"
+        ) {
+            executeClearLockOrDuress(
+                context = context,
+                clearAppLock = false,
+                clearDuress = true,
+                successMessage = "Emergency Duress PIN removed; App Lock remains active."
+            )
+        }
+    }
+
+    private fun verifyCurrentPinAndOptionallyBiometric(
+        context: Context,
+        requireCurrentPin: Boolean,
+        biometricTitle: String,
+        biometricSubtitle: String,
+        onVerified: () -> Unit
+    ) {
+        val state = _uiState.value
+        val currentPinValid = if (requireCurrentPin) {
+            DuressSecurityManager.verifyCurrentAppLockPin(context, state.currentAppLockPinInput)
+        } else {
+            true
+        }
         val precheckError = DuressSecurityManager.validateSecurityMutationPrecheck(
-            appLockCurrentlyEnabled = state.isAppLockEnabled,
-            currentPinValid = DuressSecurityManager.verifyCurrentAppLockPin(context, state.currentAppLockPinInput)
+            appLockCurrentlyEnabled = requireCurrentPin,
+            currentPinValid = currentPinValid,
+            remainingLockoutMs = DuressSecurityManager.getRemainingLockoutMs(context)
         )
         if (precheckError != null) {
             _uiState.update { it.copy(duressError = precheckError) }
             return
         }
-
-        if (appLock == null && duress == null) {
-            _uiState.update { it.copy(duressError = "Enter a 6–8 digit App Unlock PIN and/or Duress PIN.") }
-            return
-        }
-        if (duress != null && duress != confirmDuress) {
-            _uiState.update { it.copy(duressError = "Duress PIN confirmation does not match.") }
-            return
-        }
-
-        val requiresBiometric = (state.isAppLockEnabled || state.isDuressPinConfigured) && !state.isDemoMode
-        if (requiresBiometric) {
+        if (!state.isDemoMode && HardwareBiometricUnlocker.isDeviceAuthAvailable(context)) {
             HardwareBiometricUnlocker.verifySensitiveAction(
                 context = context,
-                title = "Update App Lock & Duress PIN",
-                subtitle = "Confirm your biometric or device screen lock to update protection",
-                onVerified = { executeSaveAppLockAndDuress(context, appLock, duress) },
+                title = biometricTitle,
+                subtitle = biometricSubtitle,
+                onVerified = onVerified,
                 onDenied = { reason ->
                     _uiState.update { it.copy(duressError = reason) }
                 }
             )
         } else {
-            executeSaveAppLockAndDuress(context, appLock, duress)
+            onVerified()
         }
     }
 
-    private fun executeSaveAppLockAndDuress(
+    private fun executeConfigureLockOrDuress(
         context: Context,
         appLock: String?,
-        duress: String?
+        duress: String?,
+        successMessage: String
     ) {
         _uiState.update { it.copy(isSavingDuressSettings = true, duressError = null) }
         viewModelScope.launch {
@@ -2690,17 +3196,17 @@ class SettingsViewModel(
             when (res) {
                 is NetworkResult.Success -> {
                     _uiState.update {
-                        it.copy(
+                        it.withAppLockSnapshot(context).copy(
                             isSavingDuressSettings = false,
                             showDuressDialog = false,
+                            appLockSheetMode = AppLockSheetMode.NONE,
+                            pendingAppLockTimeout = null,
                             currentAppLockPinInput = "",
                             appLockPinInput = "",
+                            confirmAppLockPinInput = "",
                             duressPinInput = "",
                             confirmDuressPinInput = "",
-                            isAppLockEnabled = DuressSecurityManager.isAppLockEnabled(context),
-                            isDuressPinConfigured = DuressSecurityManager.hasDuressPinConfiguredLocally(context),
-                            appLockTimeout = DuressSecurityManager.getAppLockTimeout(context),
-                            feedbackMessage = "Custody App Lock & Duress PIN protection saved."
+                            feedbackMessage = successMessage
                         )
                     }
                 }
@@ -2716,49 +3222,45 @@ class SettingsViewModel(
         }
     }
 
-    fun clearAppLockAndDuress(context: Context) {
-        val state = _uiState.value
-        if (state.isSavingDuressSettings) return
-        val precheckError = DuressSecurityManager.validateSecurityMutationPrecheck(
-            appLockCurrentlyEnabled = state.isAppLockEnabled,
-            currentPinValid = DuressSecurityManager.verifyCurrentAppLockPin(context, state.currentAppLockPinInput)
-        )
-        if (precheckError != null) {
-            _uiState.update { it.copy(duressError = precheckError) }
-            return
-        }
-        val executeClear = {
-            _uiState.update { it.copy(isSavingDuressSettings = true, duressError = null) }
-            viewModelScope.launch {
-                val res = chatBackupRepository.clearDuressAndAppLock(context, clearAppLock = true, clearDuress = true)
-                _uiState.update {
-                    it.copy(
-                        isSavingDuressSettings = false,
-                        isAppLockEnabled = DuressSecurityManager.isAppLockEnabled(context),
-                        isDuressPinConfigured = DuressSecurityManager.hasDuressPinConfiguredLocally(context),
-                        showDuressDialog = false,
-                        currentAppLockPinInput = "",
-                        appLockPinInput = "",
-                        duressPinInput = "",
-                        confirmDuressPinInput = "",
-                        feedbackMessage = if (res is NetworkResult.Success) "App Lock & Duress PIN cleared." else (res as NetworkResult.Failure).message
-                    )
+    private fun executeClearLockOrDuress(
+        context: Context,
+        clearAppLock: Boolean,
+        clearDuress: Boolean,
+        successMessage: String
+    ) {
+        _uiState.update { it.copy(isSavingDuressSettings = true, duressError = null) }
+        viewModelScope.launch {
+            val res = chatBackupRepository.clearDuressAndAppLock(
+                context = context,
+                clearAppLock = clearAppLock,
+                clearDuress = clearDuress
+            )
+            when (res) {
+                is NetworkResult.Success -> {
+                    _uiState.update {
+                        it.withAppLockSnapshot(context).copy(
+                            isSavingDuressSettings = false,
+                            showDuressDialog = false,
+                            appLockSheetMode = AppLockSheetMode.NONE,
+                            pendingAppLockTimeout = null,
+                            currentAppLockPinInput = "",
+                            appLockPinInput = "",
+                            confirmAppLockPinInput = "",
+                            duressPinInput = "",
+                            confirmDuressPinInput = "",
+                            feedbackMessage = successMessage
+                        )
+                    }
+                }
+                is NetworkResult.Failure -> {
+                    _uiState.update {
+                        it.withAppLockSnapshot(context).copy(
+                            isSavingDuressSettings = false,
+                            duressError = res.message
+                        )
+                    }
                 }
             }
-            Unit
-        }
-        if (state.isDemoMode) {
-            executeClear()
-        } else {
-            HardwareBiometricUnlocker.verifySensitiveAction(
-                context = context,
-                title = "Disable App Lock & Duress PIN",
-                subtitle = "Confirm your biometric or device screen lock to remove lock protection",
-                onVerified = executeClear,
-                onDenied = { reason ->
-                    _uiState.update { it.copy(duressError = reason) }
-                }
-            )
         }
     }
 
@@ -3031,12 +3533,27 @@ class SettingsViewModel(
         _uiState.update {
             it.copy(
                 showSimBindingDialog = show,
+                simBindingPinInput = "",
+                isSimBindingPinVisible = false,
                 simBindingError = null
             )
         }
         if (show) {
             refreshSimBindingStatus(context)
         }
+    }
+
+    fun onSimBindingPinChanged(v: String) {
+        _uiState.update {
+            it.copy(
+                simBindingPinInput = v.filter(Char::isDigit).take(8),
+                simBindingError = null
+            )
+        }
+    }
+
+    fun toggleSimBindingPinVisibility() {
+        _uiState.update { it.copy(isSimBindingPinVisible = !it.isSimBindingPinVisible) }
     }
 
     fun refreshSimBindingStatus(context: Context) {
@@ -3098,18 +3615,34 @@ class SettingsViewModel(
     }
 
     fun verifyOrBindCurrentSim(context: Context) {
+        val state = _uiState.value
+        if (state.isUpdatingSimBinding) return
         val appCtx = context.applicationContext
-        if (_uiState.value.isDemoMode) {
-            refreshSimBindingStatus(appCtx)
-            _uiState.update { it.copy(feedbackMessage = "SIM Shield verified (demo mode)") }
-            return
-        }
-        HardwareBiometricUnlocker.verifySensitiveAction(
+        val enteredPin = state.simBindingPinInput.trim()
+
+        accountRepository.verifyBiometricAndSovereignPin(
             context = context,
+            scope = viewModelScope,
             title = "Verify or Rebind SIM",
-            subtitle = "Confirm your biometric or device screen lock to update hardware SIM binding",
-            onVerified = { executeVerifyOrBindCurrentSim(appCtx) },
-            onDenied = { reason ->
+            subtitle = "Confirm your biometric and Sovereign PIN to update hardware SIM binding",
+            enteredPin = enteredPin,
+            bypassBiometricIfDemo = state.isDemoMode,
+            onVerified = {
+                _uiState.update {
+                    it.copy(
+                        simBindingPinInput = "",
+                        isSimBindingPinVisible = false,
+                        simBindingError = null
+                    )
+                }
+                if (state.isDemoMode) {
+                    refreshSimBindingStatus(appCtx)
+                    _uiState.update { it.copy(feedbackMessage = "SIM Shield verified (demo mode)") }
+                } else {
+                    executeVerifyOrBindCurrentSim(appCtx)
+                }
+            },
+            onError = { reason ->
                 _uiState.update { it.copy(simBindingError = reason) }
             }
         )

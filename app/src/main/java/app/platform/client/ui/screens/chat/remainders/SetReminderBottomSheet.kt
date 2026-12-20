@@ -7,6 +7,8 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import android.text.format.DateFormat
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -18,6 +20,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Alarm
 import androidx.compose.material.icons.filled.CalendarToday
 import androidx.compose.material.icons.filled.DeleteOutline
@@ -48,6 +51,7 @@ import app.platform.client.core.database.remainders.ReminderValidationResult
 import app.platform.client.core.notifications.NotificationPreferencesManager
 import app.platform.client.core.notifications.SovereignNotificationChannels
 import app.platform.client.ui.theme.LithoqMetrics
+import app.platform.client.ui.theme.LithoqMotion
 import app.platform.client.ui.theme.responsiveMaxWidth
 import java.time.DayOfWeek
 import java.time.Instant
@@ -81,217 +85,252 @@ fun SetReminderBottomSheet(
     textPrimary: Color = Color(0xFF0F172A),
     textSecondary: Color = Color(0xFF64748B)
 ) {
-    if (target == null) return
-
-    val context = LocalContext.current
-    val nowMsSnapshot = remember(target.messageId, target.existingReminder?.reminderId) {
-        System.currentTimeMillis()
-    }
-    val zoneId = remember { ZoneId.systemDefault() }
-    val todayDate = remember(nowMsSnapshot) {
-        Instant.ofEpochMilli(nowMsSnapshot).atZone(zoneId).toLocalDate()
+    var lastRenderedTarget by remember { mutableStateOf(target) }
+    if (target != null) {
+        lastRenderedTarget = target
     }
 
-    val initialState = remember(target) {
-        val existing = target.existingReminder
-        val suggested = target.suggestedSpec
-        when {
-            existing != null -> {
-                val rType = ReminderRepeatType.fromWire(existing.repeatType)
-                val targetZdt = Instant.ofEpochMilli(existing.nextTriggerAtMs).atZone(zoneId)
-                val offsetDays = (targetZdt.toLocalDate().toEpochDay() - todayDate.toEpochDay())
-                    .toInt()
-                    .coerceIn(0, 3650)
-                val h = if (rType == ReminderRepeatType.ONCE) targetZdt.hour else existing.triggerHour
-                val m = if (rType == ReminderRepeatType.ONCE) targetZdt.minute else existing.triggerMinute
-                Triple(rType, offsetDays, Triple(h, m, existing.intervalHours to existing.weekdaysMask))
-            }
-            suggested != null -> {
-                Triple(
-                    suggested.repeatType,
-                    suggested.onceDayOffset.coerceIn(0, 3650),
-                    Triple(
-                        suggested.hour.coerceIn(0, 23),
-                        suggested.minute.coerceIn(0, 59),
-                        suggested.intervalHours.coerceIn(1, 72) to suggested.weekdaysMask
-                    )
-                )
-            }
-            else -> {
-                val plus1h = Instant.ofEpochMilli(nowMsSnapshot + 3_600_000L).atZone(zoneId)
-                val offsetDays = (plus1h.toLocalDate().toEpochDay() - todayDate.toEpochDay()).toInt().coerceAtLeast(0)
-                Triple(
-                    ReminderRepeatType.ONCE,
-                    offsetDays,
-                    Triple(plus1h.hour, plus1h.minute, 1 to ReminderRuleCalculator.dayBit(todayDate.dayOfWeek))
-                )
-            }
-        }
-    }
-
-    var repeatType by remember(target) { mutableStateOf(initialState.first) }
-    var onceDayOffset by remember(target) { mutableIntStateOf(initialState.second) }
-    var selectedHour by remember(target) { mutableIntStateOf(initialState.third.first) }
-    var selectedMinute by remember(target) { mutableIntStateOf(initialState.third.second) }
-    var intervalHours by remember(target) { mutableIntStateOf(initialState.third.third.first) }
-    var intervalHoursInput by remember(target) { mutableStateOf(initialState.third.third.first.toString()) }
-    var weekdaysMask by remember(target) {
-        mutableIntStateOf(
-            initialState.third.third.second.takeIf { it != 0 }
-                ?: ReminderRuleCalculator.dayBit(todayDate.dayOfWeek)
-        )
-    }
-    var explicitOnceEpochMs by remember(target) {
-        mutableStateOf(target.suggestedSpec?.explicitEpochMs)
-    }
-    var showDatePicker by remember { mutableStateOf(false) }
-
-    val currentSpec = remember(
-        repeatType,
-        onceDayOffset,
-        selectedHour,
-        selectedMinute,
-        intervalHours,
-        weekdaysMask,
-        explicitOnceEpochMs,
-        target.expiresAtMs
+    AnimatedVisibility(
+        visible = target != null,
+        enter = LithoqMotion.overlayPushEnter(),
+        exit = LithoqMotion.overlayPopExit()
     ) {
-        ReminderScheduleSpec(
-            repeatType = repeatType,
-            onceDayOffset = onceDayOffset,
-            explicitEpochMs = if (repeatType == ReminderRepeatType.ONCE) explicitOnceEpochMs else null,
-            hour = selectedHour,
-            minute = selectedMinute,
-            intervalHours = intervalHours,
-            weekdaysMask = weekdaysMask,
-            expiresAtMs = target.expiresAtMs
-        )
-    }
+        val activeTarget = target ?: lastRenderedTarget ?: return@AnimatedVisibility
 
-    val liveNowMs = System.currentTimeMillis()
-    val validationResult = remember(currentSpec, liveNowMs) {
-        ReminderRuleCalculator.computeInitialTriggerMs(currentSpec, liveNowMs, zoneId)
-    }
-
-    val currentNotifPrefs = remember(target.messageId) {
-        NotificationPreferencesManager.getPreferences(context)
-    }
-    val notificationsNeedAutoEnable = remember(currentNotifPrefs) {
-        !currentNotifPrefs.canDeliverReminder()
-    }
-    var canExactAlarm by remember(target.messageId) {
-        mutableStateOf(ReminderAlarmScheduler.canScheduleExactAlarms(context))
-    }
-    var canPostOsNotifications by remember(target.messageId) {
-        mutableStateOf(SovereignNotificationChannels.canPostReminderNotifications(context))
-    }
-    val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner, context) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                canExactAlarm = ReminderAlarmScheduler.canScheduleExactAlarms(context)
-                canPostOsNotifications = SovereignNotificationChannels.canPostReminderNotifications(context)
-            }
+        val context = LocalContext.current
+        val nowMsSnapshot = remember(activeTarget.messageId, activeTarget.existingReminder?.reminderId) {
+            System.currentTimeMillis()
         }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
+        val zoneId = remember { ZoneId.systemDefault() }
+        val todayDate = remember(nowMsSnapshot) {
+            Instant.ofEpochMilli(nowMsSnapshot).atZone(zoneId).toLocalDate()
+        }
 
-    val previewNextText = remember(validationResult, repeatType, intervalHours, weekdaysMask, selectedHour, selectedMinute) {
-        when (validationResult) {
-            is ReminderValidationResult.Valid -> {
-                val zdt = Instant.ofEpochMilli(validationResult.nextTriggerAtMs).atZone(zoneId)
-                val datePart = when (zdt.toLocalDate()) {
-                    todayDate -> "Today"
-                    todayDate.plusDays(1) -> "Tomorrow"
-                    else -> zdt.format(DateTimeFormatter.ofPattern("EEE, MMM d", Locale.getDefault()))
+        val initialState = remember(activeTarget) {
+            val existing = activeTarget.existingReminder
+            val suggested = activeTarget.suggestedSpec
+            when {
+                existing != null -> {
+                    val rType = ReminderRepeatType.fromWire(existing.repeatType)
+                    val targetZdt = Instant.ofEpochMilli(existing.nextTriggerAtMs).atZone(zoneId)
+                    val offsetDays = (targetZdt.toLocalDate().toEpochDay() - todayDate.toEpochDay())
+                        .toInt()
+                        .coerceIn(0, 3650)
+                    val h = if (rType == ReminderRepeatType.ONCE) targetZdt.hour else existing.triggerHour
+                    val m = if (rType == ReminderRepeatType.ONCE) targetZdt.minute else existing.triggerMinute
+                    Triple(rType, offsetDays, Triple(h, m, existing.intervalHours to existing.weekdaysMask))
                 }
-                val timePart = ReminderRuleCalculator.format12h(zdt.hour, zdt.minute)
-                "Next alert: $datePart \u00B7 $timePart"
+                suggested != null -> {
+                    Triple(
+                        suggested.repeatType,
+                        suggested.onceDayOffset.coerceIn(0, 3650),
+                        Triple(
+                            suggested.hour.coerceIn(0, 23),
+                            suggested.minute.coerceIn(0, 59),
+                            suggested.intervalHours.coerceIn(1, 72) to suggested.weekdaysMask
+                        )
+                    )
+                }
+                else -> {
+                    val plus1h = Instant.ofEpochMilli(nowMsSnapshot + 3_600_000L).atZone(zoneId)
+                    val offsetDays = (plus1h.toLocalDate().toEpochDay() - todayDate.toEpochDay()).toInt().coerceAtLeast(0)
+                    Triple(
+                        ReminderRepeatType.ONCE,
+                        offsetDays,
+                        Triple(plus1h.hour, plus1h.minute, 1 to ReminderRuleCalculator.dayBit(todayDate.dayOfWeek))
+                    )
+                }
             }
-            else -> null
         }
-    }
 
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-
-    fun openTimePicker() {
-        val is24h = DateFormat.is24HourFormat(context)
-        TimePickerDialog(
-            context,
-            { _, h, m ->
-                explicitOnceEpochMs = null
-                selectedHour = h
-                selectedMinute = m
-            },
-            selectedHour,
-            selectedMinute,
-            is24h
-        ).show()
-    }
-
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = cardWhite,
-        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
-        dragHandle = {
-            Box(
-                modifier = Modifier
-                    .padding(vertical = 12.dp)
-                    .size(width = 40.dp, height = 4.dp)
-                    .clip(RoundedCornerShape(2.dp))
-                    .background(Color(0xFFCBD5E1))
+        var repeatType by remember(activeTarget) { mutableStateOf(initialState.first) }
+        var onceDayOffset by remember(activeTarget) { mutableIntStateOf(initialState.second) }
+        var selectedHour by remember(activeTarget) { mutableIntStateOf(initialState.third.first) }
+        var selectedMinute by remember(activeTarget) { mutableIntStateOf(initialState.third.second) }
+        var intervalHours by remember(activeTarget) { mutableIntStateOf(initialState.third.third.first) }
+        var intervalHoursInput by remember(activeTarget) { mutableStateOf(initialState.third.third.first.toString()) }
+        var weekdaysMask by remember(activeTarget) {
+            mutableIntStateOf(
+                initialState.third.third.second.takeIf { it != 0 }
+                    ?: ReminderRuleCalculator.dayBit(todayDate.dayOfWeek)
             )
         }
-    ) {
-        val metrics = LithoqMetrics
-        Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
+        var explicitOnceEpochMs by remember(activeTarget) {
+            mutableStateOf(activeTarget.suggestedSpec?.explicitEpochMs)
+        }
+        var showDatePicker by remember { mutableStateOf(false) }
+
+        BackHandler(enabled = target != null) {
+            if (showDatePicker) {
+                showDatePicker = false
+            } else {
+                onDismiss()
+            }
+        }
+
+        val currentSpec = remember(
+            repeatType,
+            onceDayOffset,
+            selectedHour,
+            selectedMinute,
+            intervalHours,
+            weekdaysMask,
+            explicitOnceEpochMs,
+            activeTarget.expiresAtMs
+        ) {
+            ReminderScheduleSpec(
+                repeatType = repeatType,
+                onceDayOffset = onceDayOffset,
+                explicitEpochMs = if (repeatType == ReminderRepeatType.ONCE) explicitOnceEpochMs else null,
+                hour = selectedHour,
+                minute = selectedMinute,
+                intervalHours = intervalHours,
+                weekdaysMask = weekdaysMask,
+                expiresAtMs = activeTarget.expiresAtMs
+            )
+        }
+
+        val liveNowMs = System.currentTimeMillis()
+        val validationResult = remember(currentSpec, liveNowMs) {
+            ReminderRuleCalculator.computeInitialTriggerMs(currentSpec, liveNowMs, zoneId)
+        }
+
+        val currentNotifPrefs = remember(activeTarget.messageId) {
+            NotificationPreferencesManager.getPreferences(context)
+        }
+        val notificationsNeedAutoEnable = remember(currentNotifPrefs) {
+            !currentNotifPrefs.canDeliverReminder()
+        }
+        var canExactAlarm by remember(activeTarget.messageId) {
+            mutableStateOf(ReminderAlarmScheduler.canScheduleExactAlarms(context))
+        }
+        var canPostOsNotifications by remember(activeTarget.messageId) {
+            mutableStateOf(SovereignNotificationChannels.canPostReminderNotifications(context))
+        }
+        val lifecycleOwner = LocalLifecycleOwner.current
+        DisposableEffect(lifecycleOwner, context) {
+            val observer = LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_RESUME) {
+                    canExactAlarm = ReminderAlarmScheduler.canScheduleExactAlarms(context)
+                    canPostOsNotifications = SovereignNotificationChannels.canPostReminderNotifications(context)
+                }
+            }
+            lifecycleOwner.lifecycle.addObserver(observer)
+            onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        }
+
+        val previewNextText = remember(validationResult, repeatType, intervalHours, weekdaysMask, selectedHour, selectedMinute) {
+            when (validationResult) {
+                is ReminderValidationResult.Valid -> {
+                    val zdt = Instant.ofEpochMilli(validationResult.nextTriggerAtMs).atZone(zoneId)
+                    val datePart = when (zdt.toLocalDate()) {
+                        todayDate -> "Today"
+                        todayDate.plusDays(1) -> "Tomorrow"
+                        else -> zdt.format(DateTimeFormatter.ofPattern("EEE, MMM d", Locale.getDefault()))
+                    }
+                    val timePart = ReminderRuleCalculator.format12h(zdt.hour, zdt.minute)
+                    "Next alert: $datePart \u00B7 $timePart"
+                }
+                else -> null
+            }
+        }
+
+        fun openTimePicker() {
+            val is24h = DateFormat.is24HourFormat(context)
+            TimePickerDialog(
+                context,
+                { _, h, m ->
+                    explicitOnceEpochMs = null
+                    selectedHour = h
+                    selectedMinute = m
+                },
+                selectedHour,
+                selectedMinute,
+                is24h
+            ).show()
+        }
+
+        Surface(
+            modifier = Modifier.fillMaxSize(),
+            color = cardWhite
+        ) {
+            val metrics = LithoqMetrics
             Column(
                 modifier = Modifier
-                    .responsiveMaxWidth(metrics.maxSheetWidth)
+                    .fillMaxSize()
                     .navigationBarsPadding()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = metrics.modalPaddingH)
-                    .padding(bottom = 24.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
+                    .imePadding()
             ) {
-                // Header
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(40.dp)
-                            .clip(CircleShape)
-                            .background(Color(0xFFE6F4F8)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Alarm,
-                            contentDescription = null,
-                            tint = primaryTeal,
-                            modifier = Modifier.size(21.dp)
-                        )
-                    }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = if (target.existingReminder != null) "Edit Reminder" else "Set Reminder",
-                            fontSize = 17.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = textPrimary
-                        )
-                        if (!target.suggestedLabel.isNullOrBlank()) {
-                            Text(
-                                text = target.suggestedLabel,
-                                fontSize = 12.sp,
-                                color = primaryTeal,
-                                fontWeight = FontWeight.Medium
+                TopAppBar(
+                    title = {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0xFFE6F4F8)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Alarm,
+                                    contentDescription = null,
+                                    tint = primaryTeal,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                            Column {
+                                Text(
+                                    text = if (activeTarget.existingReminder != null) "Edit Reminder" else "Set Reminder",
+                                    fontSize = 17.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (!activeTarget.suggestedLabel.isNullOrBlank()) {
+                                    Text(
+                                        text = activeTarget.suggestedLabel,
+                                        fontSize = 12.sp,
+                                        color = primaryTeal,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    },
+                    navigationIcon = {
+                        IconButton(onClick = onDismiss) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = "Back",
+                                tint = textPrimary
                             )
                         }
-                    }
-                }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = cardWhite)
+                )
+
+                HorizontalDivider(thickness = 0.6.dp, color = Color(0xFFE2E8F0))
+
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    contentAlignment = Alignment.TopCenter
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .responsiveMaxWidth(metrics.maxFormWidth)
+                            .fillMaxHeight()
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = metrics.screenPaddingH, vertical = 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
 
                 // Quoted Message Card
                 Surface(
@@ -317,12 +356,12 @@ fun SetReminderBottomSheet(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 Text(
-                                    text = target.senderLabel.ifBlank { "Chat" },
+                                    text = activeTarget.senderLabel.ifBlank { "Chat" },
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = primaryTeal
                                 )
-                                if (target.isConfidential) {
+                                if (activeTarget.isConfidential) {
                                     Icon(
                                         imageVector = Icons.Default.Lock,
                                         contentDescription = "Confidential",
@@ -333,7 +372,7 @@ fun SetReminderBottomSheet(
                             }
                             Spacer(modifier = Modifier.height(3.dp))
                             Text(
-                                text = target.messageSnippet.ifBlank { "Message" },
+                                text = activeTarget.messageSnippet.ifBlank { "Message" },
                                 fontSize = 13.sp,
                                 color = textPrimary,
                                 maxLines = 2,
@@ -803,56 +842,68 @@ fun SetReminderBottomSheet(
                     }
                 }
 
-                // Primary Save + optional Delete when editing
-                val isValid = validationResult is ReminderValidationResult.Valid &&
-                    (repeatType != ReminderRepeatType.HOURLY || (intervalHoursInput.toIntOrNull() in 1..72))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    if (target.existingReminder != null && onDeleteReminder != null) {
-                        OutlinedButton(
-                            onClick = { onDeleteReminder(target) },
-                            modifier = Modifier
-                                .weight(0.75f)
-                                .heightIn(min = 48.dp),
-                            shape = RoundedCornerShape(14.dp),
-                            border = BorderStroke(1.dp, Color(0xFFFECACA)),
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFDC2626))
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.DeleteOutline,
-                                contentDescription = "Remove",
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("Remove", fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp)
-                        }
-                    }
+                }
+            }
 
-                    Button(
-                        onClick = { onSaveReminder(target, currentSpec) },
-                        enabled = isValid,
+        // Pinned Footer Action Bar
+        val isValid = validationResult is ReminderValidationResult.Valid &&
+            (repeatType != ReminderRepeatType.HOURLY || (intervalHoursInput.toIntOrNull() in 1..72))
+        HorizontalDivider(thickness = 0.6.dp, color = Color(0xFFE2E8F0))
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(cardWhite),
+            contentAlignment = Alignment.Center
+        ) {
+            Row(
+                modifier = Modifier
+                    .responsiveMaxWidth(metrics.maxFormWidth)
+                    .padding(horizontal = metrics.screenPaddingH, vertical = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (activeTarget.existingReminder != null && onDeleteReminder != null) {
+                    OutlinedButton(
+                        onClick = { onDeleteReminder(activeTarget) },
                         modifier = Modifier
-                            .weight(1.3f)
+                            .weight(0.75f)
                             .heightIn(min = 48.dp),
                         shape = RoundedCornerShape(14.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = primaryTeal,
-                            disabledContainerColor = Color(0xFFCBD5E1)
-                        )
+                        border = BorderStroke(1.dp, Color(0xFFFECACA)),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFDC2626))
                     ) {
-                        Text(
-                            text = if (target.existingReminder != null) "Update Reminder" else "Save Reminder",
-                            color = Color.White,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 14.5.sp
+                        Icon(
+                            imageVector = Icons.Default.DeleteOutline,
+                            contentDescription = "Remove",
+                            modifier = Modifier.size(18.dp)
                         )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Remove", fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp)
                     }
+                }
+
+                Button(
+                    onClick = { onSaveReminder(activeTarget, currentSpec) },
+                    enabled = isValid,
+                    modifier = Modifier
+                        .weight(1.3f)
+                        .heightIn(min = 48.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = primaryTeal,
+                        disabledContainerColor = Color(0xFFCBD5E1)
+                    )
+                ) {
+                    Text(
+                        text = if (activeTarget.existingReminder != null) "Update Reminder" else "Save Reminder",
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.5.sp
+                    )
                 }
             }
         }
-    }
+            }
+        }
 
     if (showDatePicker) {
         val currentTargetEpochMs = remember(onceDayOffset) {
@@ -867,8 +918,8 @@ fun SetReminderBottomSheet(
                 override fun isSelectableDate(utcTimeMillis: Long): Boolean {
                     val picked = Instant.ofEpochMilli(utcTimeMillis).atZone(ZoneId.of("UTC")).toLocalDate()
                     if (picked.isBefore(todayDate)) return false
-                    if (target.expiresAtMs > 0L) {
-                        val expiryDate = Instant.ofEpochMilli(target.expiresAtMs).atZone(zoneId).toLocalDate()
+                    if (activeTarget.expiresAtMs > 0L) {
+                        val expiryDate = Instant.ofEpochMilli(activeTarget.expiresAtMs).atZone(zoneId).toLocalDate()
                         if (picked.isAfter(expiryDate)) return false
                     }
                     return true
@@ -901,6 +952,7 @@ fun SetReminderBottomSheet(
             DatePicker(state = datePickerState)
         }
     }
+}
 }
 
 @Composable

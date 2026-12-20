@@ -1,7 +1,9 @@
 package app.platform.client.core.network.interceptor
 
 import android.content.Context
+import app.platform.client.core.database.security.UnifiedDatabaseKeyManager
 import app.platform.client.core.security.sim.SimBindingManager
+import app.platform.client.core.session.SessionManager
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
@@ -76,6 +78,13 @@ class SimSwapGuardInterceptor(
             }
             if (SimBindingManager.isAwaitingSimReadiness(context)) {
                 throw IOException("SIM_BOOT_SETTLING: Waiting for registered SIM verification after reboot before allowing network traffic.")
+            }
+            val isLocalSoftLock = SessionManager.isAppLockLocked() ||
+                UnifiedDatabaseKeyManager.authenticationRequired.value
+            val isPreSealedScheduledRelay = SessionManager.isPreSealedDispatchActive() &&
+                (path == "/api/v1/onion/forward" || path == "/api/v1/messages/deposit")
+            if (isLocalSoftLock && !isPreSealedScheduledRelay) {
+                throw IOException("SOFT_LOCK_GATE: Chat reads and writes are blocked until App Lock or StrongBox custody is unlocked.")
             }
         }
 

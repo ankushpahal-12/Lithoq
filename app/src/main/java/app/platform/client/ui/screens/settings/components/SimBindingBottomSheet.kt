@@ -217,10 +217,19 @@ fun SimBindingBottomSheet(
             )
         }
 
+        SovereignPinConfirmationField(
+            pin = uiState.simBindingPinInput,
+            isPinVisible = uiState.isSimBindingPinVisible,
+            enabled = !isBusy,
+            placeholder = "Enter Sovereign PIN to verify or rebind SIM",
+            onPinChange = { viewModel.onSimBindingPinChanged(it) },
+            onToggleVisibility = { viewModel.toggleSimBindingPinVisibility() }
+        )
+
         // Verify / Bind Current SIM Action
         Button(
             onClick = { viewModel.verifyOrBindCurrentSim(context) },
-            enabled = !isBusy,
+            enabled = !isBusy && uiState.simBindingPinInput.length >= 6,
             modifier = Modifier.fillMaxWidth().heightIn(min = LithoqMetrics.buttonMinHeight),
             shape = RoundedCornerShape(12.dp),
             colors = ButtonDefaults.buttonColors(containerColor = primaryTeal)

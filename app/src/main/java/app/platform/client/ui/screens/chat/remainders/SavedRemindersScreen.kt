@@ -121,6 +121,7 @@ fun SavedRemindersScreen(
             }
         }
 
+        Box(modifier = Modifier.fillMaxSize()) {
         Surface(
             color = Color.White,
             modifier = Modifier.fillMaxSize()
@@ -376,6 +377,7 @@ fun SavedRemindersScreen(
             textPrimary = textPrimary,
             textSecondary = textSecondary
         )
+        }
     }
 }
 

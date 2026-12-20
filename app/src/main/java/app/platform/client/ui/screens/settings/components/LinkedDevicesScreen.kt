@@ -47,6 +47,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import app.platform.client.core.network.api.ActiveSessionResponse
+import app.platform.client.ui.screens.settings.components.SovereignPinConfirmationField
 import app.platform.client.ui.theme.LithoqMetrics
 import app.platform.client.ui.theme.LithoqMotion
 import app.platform.client.ui.theme.responsiveMaxWidth
@@ -585,6 +586,15 @@ fun LinkedDevicesScreen(
                             )
                         }
                     }
+
+                    SovereignPinConfirmationField(
+                        pin = uiState.companionPinInput,
+                        isPinVisible = uiState.isCompanionPinVisible,
+                        enabled = !uiState.isSubmittingAction,
+                        placeholder = "Enter Sovereign PIN to pair device",
+                        onPinChange = { viewModel.onCompanionPinChanged(it) },
+                        onToggleVisibility = { viewModel.toggleCompanionPinVisibility() }
+                    )
                 }
                 uiState.companionLinkError?.let { errText ->
                     Text(
@@ -596,7 +606,9 @@ fun LinkedDevicesScreen(
                 }
                 Button(
                     onClick = { viewModel.approveCompanionLink(context) },
-                    enabled = uiState.parsedCompanionPreview != null && !uiState.isSubmittingAction,
+                    enabled = uiState.parsedCompanionPreview != null &&
+                        uiState.companionPinInput.length >= 6 &&
+                        !uiState.isSubmittingAction,
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = LithoqMetrics.smallButtonMinHeight),

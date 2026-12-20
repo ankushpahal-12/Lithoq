@@ -27,6 +27,9 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.platform.client.core.database.polls.PollWireCodec
+import app.platform.client.core.text.LithoqRichTextCodec
+import app.platform.client.core.text.LithoqStyleFlag
 import app.platform.client.ui.theme.LithoqMetrics
 import app.platform.client.ui.theme.responsiveMaxWidth
 import java.net.URI
@@ -106,7 +109,9 @@ object SovereignLinkInspector {
         if (text.isBlank()) return emptyList()
         if (text.startsWith("[MEDIA:", ignoreCase = true) ||
             text.startsWith("[VIEW_ONCE_BURNED:", ignoreCase = true) ||
-            text.startsWith("[MEDIA_VIEW_ONCE_BURNED:", ignoreCase = true)
+            text.startsWith("[MEDIA_VIEW_ONCE_BURNED:", ignoreCase = true) ||
+            PollWireCodec.isPollMessage(text) ||
+            PollWireCodec.isPollControlPacket(text)
         ) {
             return emptyList()
         }
@@ -409,17 +414,21 @@ fun buildBubbleRichText(
     isActiveMatch: Boolean = false,
     linkColor: Color = Color(0xFF1E758C)
 ): BubbleRichTextResult {
-    val links = SovereignLinkInspector.extractUrlsFromText(fullText)
-    if (links.isEmpty() && searchQuery.isBlank()) {
-        return BubbleRichTextResult(AnnotatedString(fullText), emptyList())
+    val decoded = LithoqRichTextCodec.decode(fullText)
+    val plainBody = decoded.body
+    val richSpans = decoded.spans
+
+    val links = SovereignLinkInspector.extractUrlsFromText(plainBody)
+    if (links.isEmpty() && searchQuery.isBlank() && richSpans.isEmpty()) {
+        return BubbleRichTextResult(AnnotatedString(plainBody), emptyList())
     }
 
     val searchRanges = mutableListOf<IntRange>()
     if (searchQuery.isNotBlank()) {
-        val lowerText = fullText.lowercase(Locale.US)
+        val lowerText = plainBody.lowercase(Locale.US)
         val lowerQuery = searchQuery.lowercase(Locale.US)
         var startIdx = 0
-        while (startIdx < fullText.length) {
+        while (startIdx < plainBody.length) {
             val hit = lowerText.indexOf(lowerQuery, startIdx)
             if (hit < 0) break
             searchRanges.add(hit until (hit + searchQuery.length))
@@ -428,12 +437,16 @@ fun buildBubbleRichText(
     }
 
     val annotated = buildAnnotatedString {
-        append(fullText)
+        append(plainBody)
+        applyLithoqRichSpans(richSpans, plainBody.length)
         for (span in links) {
+            val hasBoldOnLink = richSpans.any {
+                it.start < span.end && it.end > span.start && (it.flags and LithoqStyleFlag.BOLD) != 0
+            }
             addStyle(
                 style = SpanStyle(
                     color = linkColor,
-                    fontWeight = FontWeight.Medium,
+                    fontWeight = if (hasBoldOnLink) null else FontWeight.Medium,
                     textDecoration = TextDecoration.Underline
                 ),
                 start = span.start,
@@ -449,7 +462,7 @@ fun buildBubbleRichText(
                     fontWeight = FontWeight.Bold
                 ),
                 start = range.first,
-                end = (range.last + 1).coerceAtMost(fullText.length)
+                end = (range.last + 1).coerceAtMost(plainBody.length)
             )
         }
     }

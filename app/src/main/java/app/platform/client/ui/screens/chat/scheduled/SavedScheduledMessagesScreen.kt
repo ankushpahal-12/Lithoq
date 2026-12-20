@@ -21,6 +21,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.automirrored.filled.ScheduleSend
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
@@ -28,7 +29,6 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PauseCircleOutline
 import androidx.compose.material.icons.filled.PlayCircleOutline
-import androidx.compose.material.icons.filled.ScheduleSend
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material3.*
@@ -174,6 +174,7 @@ fun SavedScheduledMessagesScreen(
             }
         }
 
+        Box(modifier = Modifier.fillMaxSize()) {
         Surface(
             modifier = Modifier.fillMaxSize(),
             color = Color.White
@@ -374,7 +375,7 @@ fun SavedScheduledMessagesScreen(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.ScheduleSend,
+                                        imageVector = Icons.AutoMirrored.Filled.ScheduleSend,
                                         contentDescription = null,
                                         tint = primaryTeal,
                                         modifier = Modifier.size(30.dp)
@@ -656,6 +657,7 @@ fun SavedScheduledMessagesScreen(
                     }
                 }
             }
+        }
         }
     }
 }

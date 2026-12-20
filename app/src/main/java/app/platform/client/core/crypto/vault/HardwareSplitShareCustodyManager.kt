@@ -7,6 +7,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.security.keystore.StrongBoxUnavailableException
 import app.platform.client.core.security.storage.FailClosedEncryptedPrefs
+import app.platform.client.core.crypto.mnemonic.Bip39Mnemonic
 import app.platform.client.core.crypto.pin.Argon2idPinHasher
 import app.platform.client.core.crypto.pqc.MlKemEngine
 import app.platform.client.core.crypto.ratchet.PqTreeKemEngine
@@ -43,6 +44,8 @@ object HardwareSplitShareCustodyManager {
     private const val ENCLAVE_SHARE_FILE = ".lithoq_custody_share1.enc"
     private const val PQ_ENCLAVE_KEY_ALIAS = "lithoq_custody_pq_backup_v3"
     private const val PQ_ENCLAVE_PRIV_FILE = ".lithoq_custody_pq_priv_v3.enc"
+    private const val RECOVERY_ENTROPY_KEY_ALIAS = "lithoq_custody_recovery_entropy_v1"
+    private const val RECOVERY_ENTROPY_FILE = ".lithoq_recovery_entropy_v1.enc"
     private const val PREFS_FILE = "lithoq_custody_split_shares"
     private const val KEY_SHARE_B_B64 = "custody_share_b_b64"
     private const val KEY_WRAPPED_CHAT_KEY_B64 = "wrapped_chat_key_b64"
@@ -51,6 +54,7 @@ object HardwareSplitShareCustodyManager {
     private const val KEY_PQ_PUB_B64 = "pq_backup_pub_b64"
     private const val KEY_PQ_KEM_CIPHERTEXT_B64 = "pq_kem_ciphertext_b64"
     private const val KEY_PQ_ARMED_ACCOUNT_ID = "pq_armed_account_id"
+    private const val KEY_RECOVERY_ENTROPY_ACCOUNT_ID = "recovery_entropy_account_id"
     private const val KEY_COMMITTED_VERSION_ACCOUNT_ID = "committed_version_account_id"
     private const val KEY_LAST_COMMITTED_BACKUP_VERSION = "last_committed_backup_version"
 
@@ -491,6 +495,82 @@ object HardwareSplitShareCustodyManager {
         }
     }
 
+    @Synchronized
+    fun sealRecoveryEntropyFromMnemonic(
+        context: Context,
+        accountId: String,
+        mnemonicWords: List<String>
+    ): Boolean {
+        val cleanAccount = accountId.trim().uppercase().takeIf { it.isNotBlank() } ?: return false
+        var entropy: ByteArray? = null
+        return try {
+            entropy = Bip39Mnemonic.mnemonicToEntropy(mnemonicWords)
+            sealWithEnclaveAlias(
+                context = context,
+                alias = RECOVERY_ENTROPY_KEY_ALIAS,
+                fileName = RECOVERY_ENTROPY_FILE,
+                plaintext = entropy,
+                aad = recoveryEntropyAad(cleanAccount)
+            )
+            getPrefs(context).edit()
+                .putString(KEY_RECOVERY_ENTROPY_ACCOUNT_ID, cleanAccount)
+                .apply()
+            true
+        } catch (_: Throwable) {
+            false
+        } finally {
+            entropy?.let { SecureZeroizer.wipe(it) }
+        }
+    }
+
+    fun isRecoveryEntropySealedLocally(context: Context, accountId: String?): Boolean {
+        val cleanAccount = accountId?.trim()?.uppercase()?.takeIf { it.isNotBlank() } ?: return false
+        val prefs = getPrefs(context)
+        val recordedAccount = prefs.getString(KEY_RECOVERY_ENTROPY_ACCOUNT_ID, null)
+        if (recordedAccount == null || !recordedAccount.equals(cleanAccount, ignoreCase = true)) {
+            return false
+        }
+        val fileExists = File(context.filesDir, RECOVERY_ENTROPY_FILE).exists()
+        if (!fileExists) return false
+        return try {
+            val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            ks.containsAlias(RECOVERY_ENTROPY_KEY_ALIAS)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    @Synchronized
+    fun unsealRecoveryMnemonicWords(context: Context, accountId: String): List<String>? {
+        val cleanAccount = accountId.trim().uppercase().takeIf { it.isNotBlank() } ?: return null
+        val prefs = getPrefs(context)
+        val recordedAccount = prefs.getString(KEY_RECOVERY_ENTROPY_ACCOUNT_ID, null)
+        if (recordedAccount == null || !recordedAccount.equals(cleanAccount, ignoreCase = true)) {
+            return null
+        }
+        val entropy = unsealWithEnclaveAlias(
+            context = context,
+            alias = RECOVERY_ENTROPY_KEY_ALIAS,
+            fileName = RECOVERY_ENTROPY_FILE,
+            aad = recoveryEntropyAad(cleanAccount)
+        ) ?: return null
+        return try {
+            if (entropy.size != 32) null else Bip39Mnemonic.entropyToMnemonic(entropy)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            SecureZeroizer.wipe(entropy)
+        }
+    }
+
+    @Synchronized
+    fun clearRecoveryEntropy(context: Context) {
+        purgeEnclaveFileAndKey(context, RECOVERY_ENTROPY_KEY_ALIAS, RECOVERY_ENTROPY_FILE)
+        try {
+            getPrefs(context).edit().remove(KEY_RECOVERY_ENTROPY_ACCOUNT_ID).apply()
+        } catch (_: Exception) {}
+    }
+
     /**
      * Irreversibly shreds StrongBox/TEE enclave split-share key material, PQ backup identity, and Share B.
      * Invoked automatically on Duress PIN or account shred.
@@ -499,6 +579,7 @@ object HardwareSplitShareCustodyManager {
     fun purgeCustodyShares(context: Context) {
         purgeEnclaveFileAndKey(context, CUSTODY_ENCLAVE_KEY_ALIAS, ENCLAVE_SHARE_FILE)
         purgeEnclaveFileAndKey(context, PQ_ENCLAVE_KEY_ALIAS, PQ_ENCLAVE_PRIV_FILE)
+        purgeEnclaveFileAndKey(context, RECOVERY_ENTROPY_KEY_ALIAS, RECOVERY_ENTROPY_FILE)
         try {
             getPrefs(context).edit().clear().apply()
         } catch (_: Exception) {}
@@ -524,11 +605,15 @@ object HardwareSplitShareCustodyManager {
         } catch (_: Exception) {}
     }
 
+    private fun recoveryEntropyAad(cleanAccount: String): ByteArray =
+        "LITHOQ_RECOVERY_ENTROPY_V1:$cleanAccount".toByteArray(Charsets.UTF_8)
+
     private fun sealWithEnclaveAlias(
         context: Context,
         alias: String,
         fileName: String,
-        plaintext: ByteArray
+        plaintext: ByteArray,
+        aad: ByteArray? = null
     ) {
         ensureEnclaveMasterKey(alias)
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
@@ -538,6 +623,9 @@ object HardwareSplitShareCustodyManager {
         cipher.init(Cipher.ENCRYPT_MODE, masterKey)
         val iv = cipher.iv
         require(iv != null && iv.size == GCM_IV_LEN) { "KeyStore failed to generate GCM IV" }
+        if (aad != null && aad.isNotEmpty()) {
+            cipher.updateAAD(aad)
+        }
         val cipherText = cipher.doFinal(plaintext)
 
         val payload = ByteBuffer.allocate(iv.size + cipherText.size)
@@ -557,7 +645,8 @@ object HardwareSplitShareCustodyManager {
     private fun unsealWithEnclaveAlias(
         context: Context,
         alias: String,
-        fileName: String
+        fileName: String,
+        aad: ByteArray? = null
     ): ByteArray? {
         return try {
             val target = File(context.filesDir, fileName)
@@ -577,6 +666,9 @@ object HardwareSplitShareCustodyManager {
 
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, masterKey, GCMParameterSpec(GCM_TAG_BITS, iv))
+            if (aad != null && aad.isNotEmpty()) {
+                cipher.updateAAD(aad)
+            }
             cipher.doFinal(ct)
         } catch (_: Exception) {
             null

@@ -5,6 +5,7 @@ import android.os.Build
 import app.platform.client.core.crypto.mnemonic.Bip39EnglishWordList
 import app.platform.client.core.crypto.mnemonic.Bip39Mnemonic
 import app.platform.client.core.crypto.mnemonic.SovereignKeyDeriver
+import app.platform.client.core.crypto.attestation.StrongBoxAttestor
 import app.platform.client.core.crypto.pow.HashcashSolver
 import app.platform.client.core.crypto.pqc.Curve25519Engine
 import app.platform.client.core.crypto.pqc.MlDsaEngine
@@ -22,20 +23,29 @@ import app.platform.client.core.database.dao.IdentityKeyRecord
 import app.platform.client.core.database.dao.PrekeyDao
 import app.platform.client.core.database.dao.PrekeyRecord
 import app.platform.client.core.database.engine.LithoqDatabase
+import app.platform.client.core.database.security.HardwareBiometricUnlocker
+import app.platform.client.core.network.NetworkEnvironmentConfig
 import app.platform.client.core.network.NetworkModule
 import app.platform.client.core.network.api.*
+import app.platform.client.core.network.dpop.DPoPProofSigner
 import app.platform.client.core.network.model.NetworkResult
 import app.platform.client.core.network.model.extractHttpErrorMessage
 import app.platform.client.core.network.model.extractTokenFromUrlOrRaw
 import app.platform.client.core.notifications.PushNotificationCoordinator
 import app.platform.client.core.security.antiforensic.SecureZeroizer
 import app.platform.client.core.security.privacy.SenderFileAliasStore
+import app.platform.client.core.security.sim.LiveSimSnapshot
 import app.platform.client.core.security.sim.SimBindingManager
 import app.platform.client.core.security.suicide.DuressSecurityManager
 import app.platform.client.core.security.suicide.SuicideWiper
+import app.platform.client.core.session.HardRevokeCause
+import app.platform.client.core.session.QuickAuthKeyManager
+import app.platform.client.core.session.SavedAccountSummary
 import app.platform.client.core.session.SessionManager
 import app.platform.client.ui.screens.chat.components.ChatFileHelper
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Base64
 
@@ -43,6 +53,21 @@ data class OtpRecoveryVerifyOutcome(
     val session: AuthSessionResponse,
     val hasBackupVault: Boolean
 )
+
+data class PreparedQuickAuthChallenge(
+    val accountId: String,
+    val username: String,
+    val deviceId: String,
+    val dpopJkt: String,
+    val challengeId: String,
+    val challengeNonce: String,
+    val transcript: String,
+    val simSnapshot: LiveSimSnapshot
+)
+
+class SimPermissionRequiredForQuickAuthException(message: String) : SecurityException(message)
+
+class QuickReauthRevokedException(message: String) : SecurityException(message)
 
 /**
  * Sovereign Account & Local Identity Repository.
@@ -66,6 +91,9 @@ class AccountRepository(
                     return
                 }
                 val tables = listOf(
+                    "poll_votes",
+                    "poll_options",
+                    "polls",
                     "scheduled_messages",
                     "message_reminders",
                     "messages",
@@ -142,20 +170,30 @@ class AccountRepository(
         } catch (_: Throwable) {}
     }
 
-    suspend fun logout(context: Context) = withContext(Dispatchers.IO) {
+    suspend fun logout(
+        context: Context,
+        preserveSavedAccount: Boolean = true
+    ) = withContext(Dispatchers.IO) {
         try {
             PushNotificationCoordinator.onLogout(context)
         } catch (_: Throwable) {}
 
         val sessionManager = SessionManager.getInstance(context)
         val activeAccountId = sessionManager.getAccountId()
+        val activeUsername = sessionManager.getUsername()
+        val isDemo = sessionManager.isDemoSession()
         val refreshToken = sessionManager.getRefreshToken()
 
         // 1. Server-Side Revocation: Invalidate refresh token and add session ID to Redis denylist
         if (!refreshToken.isNullOrBlank()) {
             try {
                 NetworkModule.execute(context) { api ->
-                    api.logout(request = RefreshTokenRequest(refreshToken = refreshToken))
+                    api.logout(
+                        request = RefreshTokenRequest(
+                            refreshToken = refreshToken,
+                            revokeQuickReauth = !preserveSavedAccount
+                        )
+                    )
                 }
             } catch (_: Throwable) {
                 // Fail-safe: Network failure should never prevent local cryptographic wipe
@@ -165,6 +203,270 @@ class AccountRepository(
         // 2. Local Cryptographic Purge: Wipe session credentials, SIM cache, prekeys, watermarks, aliases, and SQLCipher tables
         SimBindingManager.clearSessionState(context, activeAccountId)
         clearLocalIdentityAndMediaState(context, wipePrekeys = true)
+        sessionManager.clearSessionDueToExpiration(
+            reason = "You have been signed out of Lithoq.",
+            isSimViolation = false,
+            cause = HardRevokeCause.USER_LOGOUT,
+            titleOverride = "Signed Out",
+            showNoticeDialog = false
+        )
+
+        if (preserveSavedAccount && !isDemo && !activeAccountId.isNullOrBlank() && !activeUsername.isNullOrBlank()) {
+            val hasQuickKey = QuickAuthKeyManager.isEnrolledForAccount(
+                context = context,
+                accountId = activeAccountId,
+                deviceId = sessionManager.getDeviceId()
+            )
+            sessionManager.saveSavedAccountSummary(
+                accountId = activeAccountId,
+                username = activeUsername,
+                quickReauthEnrolled = hasQuickKey
+            )
+        } else {
+            sessionManager.clearSavedAccountSummary()
+            QuickAuthKeyManager.clearAll(context)
+        }
+    }
+
+    suspend fun forgetSavedAccount(context: Context) = withContext(Dispatchers.IO) {
+        SessionManager.getInstance(context).clearSavedAccountSummary()
+        QuickAuthKeyManager.clearAll(context)
+    }
+
+    /**
+     * Best-effort provisioning & server binding of a hardware-biometric-gated ML-DSA-44
+     * quick re-authentication key after any verified interactive login, signup, or recovery.
+     * Never stores PINs, passwords, or bearer tokens, and never blocks login on ineligible devices.
+     */
+    suspend fun enrollQuickReauthIfEligible(
+        context: Context,
+        rotateIfAlreadyEnrolled: Boolean = false,
+        syncWithServer: Boolean = true,
+        isDuressSession: Boolean = false
+    ): Boolean = withContext(Dispatchers.IO) {
+        val sessionManager = SessionManager.getInstance(context)
+        if (isDuressSession) {
+            sessionManager.clearSavedAccountSummary()
+            QuickAuthKeyManager.clearAll(context)
+            return@withContext false
+        }
+        if (!sessionManager.isLoggedIn() || sessionManager.isDemoSession()) {
+            return@withContext false
+        }
+        val accountId = sessionManager.getAccountId()?.trim()?.takeIf { it.isNotBlank() } ?: return@withContext false
+        val username = sessionManager.getUsername()?.trim()?.takeIf { it.isNotBlank() } ?: return@withContext false
+        val deviceId = sessionManager.getDeviceId()
+
+        val wasAlreadyEnrolled = !rotateIfAlreadyEnrolled &&
+            QuickAuthKeyManager.isEnrolledForAccount(
+                context = context,
+                accountId = accountId,
+                deviceId = deviceId
+            )
+
+        val pubB64 = if (wasAlreadyEnrolled) {
+            QuickAuthKeyManager.getEnrolledPublicKeyBase64(context, accountId, deviceId)
+                ?: QuickAuthKeyManager.generateAndSealKeyPair(
+                    context = context,
+                    accountId = accountId,
+                    deviceId = deviceId
+                )
+        } else {
+            QuickAuthKeyManager.generateAndSealKeyPair(
+                context = context,
+                accountId = accountId,
+                deviceId = deviceId
+            )
+        }
+        if (pubB64.isNullOrBlank()) {
+            QuickAuthKeyManager.clearAll(context)
+            sessionManager.saveSavedAccountSummary(accountId, username, quickReauthEnrolled = false)
+            return@withContext false
+        }
+
+        if (!syncWithServer) {
+            sessionManager.saveSavedAccountSummary(accountId, username, quickReauthEnrolled = true)
+            return@withContext true
+        }
+
+        val enrollRes = NetworkModule.execute(context) { api ->
+            api.enrollQuickReauth(QuickReauthEnrollRequest(pqcPublicKeyBase64 = pubB64))
+        }
+        val enrolled = when (enrollRes) {
+            is NetworkResult.Success -> true
+            is NetworkResult.Failure.HttpError -> {
+                if (!wasAlreadyEnrolled || enrollRes.code in setOf(400, 401, 403)) {
+                    QuickAuthKeyManager.clearAll(context)
+                    false
+                } else {
+                    true
+                }
+            }
+            is NetworkResult.Failure.SecurityViolation,
+            is NetworkResult.Failure.SessionExpired -> {
+                QuickAuthKeyManager.clearAll(context)
+                false
+            }
+            is NetworkResult.Failure.NoConnection,
+            is NetworkResult.Failure.NetworkError,
+            is NetworkResult.Failure.RateLimited -> {
+                if (!wasAlreadyEnrolled) {
+                    QuickAuthKeyManager.clearAll(context)
+                    false
+                } else {
+                    true
+                }
+            }
+        }
+        sessionManager.saveSavedAccountSummary(accountId, username, quickReauthEnrolled = enrolled)
+        enrolled
+    }
+
+    suspend fun prepareQuickBiometricChallenge(
+        context: Context,
+        savedAccount: SavedAccountSummary
+    ): Result<PreparedQuickAuthChallenge> = withContext(Dispatchers.IO) {
+        try {
+            if (!NetworkModule.isOnline(context)) {
+                return@withContext Result.failure(
+                    IllegalStateException("No internet connection. Connect to the internet to sign back in.")
+                )
+            }
+            SimBindingManager.invalidateCache()
+            val simSnapshot = SimBindingManager.getSnapshot(context, forceRefresh = true)
+            if (!simSnapshot.permissionGranted) {
+                return@withContext Result.failure(
+                    SimPermissionRequiredForQuickAuthException(
+                        "Phone state permission is required to verify your registered SIM card."
+                    )
+                )
+            }
+            if (!simSnapshot.simPresent || simSnapshot.simState == "ABSENT") {
+                return@withContext Result.failure(
+                    SecurityException("Insert your registered SIM card into this phone to continue.")
+                )
+            }
+            val sessionManager = SessionManager.getInstance(context)
+            val deviceId = sessionManager.getDeviceId()
+            if (!QuickAuthKeyManager.isEnrolledForAccount(context, savedAccount.accountId, deviceId)) {
+                sessionManager.saveSavedAccountSummary(
+                    accountId = savedAccount.accountId,
+                    username = savedAccount.username,
+                    quickReauthEnrolled = false
+                )
+                return@withContext Result.failure(
+                    QuickReauthRevokedException(
+                        "Hardware quick sign-in key is no longer available on this phone. Sign in once with your full credentials."
+                    )
+                )
+            }
+            val dpopJkt = runCatching { DPoPProofSigner.getJwkThumbprint() }.getOrNull().orEmpty()
+            val service = getService(context)
+            val challengeRes = service.requestSovereignChallenge(
+                request = SovereignChallengeRequest(identifier = savedAccount.accountId)
+            )
+            if (!challengeRes.isSuccessful || challengeRes.body() == null) {
+                return@withContext Result.failure(
+                    extractRepositoryErrorException(challengeRes, "Unable to request quick sign-in challenge")
+                )
+            }
+            val challenge = challengeRes.body()!!
+            val transcript = QuickAuthKeyManager.buildQuickReauthTranscript(
+                accountId = savedAccount.accountId,
+                deviceId = deviceId,
+                dpopJkt = dpopJkt,
+                challengeNonce = challenge.challengeNonce
+            )
+            Result.success(
+                PreparedQuickAuthChallenge(
+                    accountId = savedAccount.accountId,
+                    username = savedAccount.username,
+                    deviceId = deviceId,
+                    dpopJkt = dpopJkt,
+                    challengeId = challenge.challengeId,
+                    challengeNonce = challenge.challengeNonce,
+                    transcript = transcript,
+                    simSnapshot = simSnapshot
+                )
+            )
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun completeQuickBiometricLogin(
+        context: Context,
+        prepared: PreparedQuickAuthChallenge,
+        pqcSignatureBase64: String
+    ): Result<AuthSessionResponse> = withContext(Dispatchers.IO) {
+        try {
+            val service = getService(context)
+            val sessionManager = SessionManager.getInstance(context)
+            val hexNonceBytes = StrongBoxAttestor.decodeHexNonceOrNull(prepared.challengeNonce)
+            if (!NetworkEnvironmentConfig.isDebugBuild && hexNonceBytes == null) {
+                return@withContext Result.failure(
+                    SecurityException("Malformed ephemeral quick sign-in challengeNonce received from server.")
+                )
+            }
+            val attestationBundle = StrongBoxAttestor.collectPostSignupAttestation(
+                context = context,
+                bindingMaterial = prepared.deviceId,
+                fallbackIntegrityMaterial = "quick-login:${prepared.accountId}:${prepared.deviceId}",
+                serverNonce = prepared.challengeNonce,
+                explicitChallengeBytes = hexNonceBytes ?: prepared.challengeNonce.trim().toByteArray(Charsets.UTF_8)
+            )
+            val loginRes = service.quickLogin(
+                QuickLoginRequest(
+                    identifier = prepared.accountId,
+                    challengeId = prepared.challengeId,
+                    pqcSignature = pqcSignatureBase64,
+                    challengeNonce = prepared.challengeNonce,
+                    hardwareAttestationStatement = attestationBundle.attestationStatementCsv,
+                    attestationCertificateChain = attestationBundle.certificateChainBase64.takeIf { it.isNotEmpty() },
+                    playIntegrityToken = attestationBundle.playIntegrityToken,
+                    simBinding = prepared.simSnapshot.toApiPayload()
+                )
+            )
+            if (!loginRes.isSuccessful || loginRes.body() == null) {
+                val errEx = extractRepositoryErrorException(loginRes, "Quick sign-in was rejected")
+                val code = loginRes.code()
+                val msg = errEx.message.orEmpty()
+                if ((code == 401 || code == 403) && (
+                        msg.contains("revoked", ignoreCase = true) ||
+                            msg.contains("not enrolled", ignoreCase = true) ||
+                            msg.contains("mismatch", ignoreCase = true) ||
+                            msg.contains("SIM", ignoreCase = true) ||
+                            msg.contains("not active", ignoreCase = true) ||
+                            msg.contains("locked", ignoreCase = true) ||
+                            msg.contains("unavailable", ignoreCase = true) ||
+                            msg.contains("closed", ignoreCase = true) ||
+                            msg.contains("blocked", ignoreCase = true)
+                        )
+                ) {
+                    sessionManager.clearSavedAccountSummary()
+                    QuickAuthKeyManager.clearAll(context)
+                    return@withContext Result.failure(QuickReauthRevokedException(msg))
+                }
+                return@withContext Result.failure(errEx)
+            }
+
+            val session = loginRes.body()!!
+            sessionManager.saveSession(session)
+            SimBindingManager.pinCurrentSimLocally(
+                context = context,
+                accountId = session.accountId,
+                snapshot = prepared.simSnapshot
+            )
+            val postLoginRes = handlePostLoginReactivationAndKeys(
+                context = context,
+                session = session,
+                syncQuickReauth = false
+            )
+            postLoginRes.getOrElse { return@withContext Result.failure(it) }
+            Result.success(session)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
     }
 
     /**
@@ -207,7 +509,18 @@ class AccountRepository(
         sessionManager.setLoggedOutBySimViolation(true)
 
         SimBindingManager.clearSessionState(appCtx, activeAccountId)
-        sessionManager.clearSession()
+        sessionManager.clearSavedAccountSummary()
+        QuickAuthKeyManager.clearAll(appCtx)
+        val resolvedTitle = noticeTitle?.takeIf { it.isNotBlank() } ?: "SIM Security Alert"
+        val resolvedMsg = noticeMessage?.takeIf { it.isNotBlank() }
+            ?: "Signed out because your registered SIM card is missing or changed."
+        sessionManager.clearSessionDueToExpiration(
+            reason = resolvedMsg,
+            isSimViolation = true,
+            cause = HardRevokeCause.SIM_SWAP_OR_EJECTED,
+            titleOverride = resolvedTitle,
+            showNoticeDialog = true
+        )
     }
 
     suspend fun flushPendingServerRevokeIfAny(context: Context) = withContext(Dispatchers.IO) {
@@ -229,6 +542,9 @@ class AccountRepository(
     private fun clearLocalIdentityAndMediaState(context: Context, wipePrekeys: Boolean) {
         SessionManager.getInstance(context).clearSession()
         runCatching {
+            HardwareSplitShareCustodyManager.clearRecoveryEntropy(context)
+        }
+        runCatching {
             app.platform.client.core.database.remainders.ReminderAlarmScheduler.cancelAllAlarms(context)
         }
         runCatching {
@@ -247,6 +563,7 @@ class AccountRepository(
             runCatching {
                 app.platform.client.core.database.dao.MessageReminderDao(db).deleteAll()
                 app.platform.client.core.database.dao.ScheduledMessageDao(db).deleteAll()
+                app.platform.client.core.database.dao.PollDao(db).deleteAll()
             }
             if (wipePrekeys) {
                 PrekeyDao(db).deleteAllPrekeys()
@@ -503,10 +820,24 @@ class AccountRepository(
         }
 
         if (result is NetworkResult.Success) {
-            (activeAccountId ?: proof.canonicalAccountId).let { setPanicLock(context, it, true) }
+            val resolvedAccount = activeAccountId ?: proof.canonicalAccountId
+            setPanicLock(context, resolvedAccount, true)
+            runCatching { PushNotificationCoordinator.onLogout(context) }
+            SimBindingManager.clearSessionState(context, resolvedAccount)
+            runCatching { app.platform.client.core.database.remainders.ReminderAlarmScheduler.cancelAllAlarms(context) }
+            runCatching { app.platform.client.core.database.scheduled.ScheduledSendScheduler.cancelAndWipeAll(context) }
             if (wipeLocalData) {
                 SuicideWiper.wipeStorageWithoutExit(context)
             }
+            val panicMsg = result.data["message"]?.takeIf { it.isNotBlank() }
+                ?: "Emergency Panic Lock activated. All sessions were terminated until Sovereign Recovery."
+            SessionManager.getInstance(context).clearSessionDueToExpiration(
+                reason = panicMsg,
+                isSimViolation = false,
+                cause = HardRevokeCause.PANIC_LOCK,
+                titleOverride = "Panic Lock Activated",
+                showNoticeDialog = true
+            )
         }
 
         result
@@ -549,9 +880,19 @@ class AccountRepository(
             ) {
                 withContext(Dispatchers.IO) {
                     setPanicLock(context, lockedAccountId, true)
+                    SimBindingManager.clearSessionState(context, lockedAccountId)
                     if (wipeAllDevices) {
                         SuicideWiper.wipeStorageWithoutExit(context)
                     }
+                    val lockoutMsg = result.data.message?.takeIf { it.isNotBlank() }
+                        ?: "Emergency account lockout activated. Please recover access via Sovereign Recovery."
+                    SessionManager.getInstance(context).clearSessionDueToExpiration(
+                        reason = lockoutMsg,
+                        isSimViolation = false,
+                        cause = HardRevokeCause.PANIC_LOCK,
+                        titleOverride = "Account Locked",
+                        showNoticeDialog = true
+                    )
                 }
             }
         }
@@ -824,6 +1165,43 @@ class AccountRepository(
     // Contact Number Migration
     // =========================================================================
 
+    fun verifyBiometricAndSovereignPin(
+        context: Context,
+        scope: CoroutineScope,
+        title: String,
+        subtitle: String,
+        enteredPin: String,
+        bypassBiometricIfDemo: Boolean = false,
+        onVerified: () -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val cleanPin = enteredPin.trim()
+        if (!cleanPin.matches(Regex("^[0-9]{6,8}$"))) {
+            onError("Enter your 8-digit Sovereign PIN to confirm.")
+            return
+        }
+        val runServerPinCheck = {
+            scope.launch {
+                verifySovereignPinForSensitiveAction(context, cleanPin).fold(
+                    onSuccess = { onVerified() },
+                    onFailure = { err -> onError(err.message ?: "PIN verification failed.") }
+                )
+            }
+            Unit
+        }
+        if (bypassBiometricIfDemo) {
+            runServerPinCheck()
+            return
+        }
+        HardwareBiometricUnlocker.verifySensitiveAction(
+            context = context,
+            title = title,
+            subtitle = subtitle,
+            onVerified = runServerPinCheck,
+            onDenied = onError
+        )
+    }
+
     suspend fun verifyPinForContactMigration(
         context: Context,
         sovereignPin: String
@@ -845,6 +1223,74 @@ class AccountRepository(
             }
         }
         return result
+    }
+
+    suspend fun verifySovereignPinForSensitiveAction(
+        context: Context,
+        enteredPin: String
+    ): Result<VerifySovereignPinResponse> = withContext(Dispatchers.IO) {
+        val cleanPin = enteredPin.trim()
+        val sessionManager = SessionManager.getInstance(context)
+        if (NetworkEnvironmentConfig.isDebugBuild &&
+            (sessionManager.getAccountId() == "TEST-8842-DEM9" || sessionManager.getAccessToken()?.startsWith("test_") == true)
+        ) {
+            if (DuressSecurityManager.isAppLockEnabled(context) &&
+                !DuressSecurityManager.verifyCurrentAppLockPin(context, cleanPin)
+            ) {
+                return@withContext Result.failure(SecurityException("Incorrect App Lock PIN."))
+            }
+            if (!cleanPin.matches(Regex("^[0-9]{6,8}$"))) {
+                return@withContext Result.failure(IllegalArgumentException("Enter your 6–8 digit PIN to continue."))
+            }
+            return@withContext Result.success(VerifySovereignPinResponse(verified = true, hasRecoveryPin = true))
+        }
+
+        when (
+            val res = NetworkModule.execute(context) { api ->
+                api.verifySovereignPin(
+                    request = VerifySovereignPinRequest(recoveryPin = cleanPin.takeIf { it.isNotEmpty() })
+                )
+            }
+        ) {
+            is NetworkResult.Success -> {
+                val payload = res.data
+                if (payload.hasRecoveryPin) {
+                    if (payload.verified) {
+                        Result.success(payload)
+                    } else {
+                        Result.failure(SecurityException("Sovereign PIN verification failed."))
+                    }
+                } else {
+                    if (DuressSecurityManager.isAppLockEnabled(context) &&
+                        !DuressSecurityManager.verifyCurrentAppLockPin(context, cleanPin)
+                    ) {
+                        Result.failure(SecurityException("Incorrect App Lock PIN."))
+                    } else {
+                        Result.success(VerifySovereignPinResponse(verified = true, hasRecoveryPin = false))
+                    }
+                }
+            }
+            is NetworkResult.Failure -> {
+                Result.failure(SecurityException(res.message))
+            }
+        }
+    }
+
+    fun hasLocalSealedRecoveryPhrase(context: Context): Boolean {
+        val accountId = SessionManager.getInstance(context).getAccountId() ?: return false
+        return HardwareSplitShareCustodyManager.isRecoveryEntropySealedLocally(context, accountId)
+    }
+
+    suspend fun unsealRecoveryPhraseWords(context: Context): Result<List<String>> = withContext(Dispatchers.Default) {
+        val accountId = SessionManager.getInstance(context).getAccountId()?.trim()?.takeIf { it.isNotBlank() }
+            ?: return@withContext Result.failure(IllegalStateException("Not authenticated."))
+        val words = HardwareSplitShareCustodyManager.unsealRecoveryMnemonicWords(context, accountId)
+            ?: return@withContext Result.failure(
+                IllegalStateException(
+                    "Your 24-word recovery phrase is not yet sealed on this phone. Enter your 24 words inside Recovery Key Backup to verify and seal them in hardware storage."
+                )
+            )
+        Result.success(words)
     }
 
     suspend fun sendContactMigrationOtp(
@@ -984,6 +1430,13 @@ class AccountRepository(
                     PushNotificationCoordinator.onLogout(context)
                 } catch (_: Throwable) {}
                 clearLocalIdentityAndMediaState(context, wipePrekeys = false)
+                SessionManager.getInstance(context).clearSessionDueToExpiration(
+                    reason = "Your account has been deactivated and signed out.",
+                    isSimViolation = false,
+                    cause = HardRevokeCause.USER_LOGOUT,
+                    titleOverride = "Account Deactivated",
+                    showNoticeDialog = true
+                )
             }
         }
         return result
@@ -1011,7 +1464,8 @@ class AccountRepository(
     suspend fun handlePostLoginReactivationAndKeys(
         context: Context,
         session: AuthSessionResponse,
-        otpAccountStatusHint: String? = null
+        otpAccountStatusHint: String? = null,
+        syncQuickReauth: Boolean = true
     ): Result<Boolean> = withContext(Dispatchers.IO) {
         try {
             val statusFromAuth = session.accountStatus ?: otpAccountStatusHint
@@ -1062,6 +1516,14 @@ class AccountRepository(
                 verifySimBindingWithServer(context)
             } catch (_: Throwable) {}
             PushNotificationCoordinator.onSessionEstablished(context)
+            runCatching {
+                enrollQuickReauthIfEligible(
+                    context = context,
+                    rotateIfAlreadyEnrolled = false,
+                    syncWithServer = syncQuickReauth,
+                    isDuressSession = session.duressTriggered
+                )
+            }
 
             Result.success(wasReactivated)
         } catch (e: Exception) {
@@ -1132,6 +1594,13 @@ class AccountRepository(
                 if (!sealAccountId.isNullOrBlank()) {
                     derivedKeys.backupMlKemKeyPair?.let { kp ->
                         runCatching { HardwareSplitShareCustodyManager.sealPqBackupIdentity(context, sealAccountId, kp) }
+                    }
+                    runCatching {
+                        HardwareSplitShareCustodyManager.sealRecoveryEntropyFromMnemonic(
+                            context = context,
+                            accountId = sealAccountId,
+                            mnemonicWords = cleanedWords
+                        )
                     }
                 }
                 // Opportunistically sign local device continuity proof while master keypair is in RAM
@@ -1351,6 +1820,15 @@ class AccountRepository(
                     PushNotificationCoordinator.onLogout(context)
                 } catch (_: Throwable) {}
                 clearLocalIdentityAndMediaState(context, wipePrekeys = false)
+                val tokenMsg = result.data.message.takeIf { it.isNotBlank() }
+                    ?: "Emergency Panic Lock activated on your account."
+                SessionManager.getInstance(context).clearSessionDueToExpiration(
+                    reason = tokenMsg,
+                    isSimViolation = false,
+                    cause = HardRevokeCause.PANIC_LOCK,
+                    titleOverride = "Emergency Panic Lock Activated",
+                    showNoticeDialog = true
+                )
             }
         }
         return result
@@ -1583,6 +2061,7 @@ class AccountRepository(
                     uploadInitPrekeys = true
                 )
             }
+            runCatching { enrollQuickReauthIfEligible(context) }
 
             Result.success(OtpRecoveryVerifyOutcome(session = session, hasBackupVault = hasBackupVault))
         } catch (e: Exception) {
@@ -1605,6 +2084,8 @@ class AccountRepository(
 
             val outcome = recoverVaultSeedWithEnclaveOprf(context, service, accountId, sixDigitPin.trim())
                 ?: return@withContext run {
+                    sessionManager.clearSavedAccountSummary()
+                    QuickAuthKeyManager.clearAll(context)
                     DuressSecurityManager.populateDecoyAfterRemoteDuress(context)
                     Result.success(Unit)
                 }
@@ -1639,6 +2120,7 @@ class AccountRepository(
             sovereignKeys.backupMlKemKeyPair?.let { kp ->
                 runCatching { HardwareSplitShareCustodyManager.sealPqBackupIdentity(context, accountId, kp) }
             }
+            runCatching { enrollQuickReauthIfEligible(context) }
 
             Result.success(Unit)
         } catch (e: Exception) {
@@ -1967,6 +2449,14 @@ class AccountRepository(
             sovereignKeys.backupMlKemKeyPair?.let { kp ->
                 runCatching { HardwareSplitShareCustodyManager.sealPqBackupIdentity(context, session.accountId, kp) }
             }
+            runCatching {
+                HardwareSplitShareCustodyManager.sealRecoveryEntropyFromMnemonic(
+                    context = context,
+                    accountId = session.accountId,
+                    mnemonicWords = mnemonicWords
+                )
+            }
+            runCatching { enrollQuickReauthIfEligible(context) }
 
             Result.success(session)
         } catch (e: Exception) {

@@ -2,6 +2,7 @@ package app.platform.client.core.security.suicide
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.SystemClock
 import app.platform.client.core.security.storage.FailClosedEncryptedPrefs
 import app.platform.client.core.crypto.pin.Argon2idPinHasher
 import app.platform.client.core.crypto.vault.BackupStoragePreferences
@@ -15,6 +16,8 @@ import app.platform.client.core.database.dao.MessageRecord
 import app.platform.client.core.database.dao.PrekeyDao
 import app.platform.client.core.database.dao.RatchetSessionDao
 import app.platform.client.core.database.engine.LithoqDatabase
+import app.platform.client.core.database.security.HardwareBiometricUnlocker
+import app.platform.client.core.database.security.UnifiedDatabaseKeyManager
 import app.platform.client.core.security.antiforensic.SecureZeroizer
 import app.platform.client.core.session.SessionManager
 import app.platform.client.ui.screens.chat.components.ChatFileHelper
@@ -37,11 +40,22 @@ object DuressSecurityManager {
     private const val KEY_APP_LOCK_ENABLED = "app_lock_enabled"
     private const val KEY_NORMAL_HASH = "normal_pin_hash_b64"
     private const val KEY_NORMAL_SALT = "normal_pin_salt_b64"
+    private const val KEY_NORMAL_PIN_LEN = "normal_pin_len"
     private const val KEY_DURESS_HASH = "duress_pin_hash_b64"
     private const val KEY_DURESS_SALT = "duress_pin_salt_b64"
+    private const val KEY_DURESS_PIN_LEN = "duress_pin_len"
     private const val KEY_DURESS_TRIGGERED_FLAG = "duress_mode_active"
     private const val KEY_APP_LOCK_TIMEOUT = "app_lock_timeout"
     private const val KEY_LAST_BACKGROUNDED_AT_MS = "app_lock_last_background_ms"
+    private const val KEY_BIOMETRIC_UNLOCK_ENABLED = "app_lock_biometric_unlock_enabled"
+    private const val KEY_FAILED_ATTEMPTS = "app_lock_failed_attempts"
+    private const val KEY_LOCKOUT_UNTIL_WALL_MS = "app_lock_lockout_until_wall_ms"
+    private const val KEY_LOCKOUT_UNTIL_ELAPSED_MS = "app_lock_lockout_until_elapsed_ms"
+    private const val KEY_LAST_KNOWN_ELAPSED_MS = "app_lock_last_known_elapsed_ms"
+    private const val KEY_LAST_KNOWN_WALL_MS = "app_lock_last_known_wall_ms"
+
+    private val STRICT_SIX_DIGIT_REGEX = Regex("^[0-9]{6}$")
+    private val LEGACY_INPUT_PIN_REGEX = Regex("^[0-9]{6,8}$")
 
     enum class AppLockTimeout(
         val wireValue: String,
@@ -62,7 +76,8 @@ object DuressSecurityManager {
     enum class UnlockOutcome {
         UNLOCK_REAL,
         UNLOCK_DURESS_DECOY,
-        INVALID_PIN
+        INVALID_PIN,
+        LOCKED_OUT
     }
 
     private fun getPrefs(context: Context): SharedPreferences =
@@ -119,10 +134,150 @@ object DuressSecurityManager {
         return shouldLockOnResume(enabled, timeout, bgAt, nowMs)
     }
 
+    fun isValidNewPin(pin: String): Boolean = STRICT_SIX_DIGIT_REGEX.matches(pin.trim())
+
+    fun isValidAcceptableInputPin(pin: String): Boolean = LEGACY_INPUT_PIN_REGEX.matches(pin.trim())
+
+    fun hasLegacyExtendedLength(
+        hasNormalHash: Boolean,
+        normalLen: Int,
+        hasDuressHash: Boolean,
+        duressLen: Int
+    ): Boolean = (hasNormalHash && normalLen != 6) || (hasDuressHash && duressLen != 6)
+
+    fun hasLegacyExtendedPinLength(context: Context): Boolean {
+        val prefs = getPrefs(context)
+        return hasLegacyExtendedLength(
+            hasNormalHash = !prefs.getString(KEY_NORMAL_HASH, null).isNullOrBlank(),
+            normalLen = prefs.getInt(KEY_NORMAL_PIN_LEN, 0),
+            hasDuressHash = !prefs.getString(KEY_DURESS_HASH, null).isNullOrBlank(),
+            duressLen = prefs.getInt(KEY_DURESS_PIN_LEN, 0)
+        )
+    }
+
+    fun computeCooldownDurationMs(failedAttempts: Int): Long = when {
+        failedAttempts < 5 -> 0L
+        failedAttempts == 5 -> 30_000L
+        failedAttempts == 6 -> 60_000L
+        failedAttempts == 7 -> 120_000L
+        failedAttempts == 8 -> 300_000L
+        else -> 900_000L
+    }
+
+    fun computeRemainingCooldownMs(
+        failedAttempts: Int,
+        lockoutUntilWallMs: Long,
+        lockoutUntilElapsedMs: Long,
+        lastRecordedWallMs: Long,
+        lastRecordedElapsedMs: Long,
+        nowWallMs: Long,
+        nowElapsedMs: Long
+    ): Long {
+        val durationMs = computeCooldownDurationMs(failedAttempts)
+        if (durationMs <= 0L) return 0L
+        val rebootedOrMissingElapsed = nowElapsedMs < lastRecordedElapsedMs || lockoutUntilElapsedMs <= 0L
+        if (!rebootedOrMissingElapsed) {
+            return (lockoutUntilElapsedMs - nowElapsedMs).coerceIn(0L, durationMs)
+        }
+        if (lockoutUntilWallMs <= 0L) return 0L
+        if (lastRecordedWallMs > 0L && nowWallMs < lastRecordedWallMs) {
+            return durationMs
+        }
+        return (lockoutUntilWallMs - nowWallMs).coerceIn(0L, durationMs)
+    }
+
+    fun isBiometricUnlockEnabled(context: Context): Boolean {
+        if (!isAppLockEnabled(context)) return false
+        val prefs = getPrefs(context)
+        if (prefs.contains(KEY_BIOMETRIC_UNLOCK_ENABLED)) {
+            return prefs.getBoolean(KEY_BIOMETRIC_UNLOCK_ENABLED, false)
+        }
+        return !hasDuressPinConfiguredLocally(context)
+    }
+
+    fun setBiometricUnlockEnabled(context: Context, enabled: Boolean) {
+        getPrefs(context).edit()
+            .putBoolean(KEY_BIOMETRIC_UNLOCK_ENABLED, enabled)
+            .commit()
+    }
+
+    @Synchronized
+    fun getFailedUnlockAttempts(context: Context): Int =
+        getPrefs(context).getInt(KEY_FAILED_ATTEMPTS, 0).coerceAtLeast(0)
+
+    @Synchronized
+    fun getRemainingLockoutMs(
+        context: Context,
+        nowWallMs: Long = System.currentTimeMillis(),
+        nowElapsedMs: Long = SystemClock.elapsedRealtime()
+    ): Long {
+        val prefs = getPrefs(context)
+        return computeRemainingCooldownMs(
+            failedAttempts = prefs.getInt(KEY_FAILED_ATTEMPTS, 0),
+            lockoutUntilWallMs = prefs.getLong(KEY_LOCKOUT_UNTIL_WALL_MS, 0L),
+            lockoutUntilElapsedMs = prefs.getLong(KEY_LOCKOUT_UNTIL_ELAPSED_MS, 0L),
+            lastRecordedWallMs = prefs.getLong(KEY_LAST_KNOWN_WALL_MS, 0L),
+            lastRecordedElapsedMs = prefs.getLong(KEY_LAST_KNOWN_ELAPSED_MS, 0L),
+            nowWallMs = nowWallMs,
+            nowElapsedMs = nowElapsedMs
+        )
+    }
+
+    @Synchronized
+    fun recordFailedUnlockAttempt(
+        context: Context,
+        nowWallMs: Long = System.currentTimeMillis(),
+        nowElapsedMs: Long = SystemClock.elapsedRealtime()
+    ): Int {
+        val prefs = getPrefs(context)
+        val nextAttempts = (prefs.getInt(KEY_FAILED_ATTEMPTS, 0).coerceAtLeast(0)) + 1
+        val cooldownMs = computeCooldownDurationMs(nextAttempts)
+        val editor = prefs.edit()
+            .putInt(KEY_FAILED_ATTEMPTS, nextAttempts)
+            .putLong(KEY_LAST_KNOWN_WALL_MS, nowWallMs)
+            .putLong(KEY_LAST_KNOWN_ELAPSED_MS, nowElapsedMs)
+        if (cooldownMs > 0L) {
+            editor
+                .putLong(KEY_LOCKOUT_UNTIL_WALL_MS, nowWallMs + cooldownMs)
+                .putLong(KEY_LOCKOUT_UNTIL_ELAPSED_MS, nowElapsedMs + cooldownMs)
+        } else {
+            editor
+                .remove(KEY_LOCKOUT_UNTIL_WALL_MS)
+                .remove(KEY_LOCKOUT_UNTIL_ELAPSED_MS)
+        }
+        editor.commit()
+        return nextAttempts
+    }
+
+    @Synchronized
+    fun clearFailedUnlockAttempts(context: Context) {
+        val editor = getPrefs(context).edit()
+        clearFailedAttemptsFromEditor(editor)
+        editor.commit()
+    }
+
+    private fun clearFailedAttemptsFromEditor(editor: SharedPreferences.Editor) {
+        editor
+            .remove(KEY_FAILED_ATTEMPTS)
+            .remove(KEY_LOCKOUT_UNTIL_WALL_MS)
+            .remove(KEY_LOCKOUT_UNTIL_ELAPSED_MS)
+            .remove(KEY_LAST_KNOWN_ELAPSED_MS)
+            .remove(KEY_LAST_KNOWN_WALL_MS)
+    }
+
+    @Synchronized
     fun verifyCurrentAppLockPin(context: Context, enteredPin: String): Boolean {
+        if (!isAppLockEnabled(context)) return false
         val clean = enteredPin.trim()
-        if (clean.length !in 6..8) return false
-        return matchesNormalAppLockPin(context, clean)
+        if (!isValidAcceptableInputPin(clean)) return false
+        if (getRemainingLockoutMs(context) > 0L) return false
+        val matched = matchesNormalAppLockPin(context, clean)
+        if (matched) {
+            clearFailedUnlockAttempts(context)
+        } else {
+            recordFailedUnlockAttempt(context)
+        }
+        return matched
     }
 
     /**
@@ -131,8 +286,13 @@ object DuressSecurityManager {
      */
     fun validateSecurityMutationPrecheck(
         appLockCurrentlyEnabled: Boolean,
-        currentPinValid: Boolean
+        currentPinValid: Boolean,
+        remainingLockoutMs: Long = 0L
     ): String? {
+        if (appLockCurrentlyEnabled && remainingLockoutMs > 0L) {
+            val secs = ((remainingLockoutMs + 999L) / 1000L).coerceAtLeast(1L)
+            return "Too many wrong PIN attempts. Try again in ${secs}s."
+        }
         if (appLockCurrentlyEnabled && !currentPinValid) {
             return "Enter your current App Unlock PIN first."
         }
@@ -148,19 +308,39 @@ object DuressSecurityManager {
             .getOrDefault(false)
     }
 
-    fun configureLocalAppLockPin(context: Context, normalPin: String): Boolean {
-        if (!normalPin.matches(Regex("^[0-9]{6,8}$"))) return false
-        if (matchesDuressPin(context, normalPin)) return false
+    @Synchronized
+    fun configureLocalAppLockPin(
+        context: Context,
+        normalPin: String,
+        defaultBiometricEnabled: Boolean? = null
+    ): Boolean {
+        val clean = normalPin.trim()
+        if (!isValidNewPin(clean)) return false
+        if (matchesDuressPin(context, clean)) return false
 
         val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
-        val hash = Argon2idPinHasher.hashPin(normalPin, salt)
+        val hash = Argon2idPinHasher.hashPin(clean, salt)
         return try {
             val b64 = Base64.getEncoder()
-            getPrefs(context).edit()
+            val prefs = getPrefs(context)
+            val editor = prefs.edit()
                 .putBoolean(KEY_APP_LOCK_ENABLED, true)
                 .putString(KEY_NORMAL_HASH, b64.encodeToString(hash))
                 .putString(KEY_NORMAL_SALT, b64.encodeToString(salt))
-                .apply()
+                .putInt(KEY_NORMAL_PIN_LEN, 6)
+            if (defaultBiometricEnabled != null) {
+                editor.putBoolean(KEY_BIOMETRIC_UNLOCK_ENABLED, defaultBiometricEnabled)
+            } else if (!prefs.contains(KEY_BIOMETRIC_UNLOCK_ENABLED)) {
+                val deviceAuthAvailable = runCatching {
+                    HardwareBiometricUnlocker.isDeviceAuthAvailable(context)
+                }.getOrDefault(false)
+                editor.putBoolean(
+                    KEY_BIOMETRIC_UNLOCK_ENABLED,
+                    deviceAuthAvailable && !hasDuressPinConfiguredLocally(context)
+                )
+            }
+            clearFailedAttemptsFromEditor(editor)
+            editor.commit()
             true
         } finally {
             SecureZeroizer.wipe(hash)
@@ -168,27 +348,36 @@ object DuressSecurityManager {
         }
     }
 
+    @Synchronized
     fun disableAppLock(context: Context) {
-        getPrefs(context).edit()
+        val editor = getPrefs(context).edit()
             .putBoolean(KEY_APP_LOCK_ENABLED, false)
             .remove(KEY_NORMAL_HASH)
             .remove(KEY_NORMAL_SALT)
+            .remove(KEY_NORMAL_PIN_LEN)
+            .remove(KEY_BIOMETRIC_UNLOCK_ENABLED)
             .remove(KEY_LAST_BACKGROUNDED_AT_MS)
-            .apply()
+        clearFailedAttemptsFromEditor(editor)
+        editor.commit()
     }
 
+    @Synchronized
     fun configureLocalDuressPin(context: Context, duressPin: String): Boolean {
-        if (!duressPin.matches(Regex("^[0-9]{6,8}$"))) return false
-        if (matchesNormalAppLockPin(context, duressPin)) return false
+        val clean = duressPin.trim()
+        if (!isValidNewPin(clean)) return false
+        if (matchesNormalAppLockPin(context, clean)) return false
 
         val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
-        val hash = Argon2idPinHasher.hashPin(duressPin, salt)
+        val hash = Argon2idPinHasher.hashPin(clean, salt)
         return try {
             val b64 = Base64.getEncoder()
             getPrefs(context).edit()
                 .putString(KEY_DURESS_HASH, b64.encodeToString(hash))
                 .putString(KEY_DURESS_SALT, b64.encodeToString(salt))
-                .apply()
+                .putInt(KEY_DURESS_PIN_LEN, 6)
+                // Coercion protection: arming a Duress PIN turns off Biometric Unlock by default.
+                .putBoolean(KEY_BIOMETRIC_UNLOCK_ENABLED, false)
+                .commit()
             true
         } finally {
             SecureZeroizer.wipe(hash)
@@ -196,22 +385,39 @@ object DuressSecurityManager {
         }
     }
 
+    @Synchronized
     fun clearLocalDuressPin(context: Context) {
         getPrefs(context).edit()
             .remove(KEY_DURESS_HASH)
             .remove(KEY_DURESS_SALT)
+            .remove(KEY_DURESS_PIN_LEN)
             .remove(KEY_DURESS_TRIGGERED_FLAG)
-            .apply()
+            .commit()
     }
 
+    @Synchronized
+    fun clearAllLocalLockAndDuressForForgotPinReset(context: Context) {
+        disableAppLock(context)
+        clearLocalDuressPin(context)
+    }
+
+    @Synchronized
     fun evaluateUnlockPin(context: Context, enteredPin: String): UnlockOutcome {
         val clean = enteredPin.trim()
+        if (getRemainingLockoutMs(context) > 0L) {
+            return UnlockOutcome.LOCKED_OUT
+        }
+        if (!isValidAcceptableInputPin(clean)) {
+            return UnlockOutcome.INVALID_PIN
+        }
         if (matchesDuressPin(context, clean)) {
             return UnlockOutcome.UNLOCK_DURESS_DECOY
         }
         if (matchesNormalAppLockPin(context, clean)) {
+            clearFailedUnlockAttempts(context)
             return UnlockOutcome.UNLOCK_REAL
         }
+        recordFailedUnlockAttempt(context)
         return UnlockOutcome.INVALID_PIN
     }
 
@@ -238,9 +444,20 @@ object DuressSecurityManager {
         } catch (_: Exception) {}
 
         try {
-            val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
+            val db = try {
+                LithoqDatabase.getInstance(context).openWritableDatabase(context)
+            } catch (_: Exception) {
+                // If StrongBox is still locked on cold start, shred the encrypted database &
+                // vault key first so real chats/keys never survive into the decoy session.
+                runCatching { LithoqDatabase.getInstance(context).close() }
+                UnifiedDatabaseKeyManager.purgeMasterKey(context)
+                LithoqDatabase.getInstance(context).openWritableDatabase(context)
+            }
             db.beginTransaction()
             try {
+                runCatching { db.delete("poll_votes", null, null) }
+                runCatching { db.delete("poll_options", null, null) }
+                runCatching { db.delete("polls", null, null) }
                 db.delete("scheduled_messages", null, null)
                 db.delete("message_reminders", null, null)
                 db.delete("messages", null, null)
@@ -267,7 +484,12 @@ object DuressSecurityManager {
 
         try {
             disableAppLock(context)
-            getPrefs(context).edit().putBoolean(KEY_DURESS_TRIGGERED_FLAG, true).apply()
+            getPrefs(context).edit()
+                .remove(KEY_DURESS_HASH)
+                .remove(KEY_DURESS_SALT)
+                .remove(KEY_DURESS_PIN_LEN)
+                .putBoolean(KEY_DURESS_TRIGGERED_FLAG, true)
+                .commit()
         } catch (_: Exception) {}
     }
 

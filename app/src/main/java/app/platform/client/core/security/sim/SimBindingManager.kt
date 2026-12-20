@@ -627,6 +627,7 @@ object SimBindingManager {
         if (!isMonitoring.compareAndSet(false, true)) {
             return
         }
+        onRadioOrSimEvent(appCtx, "START_MONITORING", syncWithServer = false)
         try {
             val subManager = appCtx.getSystemService(Context.TELEPHONY_SUBSCRIPTION_SERVICE) as? SubscriptionManager
             if (subManager != null) {
@@ -708,6 +709,10 @@ object SimBindingManager {
         }
         val snap = getSnapshot(appCtx, forceRefresh = false)
         return evaluateHardLockForAccount(appCtx, accountId, snap, scheduleSettleIfNeeded = true) != null
+    }
+
+    fun isSessionSoftLocked(context: Context): Boolean {
+        return isAwaitingSimReadiness(context) || isNumberChangeWindowActive()
     }
 
     /**

@@ -10,6 +10,7 @@ import app.platform.client.core.network.api.NotificationEventDto
 import app.platform.client.core.network.interceptor.SessionRefreshCoordinator
 import app.platform.client.core.network.interceptor.TokenRefreshOutcome
 import app.platform.client.core.network.transport.CensorshipResilientTransportManager
+import app.platform.client.core.session.ClientSessionState
 import app.platform.client.core.session.SessionManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -94,7 +95,7 @@ object SseNotificationStreamClient {
             stop(pausedByUser = true)
             return
         }
-        if (!sessionManager.isLoggedIn()) {
+        if (sessionManager.currentClientState(appContext) != ClientSessionState.ACTIVE) {
             stop(pausedByUser = false)
             return
         }
@@ -155,7 +156,7 @@ object SseNotificationStreamClient {
                 _status.value = SseConnectionStatus.PAUSED
                 return
             }
-            if (!session.isLoggedIn()) {
+            if (session.currentClientState(context) != ClientSessionState.ACTIVE) {
                 _status.value = SseConnectionStatus.IDLE
                 return
             }

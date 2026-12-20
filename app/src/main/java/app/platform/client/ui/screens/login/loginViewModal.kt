@@ -1211,6 +1211,16 @@ class LoginViewModel(
     // Step Navigation & Modal Dismiss
     // =========================================================================
 
+    fun resetForNewFlow(prefillIdentifier: String? = null) {
+        otpTimerJob?.cancel()
+        otpTimerJob = null
+        _uiState.value = LoginUiState()
+        val trimmedPrefill = prefillIdentifier?.trim().orEmpty()
+        if (trimmedPrefill.isNotBlank()) {
+            onIdentifierChanged(trimmedPrefill)
+        }
+    }
+
     fun navigateBack(): Boolean {
         return when (_uiState.value.currentStep) {
             LoginStep.OTP_INPUT -> {

@@ -1812,14 +1812,14 @@ class ChatBackupRepository(
             val cleanLock = appLockPin?.trim()?.takeIf { it.isNotEmpty() }
             val cleanDuress = duressPin?.trim()?.takeIf { it.isNotEmpty() }
 
-            if (cleanLock != null && !cleanLock.matches(Regex("^[0-9]{6,8}$"))) {
+            if (cleanLock != null && !DuressSecurityManager.isValidNewPin(cleanLock)) {
                 return@withContext NetworkResult.Failure.NetworkError(
-                    IllegalArgumentException("App Unlock PIN must be 6 to 8 numeric digits.")
+                    IllegalArgumentException("App Unlock PIN must be strictly 6 numeric digits.")
                 )
             }
-            if (cleanDuress != null && !cleanDuress.matches(Regex("^[0-9]{6,8}$"))) {
+            if (cleanDuress != null && !DuressSecurityManager.isValidNewPin(cleanDuress)) {
                 return@withContext NetworkResult.Failure.NetworkError(
-                    IllegalArgumentException("Duress PIN must be 6 to 8 numeric digits.")
+                    IllegalArgumentException("Duress PIN must be strictly 6 numeric digits.")
                 )
             }
             if (cleanLock != null && cleanDuress != null && cleanLock == cleanDuress) {
@@ -1829,43 +1829,46 @@ class ChatBackupRepository(
             }
 
             if (cleanDuress != null) {
-                val accountId = SessionManager.getInstance(context).getAccountId().orEmpty()
-                val duressReq = if (accountId.isNotBlank()) {
-                    val blindedDuress = BackupEnclaveOprfClient.blindPin(
-                        BackupEnclaveOprfClient.SCOPE_DURESS, accountId, cleanDuress
-                    )
-                    val evalRes = NetworkModule.execute(context) { api ->
-                        BackupEnclaveOprfClient.evaluateWithPqcEnvelope(
-                            context = context,
-                            service = api,
-                            accountId = accountId,
-                            scope = BackupEnclaveOprfClient.SCOPE_DURESS,
-                            purpose = "REGISTER",
-                            blindedPointBase64 = blindedDuress.blindedPointBase64
+                val sessionManager = SessionManager.getInstance(context)
+                if (!sessionManager.isDemoSession()) {
+                    val accountId = sessionManager.getAccountId().orEmpty()
+                    val duressReq = if (accountId.isNotBlank()) {
+                        val blindedDuress = BackupEnclaveOprfClient.blindPin(
+                            BackupEnclaveOprfClient.SCOPE_DURESS, accountId, cleanDuress
                         )
+                        val evalRes = NetworkModule.execute(context) { api ->
+                            BackupEnclaveOprfClient.evaluateWithPqcEnvelope(
+                                context = context,
+                                service = api,
+                                accountId = accountId,
+                                scope = BackupEnclaveOprfClient.SCOPE_DURESS,
+                                purpose = "REGISTER",
+                                blindedPointBase64 = blindedDuress.blindedPointBase64
+                            )
+                        }
+                        if (evalRes is NetworkResult.Failure) {
+                            return@withContext evalRes
+                        }
+                        val evalBody = (evalRes as NetworkResult.Success).data
+                        val mat = BackupEnclaveOprfClient.unblindPinChallenge(
+                            blindedDuress, evalBody.evaluatedPointBase64
+                        )
+                        val proof = mat.authProofBase64
+                        mat.wipe()
+                        ConfigureDuressPinRequest(
+                            duressPin = null,
+                            duressAuthProofBase64 = proof,
+                            registrationScalarTicket = evalBody.registrationScalarTicket
+                        )
+                    } else {
+                        ConfigureDuressPinRequest(duressPin = cleanDuress)
                     }
-                    if (evalRes is NetworkResult.Failure) {
-                        return@withContext evalRes
+                    val res = NetworkModule.execute(context) { api ->
+                        api.configureDuressPin(duressReq)
                     }
-                    val evalBody = (evalRes as NetworkResult.Success).data
-                    val mat = BackupEnclaveOprfClient.unblindPinChallenge(
-                        blindedDuress, evalBody.evaluatedPointBase64
-                    )
-                    val proof = mat.authProofBase64
-                    mat.wipe()
-                    ConfigureDuressPinRequest(
-                        duressPin = null,
-                        duressAuthProofBase64 = proof,
-                        registrationScalarTicket = evalBody.registrationScalarTicket
-                    )
-                } else {
-                    ConfigureDuressPinRequest(duressPin = cleanDuress)
-                }
-                val res = NetworkModule.execute(context) { api ->
-                    api.configureDuressPin(duressReq)
-                }
-                if (res is NetworkResult.Failure) {
-                    return@withContext res
+                    if (res is NetworkResult.Failure) {
+                        return@withContext res
+                    }
                 }
                 if (!DuressSecurityManager.configureLocalDuressPin(context, cleanDuress)) {
                     return@withContext NetworkResult.Failure.NetworkError(
@@ -1897,8 +1900,10 @@ class ChatBackupRepository(
             DuressSecurityManager.disableAppLock(context)
         }
         if (clearDuress) {
-            val res = NetworkModule.execute(context) { api -> api.clearDuressPin() }
-            if (res is NetworkResult.Failure) return@withContext res
+            if (!SessionManager.getInstance(context).isDemoSession()) {
+                val res = NetworkModule.execute(context) { api -> api.clearDuressPin() }
+                if (res is NetworkResult.Failure) return@withContext res
+            }
             DuressSecurityManager.clearLocalDuressPin(context)
         }
         NetworkResult.Success(Unit)

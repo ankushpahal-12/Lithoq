@@ -18,6 +18,8 @@ import app.platform.client.core.crypto.transparency.PeerTrustCoordinator
 import app.platform.client.core.crypto.transparency.PeerTrustEvaluation
 import app.platform.client.core.database.dao.*
 import app.platform.client.core.database.engine.LithoqDatabase
+import app.platform.client.core.database.polls.PollWireCodec
+import app.platform.client.core.database.polls.PollWirePayload
 import app.platform.client.core.database.remainders.ReminderAlarmScheduler
 import app.platform.client.core.database.scheduled.PreSealedOccurrence
 import app.platform.client.core.database.scheduled.ScheduledEnvelopeVault
@@ -39,6 +41,7 @@ import app.platform.client.core.security.privacy.ConfidentialChatPolicy
 import app.platform.client.core.security.privacy.SenderFileAliasStore
 import app.platform.client.core.security.privacy.SovereignFileSanitizer
 import app.platform.client.core.security.storage.SovereignMediaCache
+import app.platform.client.core.session.ClientSessionState
 import app.platform.client.core.session.SessionManager
 import app.platform.client.ui.screens.chat.ChatItem
 import app.platform.client.ui.screens.chat.ChatMessage
@@ -54,7 +57,9 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -461,15 +466,17 @@ class MessageRepository(
             }
         }
 
-        return packedFrames.all { frame ->
-            transmitThreeTierMessage(
-                context = context,
-                paddedFrame = frame,
-                mailboxHex = mailboxHex,
-                targetDeviceId = occurrence.targetDeviceId,
-                sequenceNumber = 0L,
-                isOnionPreferred = true
-            )
+        return SessionManager.withPreSealedDispatch {
+            packedFrames.all { frame ->
+                transmitThreeTierMessage(
+                    context = context,
+                    paddedFrame = frame,
+                    mailboxHex = mailboxHex,
+                    targetDeviceId = occurrence.targetDeviceId,
+                    sequenceNumber = 0L,
+                    isOnionPreferred = true
+                )
+            }
         }
     }
 
@@ -1015,6 +1022,10 @@ class MessageRepository(
             db.execSQL(
                 "UPDATE messages SET conversation_id = ?, recipient_account_id = ? WHERE conversation_id = ?",
                 arrayOf(finalConvId, canonicalId, conversationId)
+            )
+            db.execSQL(
+                "UPDATE polls SET conversation_id = ? WHERE conversation_id = ?",
+                arrayOf(finalConvId, conversationId)
             )
             ratchetDao.deleteSession(peerAccountId)
             if (legacyConv != null && legacyConv.conversationId != finalConvId) {
@@ -1651,7 +1662,7 @@ class MessageRepository(
                 isPinned = false,
                 replyToId = replyToId,
                 senderDisplayName = if (isGroup) "Me" else null,
-                messageType = "TEXT",
+                messageType = if (PollWireCodec.isPollMessage(text)) "POLL" else "TEXT",
                 expiresAt = expiresAt,
                 senderUsername = if (isGroup) myHandle else null,
                 isConfidential = convIsConfidential
@@ -1685,7 +1696,7 @@ class MessageRepository(
                 replyToText = replyText,
                 replyToSender = replySender,
                 senderDisplayName = if (isGroup) "Me" else null,
-                messageType = "TEXT",
+                messageType = if (PollWireCodec.isPollMessage(text)) "POLL" else "TEXT",
                 expiresAt = expiresAt,
                 senderAccountId = currentAccountId,
                 senderUsername = if (isGroup) myHandle else "",
@@ -1695,6 +1706,208 @@ class MessageRepository(
             Result.success(chatMsg)
         } catch (e: Exception) {
             Result.failure(e)
+        }
+    }
+
+    /**
+     * Encrypts, transmits, and atomically persists an E2EE poll (`messageType = "POLL"` + SQLCipher poll schema).
+     */
+    suspend fun sendPollMessage(
+        context: Context,
+        conversationId: String,
+        peerAccountId: String,
+        pollPayload: PollWirePayload,
+        forceConfidential: Boolean = false
+    ): Result<ChatMessage> = withContext(Dispatchers.IO) {
+        try {
+            val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
+            val messageDao = MessageDao(db)
+            val conversationDao = ConversationDao(db)
+            val sessionManager = SessionManager.getInstance(context)
+
+            val currentAccountId = sessionManager.getAccountId()?.trim()?.takeIf { it.isNotBlank() }
+                ?: pollPayload.creatorAccountId.ifBlank { "local_user" }
+            val localAccount = AccountDao(db).getAccount()
+            val myRawUsername = sessionManager.getUsername()?.takeIf { it.isNotBlank() }
+                ?: localAccount?.username?.takeIf { it.isNotBlank() }
+                ?: currentAccountId
+            val myDisplayName = sessionManager.getDisplayName()?.takeIf { it.isNotBlank() }
+                ?: localAccount?.displayName?.takeIf { it.isNotBlank() }
+                ?: myRawUsername.removePrefix("@")
+            val myHandle = GroupSenderEnvelope.normalizeHandle(myRawUsername, myDisplayName, currentAccountId)
+
+            val rawIsGroup = conversationId.startsWith("group_") || peerAccountId.startsWith("group_")
+            val (effectiveConvId, effectivePeerId) = if (!rawIsGroup &&
+                (conversationId.startsWith("peer_", ignoreCase = true) ||
+                    peerAccountId.startsWith("peer_", ignoreCase = true))
+            ) {
+                healLegacyPeerConversation(context, conversationId, peerAccountId)
+            } else {
+                conversationId to peerAccountId
+            }
+
+            val isGroup = effectiveConvId.startsWith("group_") || effectivePeerId.startsWith("group_")
+            val convIsConfidential = forceConfidential ||
+                conversationDao.isConfidential(effectiveConvId) ||
+                (isGroup && GroupPolicyDao(db).getPolicies(effectiveConvId).isConfidential)
+
+            val normalizedPayload = pollPayload.copy(creatorAccountId = currentAccountId)
+            val wireContent = PollWireCodec.encodePoll(normalizedPayload)
+            val wireText = ConfidentialChatPolicy.wrapOutboundContent(wireContent, convIsConfidential)
+
+            val isOnline = NetworkModule.isOnline(context)
+            val transmit = encryptAndTransmitE2eeFrame(
+                context = context,
+                db = db,
+                effectiveConvId = effectiveConvId,
+                effectivePeerId = effectivePeerId,
+                currentAccountId = currentAccountId,
+                myHandle = myHandle,
+                myDisplayName = myDisplayName,
+                wirePlaintext = wireText
+            )
+            val transmissionSuccess = transmit.transmissionSuccess
+            val seqNumber = transmit.seqNumber
+
+            val msgId = UUID.randomUUID().toString()
+            val now = normalizedPayload.createdAtMs.takeIf { it > 0L } ?: System.currentTimeMillis()
+            val status = if (transmissionSuccess) "SENT" else if (!isOnline) "QUEUED_OFFLINE" else "SENDING"
+            val disappearingSeconds = conversationDao.getDisappearingTimer(effectiveConvId)
+            val expiresAt = if (disappearingSeconds > 0L) now + disappearingSeconds * 1000L else 0L
+
+            val messageRecord = MessageRecord(
+                messageId = msgId,
+                conversationId = effectiveConvId,
+                senderAccountId = currentAccountId,
+                recipientAccountId = effectivePeerId,
+                content = wireContent,
+                timestamp = now,
+                status = status,
+                isOutgoing = true,
+                sequenceNumber = seqNumber,
+                isStarred = false,
+                isPinned = normalizedPayload.autoPin,
+                replyToId = null,
+                senderDisplayName = if (isGroup) "Me" else null,
+                messageType = "POLL",
+                expiresAt = expiresAt,
+                senderUsername = if (isGroup) myHandle else null,
+                isConfidential = convIsConfidential
+            )
+            messageDao.insertMessage(messageRecord)
+            if (normalizedPayload.autoPin) {
+                messageDao.setMessagePinned(effectiveConvId, msgId, true)
+            }
+
+            PollRepository.getInstance().persistPollRecordInDb(
+                db = db,
+                conversationId = effectiveConvId,
+                messageId = msgId,
+                authenticatedSenderId = currentAccountId,
+                isGroup = isGroup,
+                senderIsBlocked = false,
+                payload = normalizedPayload,
+                fallbackTimestampMs = now
+            )
+
+            conversationDao.updateLastMessage(
+                conversationId = effectiveConvId,
+                lastMessage = wireContent,
+                timestamp = now,
+                incrementUnread = false
+            )
+            runCatching {
+                ScheduledMessageRepository.getInstance().onConversationCryptoAdvancedAsync(context, effectiveConvId)
+            }
+
+            val chatMsg = ChatMessage(
+                id = msgId,
+                text = wireContent,
+                senderName = "Me",
+                isFromMe = true,
+                timestamp = formatTime(now),
+                timestampMillis = now,
+                status = if (transmissionSuccess) "SENT" else "FAILED",
+                isDelivered = transmissionSuccess,
+                isRead = false,
+                isEncrypted = true,
+                isStarred = false,
+                isPinned = normalizedPayload.autoPin,
+                replyToId = null,
+                replyToText = null,
+                replyToSender = null,
+                senderDisplayName = if (isGroup) "Me" else null,
+                messageType = "POLL",
+                expiresAt = expiresAt,
+                senderAccountId = currentAccountId,
+                senderUsername = if (isGroup) myHandle else "",
+                isConfidential = convIsConfidential
+            )
+            Result.success(chatMsg)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Transmits an encrypted silent poll control packet (`[[LQVOTE:1|...]]`, `[[LQPOLL_OPT:1|...]]`,
+     * `[[LQPOLL_CLOSE:1|...]]`) without inserting a visible message row.
+     */
+    suspend fun sendSilentPollControl(
+        context: Context,
+        conversationId: String,
+        peerAccountId: String,
+        rawControlPayload: String
+    ): Boolean = withContext(Dispatchers.IO) {
+        try {
+            if (!NetworkModule.isOnline(context)) return@withContext false
+            val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
+            val conversationDao = ConversationDao(db)
+            val sessionManager = SessionManager.getInstance(context)
+
+            val currentAccountId = sessionManager.getAccountId()?.trim()?.takeIf { it.isNotBlank() } ?: "local_user"
+            val localAccount = AccountDao(db).getAccount()
+            val myRawUsername = sessionManager.getUsername()?.takeIf { it.isNotBlank() }
+                ?: localAccount?.username?.takeIf { it.isNotBlank() }
+                ?: currentAccountId
+            val myDisplayName = sessionManager.getDisplayName()?.takeIf { it.isNotBlank() }
+                ?: localAccount?.displayName?.takeIf { it.isNotBlank() }
+                ?: myRawUsername.removePrefix("@")
+            val myHandle = GroupSenderEnvelope.normalizeHandle(myRawUsername, myDisplayName, currentAccountId)
+
+            val rawIsGroup = conversationId.startsWith("group_") || peerAccountId.startsWith("group_")
+            val (effectiveConvId, effectivePeerId) = if (!rawIsGroup &&
+                (conversationId.startsWith("peer_", ignoreCase = true) ||
+                    peerAccountId.startsWith("peer_", ignoreCase = true))
+            ) {
+                healLegacyPeerConversation(context, conversationId, peerAccountId)
+            } else {
+                conversationId to peerAccountId
+            }
+
+            val isGroup = effectiveConvId.startsWith("group_") || effectivePeerId.startsWith("group_")
+            val convIsConfidential = conversationDao.isConfidential(effectiveConvId) ||
+                (isGroup && GroupPolicyDao(db).getPolicies(effectiveConvId).isConfidential)
+            val wireText = ConfidentialChatPolicy.wrapOutboundContent(rawControlPayload, convIsConfidential)
+
+            val transmit = encryptAndTransmitE2eeFrame(
+                context = context,
+                db = db,
+                effectiveConvId = effectiveConvId,
+                effectivePeerId = effectivePeerId,
+                currentAccountId = currentAccountId,
+                myHandle = myHandle,
+                myDisplayName = myDisplayName,
+                wirePlaintext = wireText
+            )
+            if (transmit.transmissionSuccess) {
+                runCatching {
+                    ScheduledMessageRepository.getInstance().onConversationCryptoAdvancedAsync(context, effectiveConvId)
+                }
+            }
+            transmit.transmissionSuccess
+        } catch (_: Exception) {
+            false
         }
     }
 
@@ -4370,6 +4583,20 @@ class MessageRepository(
         }
 
         val cleanText = unwrapped.cleanContent
+        val peerIsBlocked = isBlockedPeerOrUsername(db, peerAccountId)
+        if (PollWireCodec.isPollControlPacket(cleanText)) {
+            PollRepository.getInstance().handleInboundControlPacketInDb(
+                db = db,
+                conversationId = conversationId,
+                authenticatedSenderId = peerAccountId,
+                rawControlContent = cleanText,
+                isGroup = false,
+                senderIsBlocked = peerIsBlocked,
+                nowMs = now
+            )
+            return null
+        }
+
         val mediaProvenance = SovereignChunkCrypto.verifyMediaDescriptorProvenance(
             context = context,
             db = db,
@@ -4382,6 +4609,9 @@ class MessageRepository(
         }
         val convLocked = existingConv?.isConfidential == true || conversationDao.isConfidential(conversationId)
         val msgIsConfidential = unwrapped.isTaggedConfidential || convLocked
+        val decodedPoll = PollWireCodec.decodePoll(cleanText)
+        val resolvedType = if (decodedPoll != null) "POLL" else "TEXT"
+        val resolvedPinned = decodedPoll?.autoPin == true && !peerIsBlocked
         conversationDao.updateLastMessage(conversationId, cleanText, now, incrementUnread = true)
 
         val record = MessageRecord(
@@ -4394,9 +4624,23 @@ class MessageRepository(
             status = "DELIVERED",
             isOutgoing = false,
             sequenceNumber = sequenceNumber,
+            isPinned = resolvedPinned,
+            messageType = resolvedType,
             isConfidential = msgIsConfidential
         )
         messageDao.insertMessage(record)
+        if (decodedPoll != null) {
+            PollRepository.getInstance().persistPollRecordInDb(
+                db = db,
+                conversationId = conversationId,
+                messageId = msgId,
+                authenticatedSenderId = peerAccountId,
+                isGroup = false,
+                senderIsBlocked = peerIsBlocked,
+                payload = decodedPoll,
+                fallbackTimestampMs = now
+            )
+        }
 
         val convTitle = existingConv?.peerDisplayName?.ifBlank { senderDisplayName } ?: senderDisplayName
         runCatching {
@@ -4411,7 +4655,7 @@ class MessageRepository(
             messageText = cleanText,
             isGroup = false,
             timestampMs = now,
-            forceHidePreview = msgIsConfidential
+            forceHidePreview = msgIsConfidential || PollWireCodec.shouldRedactOutsideChat(cleanText)
         )
 
         return ChatMessage(
@@ -4425,6 +4669,8 @@ class MessageRepository(
             isDelivered = true,
             isRead = false,
             isEncrypted = true,
+            isPinned = resolvedPinned,
+            messageType = resolvedType,
             isConfidential = msgIsConfidential
         )
     }
@@ -5102,6 +5348,19 @@ class MessageRepository(
         }
 
         val cleanGroupContent = unwrappedGroup.cleanContent
+        if (PollWireCodec.isPollControlPacket(cleanGroupContent)) {
+            PollRepository.getInstance().handleInboundControlPacketInDb(
+                db = db,
+                conversationId = conversationId,
+                authenticatedSenderId = storedSenderAccountId,
+                rawControlContent = cleanGroupContent,
+                isGroup = true,
+                senderIsBlocked = senderIsBlocked,
+                nowMs = now
+            )
+            return GroupInboundOutcome(message = null, shouldAck = true)
+        }
+
         val groupMediaProvenance = SovereignChunkCrypto.verifyMediaDescriptorProvenance(
             context = context,
             db = db,
@@ -5115,6 +5374,9 @@ class MessageRepository(
         val groupLocked = conversationDao.isConfidential(conversationId) ||
             GroupPolicyDao(db).getPolicies(conversationId).isConfidential
         val msgIsConfidential = unwrappedGroup.isTaggedConfidential || groupLocked
+        val decodedGroupPoll = PollWireCodec.decodePoll(cleanGroupContent)
+        val groupMessageType = if (decodedGroupPoll != null) "POLL" else "TEXT"
+        val groupPollPinned = decodedGroupPoll?.autoPin == true && !senderIsBlocked
 
         val persistedStatus = if (senderIsBlocked) "QUARANTINED" else "DELIVERED"
         val record = MessageRecord(
@@ -5127,11 +5389,25 @@ class MessageRepository(
             status = persistedStatus,
             isOutgoing = false,
             sequenceNumber = sequenceNumber,
+            isPinned = groupPollPinned,
+            messageType = groupMessageType,
             senderDisplayName = storedSenderDisplayName,
             senderUsername = storedSenderUsername,
             isConfidential = msgIsConfidential
         )
         messageDao.insertMessage(record)
+        if (decodedGroupPoll != null) {
+            PollRepository.getInstance().persistPollRecordInDb(
+                db = db,
+                conversationId = conversationId,
+                messageId = msgId,
+                authenticatedSenderId = storedSenderAccountId,
+                isGroup = true,
+                senderIsBlocked = senderIsBlocked,
+                payload = decodedGroupPoll,
+                fallbackTimestampMs = now
+            )
+        }
 
         if (!senderIsBlocked) {
             conversationDao.updateLastMessage(conversationId, cleanGroupContent, now, incrementUnread = true)
@@ -5144,7 +5420,7 @@ class MessageRepository(
                 messageText = cleanGroupContent,
                 isGroup = true,
                 timestampMs = now,
-                forceHidePreview = msgIsConfidential
+                forceHidePreview = msgIsConfidential || PollWireCodec.shouldRedactOutsideChat(cleanGroupContent)
             )
         } else {
             val currentConv = conversationDao.getConversation(conversationId)
@@ -5170,6 +5446,8 @@ class MessageRepository(
                 isDelivered = true,
                 isRead = senderIsBlocked,
                 isEncrypted = true,
+                isPinned = groupPollPinned,
+                messageType = groupMessageType,
                 senderDisplayName = storedSenderDisplayName,
                 senderAccountId = storedSenderAccountId,
                 senderUsername = storedSenderUsername.orEmpty(),
@@ -6578,46 +6856,97 @@ class MessageRepository(
      */
     suspend fun flushQueuedOfflineMessages(context: Context): Int = withContext(Dispatchers.IO) {
         if (!NetworkModule.isOnline(context)) return@withContext 0
+        if (SessionManager.getInstance(context).currentClientState(context) != ClientSessionState.ACTIVE) {
+            return@withContext 0
+        }
 
-        val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
-        val messageDao = MessageDao(db)
-        val query = "SELECT * FROM messages WHERE status IN ('QUEUED_OFFLINE', 'SENDING') ORDER BY timestamp ASC"
-        val pendingMessages = mutableListOf<MessageRecord>()
-        db.rawQuery(query, null).use { cursor ->
-            val confCol = cursor.getColumnIndex("is_confidential")
-            while (cursor.moveToNext()) {
-                pendingMessages.add(
-                    MessageRecord(
-                        messageId = cursor.getString(cursor.getColumnIndexOrThrow("message_id")),
-                        conversationId = cursor.getString(cursor.getColumnIndexOrThrow("conversation_id")),
-                        senderAccountId = cursor.getString(cursor.getColumnIndexOrThrow("sender_account_id")),
-                        recipientAccountId = cursor.getString(cursor.getColumnIndexOrThrow("recipient_account_id")),
-                        content = cursor.getString(cursor.getColumnIndexOrThrow("content")),
-                        timestamp = cursor.getLong(cursor.getColumnIndexOrThrow("timestamp")),
-                        status = cursor.getString(cursor.getColumnIndexOrThrow("status")),
-                        isOutgoing = cursor.getInt(cursor.getColumnIndexOrThrow("is_outgoing")) == 1,
-                        sequenceNumber = cursor.getLong(cursor.getColumnIndexOrThrow("sequence_number")),
-                        isConfidential = confCol >= 0 && !cursor.isNull(confCol) && cursor.getInt(confCol) == 1
+        flushOfflineMutex.withLock {
+            if (!NetworkModule.isOnline(context)) return@withLock 0
+            if (SessionManager.getInstance(context).currentClientState(context) != ClientSessionState.ACTIVE) {
+                return@withLock 0
+            }
+
+            val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
+            val messageDao = MessageDao(db)
+            val query = "SELECT * FROM messages WHERE status IN ('QUEUED_OFFLINE', 'SENDING') ORDER BY timestamp ASC"
+            val pendingMessages = mutableListOf<MessageRecord>()
+            db.rawQuery(query, null).use { cursor ->
+                val confCol = cursor.getColumnIndex("is_confidential")
+                while (cursor.moveToNext()) {
+                    pendingMessages.add(
+                        MessageRecord(
+                            messageId = cursor.getString(cursor.getColumnIndexOrThrow("message_id")),
+                            conversationId = cursor.getString(cursor.getColumnIndexOrThrow("conversation_id")),
+                            senderAccountId = cursor.getString(cursor.getColumnIndexOrThrow("sender_account_id")),
+                            recipientAccountId = cursor.getString(cursor.getColumnIndexOrThrow("recipient_account_id")),
+                            content = cursor.getString(cursor.getColumnIndexOrThrow("content")),
+                            timestamp = cursor.getLong(cursor.getColumnIndexOrThrow("timestamp")),
+                            status = cursor.getString(cursor.getColumnIndexOrThrow("status")),
+                            isOutgoing = cursor.getInt(cursor.getColumnIndexOrThrow("is_outgoing")) == 1,
+                            sequenceNumber = cursor.getLong(cursor.getColumnIndexOrThrow("sequence_number")),
+                            isConfidential = confCol >= 0 && !cursor.isNull(confCol) && cursor.getInt(confCol) == 1
+                        )
                     )
-                )
+                }
             }
-        }
 
-        var flushedCount = 0
-        for (pending in pendingMessages) {
-            val res = sendMessage(
-                context = context,
-                conversationId = pending.conversationId,
-                peerAccountId = pending.recipientAccountId,
-                text = pending.content,
-                forceConfidential = pending.isConfidential
-            )
-            if (res.isSuccess) {
-                messageDao.updateStatus(pending.messageId, "SENT")
-                flushedCount++
+            var flushedCount = 0
+            val sessionManager = SessionManager.getInstance(context)
+            val currentAccountId = sessionManager.getAccountId()?.trim()?.takeIf { it.isNotBlank() } ?: "local_user"
+            val localAccount = AccountDao(db).getAccount()
+            val myRawUsername = sessionManager.getUsername()?.takeIf { it.isNotBlank() }
+                ?: localAccount?.username?.takeIf { it.isNotBlank() }
+                ?: currentAccountId
+            val myDisplayName = sessionManager.getDisplayName()?.takeIf { it.isNotBlank() }
+                ?: localAccount?.displayName?.takeIf { it.isNotBlank() }
+                ?: myRawUsername.removePrefix("@")
+            val myHandle = GroupSenderEnvelope.normalizeHandle(myRawUsername, myDisplayName, currentAccountId)
+
+            for (pending in pendingMessages) {
+                if (PollWireCodec.isPollMessage(pending.content)) {
+                    val rawIsGroup = pending.conversationId.startsWith("group_") || pending.recipientAccountId.startsWith("group_")
+                    val (effectiveConvId, effectivePeerId) = if (!rawIsGroup &&
+                        (pending.conversationId.startsWith("peer_", ignoreCase = true) ||
+                            pending.recipientAccountId.startsWith("peer_", ignoreCase = true))
+                    ) {
+                        healLegacyPeerConversation(context, pending.conversationId, pending.recipientAccountId)
+                    } else {
+                        pending.conversationId to pending.recipientAccountId
+                    }
+                    val wireText = ConfidentialChatPolicy.wrapOutboundContent(pending.content, pending.isConfidential)
+                    val transmitted = runCatching {
+                        encryptAndTransmitE2eeFrame(
+                            context = context,
+                            db = db,
+                            effectiveConvId = effectiveConvId,
+                            effectivePeerId = effectivePeerId,
+                            currentAccountId = currentAccountId,
+                            myHandle = myHandle,
+                            myDisplayName = myDisplayName,
+                            wirePlaintext = wireText
+                        ).transmissionSuccess
+                    }.getOrDefault(false)
+                    if (transmitted) {
+                        messageDao.updateStatus(pending.messageId, "SENT")
+                        flushedCount++
+                    }
+                } else {
+                    val res = sendMessage(
+                        context = context,
+                        conversationId = pending.conversationId,
+                        peerAccountId = pending.recipientAccountId,
+                        text = pending.content,
+                        forceConfidential = pending.isConfidential
+                    )
+                    if (res.isSuccess) {
+                        messageDao.updateStatus(pending.messageId, "SENT")
+                        flushedCount++
+                    }
+                }
             }
+            flushedCount += runCatching { PollRepository.getInstance().flushPendingVotes(context) }.getOrDefault(0)
+            flushedCount
         }
-        flushedCount
     }
 
     /**
@@ -7246,6 +7575,8 @@ class MessageRepository(
     }
 
     companion object {
+        private val flushOfflineMutex = Mutex()
+
         // In-memory registry of locally discovered nearby Lithoq peer hosts (e.g. "192.168.1.50:8082")
         val nearbyPeerMeshRegistry = CopyOnWriteArraySet<String>()
 

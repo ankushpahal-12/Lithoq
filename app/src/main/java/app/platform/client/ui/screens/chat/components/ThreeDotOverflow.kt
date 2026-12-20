@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ScheduleSend
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
@@ -145,7 +146,7 @@ fun ThreeDotOverflowMenu(
                     },
                     leadingIcon = {
                         Icon(
-                            imageVector = Icons.Default.ScheduleSend,
+                            imageVector = Icons.AutoMirrored.Filled.ScheduleSend,
                             contentDescription = "Scheduled messages",
                             tint = if (scheduledCount > 0) primaryTeal else textSecondary,
                             modifier = Modifier.size(19.dp)

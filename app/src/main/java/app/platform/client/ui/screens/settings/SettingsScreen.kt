@@ -15,6 +15,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.automirrored.filled.ScheduleSend
 import androidx.compose.material.icons.filled.Block
 import app.platform.client.ui.screens.settings.components.BlockUserContactScreen
 import androidx.compose.material.icons.filled.*
@@ -39,12 +40,12 @@ import app.platform.client.core.crypto.vault.BackupStoragePreferences
 import app.platform.client.core.database.dao.ScheduledMessageRecord
 import app.platform.client.core.diagnostics.GlobalFaultHandler
 import app.platform.client.repository.ScheduledMessageRepository
-import app.platform.client.core.network.NetworkEnvironmentConfig
 import app.platform.client.core.notifications.SovereignNotificationChannels
 import app.platform.client.core.security.sim.SimBindingManager
+import app.platform.client.core.security.suicide.DuressSecurityManager
+import app.platform.client.ui.screens.AppLockScreen
 import app.platform.client.ui.screens.chat.components.ChatPinSetupBottomSheet
 import app.platform.client.ui.screens.chat.components.PrivacyDiscoveryBottomSheet
-import app.platform.client.ui.screens.components.DebugServerEndpointDialog
 import app.platform.client.ui.screens.components.EmergencyPanicLockDialog
 import app.platform.client.ui.screens.settings.chatBackup.ChatBackupCallbacks
 import app.platform.client.ui.screens.settings.chatBackup.ChatBackupScreen
@@ -112,14 +113,22 @@ fun SettingsScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                viewModel.refreshNotificationState(context)
-                scope.launch { refreshScheduledCount() }
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    viewModel.refreshNotificationState(context)
+                    viewModel.refreshAppLockState(context)
+                    scope.launch { refreshScheduledCount() }
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    viewModel.clearSensitiveTransientSecrets()
+                }
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
+            viewModel.clearSensitiveTransientSecrets()
             viewModel.resetNavigation()
         }
     }
@@ -190,17 +199,17 @@ fun SettingsScreen(
         val isChatBackupBusy = uiState.isUploadingChatBackup || uiState.isDownloadingChatBackup || uiState.isShreddingChatBackup
         when {
             uiState.notifications.showDialog -> viewModel.setNotificationDialogVisible(context, false)
+            uiState.showRecoveryPhraseSheet -> if (!uiState.isVerifyingRecoveryPhrase) {
+                viewModel.dismissRecoveryPhraseExportSheet()
+            }
             uiState.showBackupVaultDialog -> if (!isVaultBusy) viewModel.setBackupVaultDialogVisible(context, false)
             uiState.showChatBackupDialog -> if (!isChatBackupBusy) viewModel.setChatBackupDialogVisible(context, false)
             uiState.showDuressDialog -> if (!uiState.isSavingDuressSettings) viewModel.setDuressDialogVisible(false)
             uiState.showWatchdogDialog -> if (!uiState.isSavingWatchdog) viewModel.setWatchdogDialogVisible(false)
-            uiState.showDevServerDialog -> viewModel.setDevServerDialogVisible(false)
-            uiState.showEnvironmentDialog -> viewModel.setEnvironmentDialogVisible(false)
             uiState.showSimBindingDialog -> if (!uiState.isUpdatingSimBinding && !uiState.isLoadingSimBinding) {
                 viewModel.setSimBindingDialogVisible(context, false)
             }
             uiState.showFaultDiagnosticsSheet -> viewModel.setFaultDiagnosticsSheetVisible(false)
-            uiState.showScreenCaptureSheet -> viewModel.setScreenCaptureSheetVisible(false)
             uiState.showChatPinSetupSheet -> viewModel.setChatPinSetupSheetVisible(false)
             uiState.showPrivacyDiscoverySheet -> viewModel.setPrivacyDiscoverySheetVisible(false)
             uiState.showLogoutConfirmDialog -> viewModel.setLogoutConfirmDialogVisible(false)
@@ -209,6 +218,9 @@ fun SettingsScreen(
             uiState.showDirectP2PConfirmSheet -> viewModel.setDirectP2PConfirmSheetVisible(false)
             uiState.currentDestination == SettingsDestination.CHAT_BACKUP -> {
                 if (!isChatBackupBusy) viewModel.navigateTo(uiState.chatBackupReturnDestination)
+            }
+            uiState.currentDestination == SettingsDestination.APP_LOCK -> {
+                if (!uiState.isSavingDuressSettings) viewModel.navigateBackFromAppLock()
             }
             uiState.currentDestination != SettingsDestination.HOME -> viewModel.navigateTo(SettingsDestination.HOME)
             else -> onBackClick()
@@ -243,13 +255,13 @@ fun SettingsScreen(
                     onOpenLinkedDevices = onOpenLinkedDevices,
                     onOpenEncryptionKeys = { viewModel.navigateTo(SettingsDestination.ENCRYPTION_KEYS) },
                     onOpenChatBackup = { viewModel.openChatBackupScreen(context, SettingsDestination.HOME) },
+                    onOpenAppLock = { viewModel.openAppLockScreen(context, SettingsDestination.HOME) },
                     onOpenCallPrivacy = {
                         viewModel.refreshCallPrivacyState(context)
                         viewModel.navigateTo(SettingsDestination.CALL_PRIVACY)
                     },
                     onOpenBlockedContacts = { viewModel.navigateTo(SettingsDestination.BLOCKED_CONTACTS) },
                     onOpenPrivacyDiscovery = { viewModel.setPrivacyDiscoverySheetVisible(true) },
-                    onOpenTransportAudit = { viewModel.setEnvironmentDialogVisible(true, context) },
                     onOpenSimBinding = { viewModel.setSimBindingDialogVisible(context, true) },
                     onOpenNotifications = { viewModel.setNotificationDialogVisible(context, true) },
                     onUnmuteNotifications = { viewModel.unmuteNotifications(context) },
@@ -257,7 +269,6 @@ fun SettingsScreen(
                     activeScheduledCount = activeScheduledCount,
                     onOpenSavedScheduledMessages = onOpenSavedScheduledMessages,
                     onOpenWatchdog = { viewModel.setWatchdogDialogVisible(true) },
-                    onOpenScreenCapture = { viewModel.setScreenCaptureSheetVisible(true) },
                     faultCount = recordedFaults.size,
                     onOpenFaultDiagnostics = { viewModel.setFaultDiagnosticsSheetVisible(true) },
                     onOpenPanicLock = { viewModel.setPanicLockDialogVisible(true) },
@@ -271,8 +282,9 @@ fun SettingsScreen(
                     uiState = uiState,
                     onBackClick = { viewModel.navigateTo(SettingsDestination.HOME) },
                     onOpenBackupVault = { viewModel.setBackupVaultDialogVisible(context, true) },
+                    onOpenRecoveryPhraseExport = { viewModel.openRecoveryPhraseExportSheet(context) },
                     onOpenChatBackup = { viewModel.openChatBackupScreen(context, SettingsDestination.ENCRYPTION_KEYS) },
-                    onOpenDuressPin = { viewModel.setDuressDialogVisible(true) }
+                    onOpenDuressPin = { viewModel.openAppLockScreen(context, SettingsDestination.ENCRYPTION_KEYS) }
                 )
             }
 
@@ -359,6 +371,19 @@ fun SettingsScreen(
                     onOpenChatRequested = onOpenBlockedUserChat
                 )
             }
+
+            SettingsDestination.APP_LOCK -> {
+                AppLockScreen(
+                    uiState = uiState,
+                    onBackClick = { viewModel.navigateBackFromAppLock() },
+                    onToggleMasterAppLock = { wantEnabled -> viewModel.onAppLockMasterToggle(wantEnabled) },
+                    onSelectTimeout = { timeout -> viewModel.selectAppLockTimeout(context, timeout) },
+                    onOpenChangeAppLockPin = { viewModel.openAppLockModal(AppLockSheetMode.CHANGE_PIN) },
+                    onToggleBiometricUnlock = { enabled -> viewModel.toggleBiometricUnlock(context, enabled) },
+                    onOpenConfigureDuressPin = { viewModel.openAppLockModal(AppLockSheetMode.SET_DURESS) },
+                    onOpenRemoveDuressPinOnly = { viewModel.openAppLockModal(AppLockSheetMode.REMOVE_DURESS) }
+                )
+            }
         }
     }
 
@@ -369,6 +394,7 @@ fun SettingsScreen(
     if (uiState.notifications.showDialog) {
         NotificationSettingsDialog(
             state = uiState.notifications,
+            appLockEnabled = uiState.isAppLockEnabled,
             onDismiss = { viewModel.setNotificationDialogVisible(context, false) },
             onToggleNotifications = { viewModel.toggleNotificationsEnabled(context, it) },
             onSelectMutePreset = { viewModel.selectMutePresetHours(it) },
@@ -404,7 +430,13 @@ fun SettingsScreen(
         viewModel = viewModel
     )
 
-    DuressPinBottomSheet(
+    RecoveryPhraseExportBottomSheet(
+        context = context,
+        uiState = uiState,
+        viewModel = viewModel
+    )
+
+    AppLockBottomSheets(
         context = context,
         uiState = uiState,
         viewModel = viewModel
@@ -418,12 +450,6 @@ fun SettingsScreen(
         onSelectHours = { viewModel.updateWatchdogHours(context, it) }
     )
 
-    TransportAuditBottomSheet(
-        uiState = uiState,
-        onOpenDevServerUrls = { viewModel.setDevServerDialogVisible(true, context) },
-        onDismiss = { viewModel.setEnvironmentDialogVisible(false) }
-    )
-
     SimBindingBottomSheet(
         context = context,
         uiState = uiState,
@@ -431,27 +457,6 @@ fun SettingsScreen(
         onRequestPhonePermissions = {
             simPermissionLauncher.launch(SimBindingManager.getRequiredRuntimePermissions())
         }
-    )
-
-    if (NetworkEnvironmentConfig.isDebugBuild && uiState.showDevServerDialog) {
-        DebugServerEndpointDialog(
-            isOpen = true,
-            initialIdentityUrl = uiState.identityBaseUrl,
-            initialMessagingUrl = uiState.messagingBaseUrl,
-            initialFileUrl = uiState.fileBaseUrl,
-            onDismiss = { viewModel.setDevServerDialogVisible(false) },
-            onSave = { newId, newMsg, newFile ->
-                viewModel.saveDevServerUrls(context, newId, newMsg, newFile)
-            },
-            onReset = {
-                viewModel.resetDevServerUrls(context)
-            }
-        )
-    }
-
-    ScreenCaptureShieldBottomSheet(
-        isOpen = uiState.showScreenCaptureSheet,
-        onDismiss = { viewModel.setScreenCaptureSheetVisible(false) }
     )
 
     FaultDiagnosticsBottomSheet(
@@ -479,6 +484,11 @@ fun SettingsScreen(
     DeactivateAccountBottomSheet(
         isOpen = uiState.showDeactivateDialog,
         isDeactivating = uiState.isDeactivating,
+        pin = uiState.deactivatePinInput,
+        isPinVisible = uiState.isDeactivatePinVisible,
+        errorMessage = uiState.deactivateError,
+        onPinChange = { viewModel.onDeactivatePinChanged(it) },
+        onTogglePinVisibility = { viewModel.toggleDeactivatePinVisibility() },
         onDismiss = { viewModel.setDeactivateDialogVisible(false) },
         onConfirmDeactivate = { viewModel.deactivateAccount(context, onLogoutComplete) }
     )
@@ -533,8 +543,8 @@ private fun SettingsHomeContent(
     onOpenLinkedDevices: () -> Unit,
     onOpenEncryptionKeys: () -> Unit,
     onOpenChatBackup: () -> Unit,
+    onOpenAppLock: () -> Unit = {},
     onOpenCallPrivacy: () -> Unit,
-    onOpenTransportAudit: () -> Unit,
     onOpenSimBinding: () -> Unit,
     onOpenNotifications: () -> Unit,
     onUnmuteNotifications: () -> Unit,
@@ -542,7 +552,6 @@ private fun SettingsHomeContent(
     activeScheduledCount: Int = 0,
     onOpenSavedScheduledMessages: () -> Unit = {},
     onOpenWatchdog: () -> Unit,
-    onOpenScreenCapture: () -> Unit,
     faultCount: Int,
     onOpenFaultDiagnostics: () -> Unit,
     onOpenBlockedContacts: () -> Unit,
@@ -696,7 +705,7 @@ private fun SettingsHomeContent(
                     onClick = onOpenSavedReminders
                 )
                 SettingsRowItem(
-                    icon = Icons.Default.ScheduleSend,
+                    icon = Icons.AutoMirrored.Filled.ScheduleSend,
                     title = "Scheduled messages",
                     badgeText = if (activeScheduledCount > 0) "$activeScheduledCount active" else "Local",
                     badgeContainerColor = tealSoft,
@@ -709,6 +718,39 @@ private fun SettingsHomeContent(
 
             // 3. TRANSPORT & PRIVACY
             SettingsCategoryCard(title = "PRIVACY & SECURITY", borderColor = borderLight) {
+                val appLockPalette = resolveRowColors(
+                    isDanger = false,
+                    isWarning = uiState.isAppLockEnabled && uiState.isDuressPinConfigured,
+                    isActive = uiState.isAppLockEnabled && !uiState.isDuressPinConfigured,
+                    crimsonRed = crimsonRed,
+                    crimsonBg = crimsonBg,
+                    amberWarning = amberWarning,
+                    amberBg = amberBg,
+                    emeraldActive = emeraldActive,
+                    emeraldBg = emeraldBg,
+                    primaryTeal = primaryTeal,
+                    tealSoft = tealSoft
+                )
+                val shortTimeout = when (uiState.appLockTimeout) {
+                    DuressSecurityManager.AppLockTimeout.IMMEDIATE -> "Now"
+                    DuressSecurityManager.AppLockTimeout.ONE_MINUTE -> "1 min"
+                    DuressSecurityManager.AppLockTimeout.FIVE_MINUTES -> "5 min"
+                    DuressSecurityManager.AppLockTimeout.FIFTEEN_MINUTES -> "15 min"
+                }
+                SettingsRowItem(
+                    icon = if (uiState.isAppLockEnabled) Icons.Default.Lock else Icons.Default.LockOpen,
+                    title = "App lock",
+                    badgeText = when {
+                        uiState.isAppLockEnabled && uiState.isDuressPinConfigured -> "Duress • $shortTimeout"
+                        uiState.isAppLockEnabled -> "On • $shortTimeout"
+                        else -> "Off"
+                    },
+                    badgeContainerColor = appLockPalette.bg,
+                    badgeTextColor = appLockPalette.fg,
+                    iconTint = appLockPalette.fg,
+                    iconBgColor = appLockPalette.bg,
+                    onClick = onOpenAppLock
+                )
                 val discoveryBadge = when {
                     !uiState.chatPinSet -> "Set PIN"
                     uiState.phoneDiscoveryEnabled -> "Phone On"
@@ -736,16 +778,6 @@ private fun SettingsHomeContent(
                     iconTint = if (relayOnly) emeraldActive else amberWarning,
                     iconBgColor = if (relayOnly) emeraldBg else amberBg,
                     onClick = onOpenCallPrivacy
-                )
-                SettingsRowItem(
-                    icon = Icons.Default.VerifiedUser,
-                    title = "Transport audit",
-                    badgeText = if (uiState.isEnvironmentClean) "Clean" else "${uiState.environmentWarnings.size} Alert",
-                    badgeContainerColor = if (uiState.isEnvironmentClean) emeraldBg else amberBg,
-                    badgeTextColor = if (uiState.isEnvironmentClean) emeraldActive else amberWarning,
-                    iconTint = if (uiState.isEnvironmentClean) emeraldActive else amberWarning,
-                    iconBgColor = if (uiState.isEnvironmentClean) emeraldBg else amberBg,
-                    onClick = onOpenTransportAudit
                 )
                 val simStatus = uiState.simBindingStatus
                 val simSwapAlert = simStatus?.status == "SWAP_DETECTED"
@@ -789,16 +821,6 @@ private fun SettingsHomeContent(
                     onClick = onOpenWatchdog
                 )
                 SettingsRowItem(
-                    icon = Icons.Default.VisibilityOff,
-                    title = "Capture protection",
-                    badgeText = "Active",
-                    badgeContainerColor = emeraldBg,
-                    badgeTextColor = emeraldActive,
-                    iconTint = emeraldActive,
-                    iconBgColor = emeraldBg,
-                    onClick = onOpenScreenCapture
-                )
-                SettingsRowItem(
                     icon = Icons.Default.Block,
                     title = "Blocked contacts",
                     badgeText = if (uiState.blockedUsersCount > 0) "${uiState.blockedUsersCount}" else null,
@@ -808,16 +830,18 @@ private fun SettingsHomeContent(
                     iconBgColor = if (uiState.blockedUsersCount > 0) Color(0xFFFEF2F2) else tealSoft,
                     onClick = onOpenBlockedContacts
                 )
-                SettingsRowItem(
-                    icon = Icons.Default.ErrorOutline,
-                    title = "Diagnostics log",
-                    badgeText = if (faultCount == 0) "Healthy" else "$faultCount Fault",
-                    badgeContainerColor = if (faultCount == 0) emeraldBg else amberBg,
-                    badgeTextColor = if (faultCount == 0) emeraldActive else amberWarning,
-                    iconTint = if (faultCount == 0) emeraldActive else amberWarning,
-                    iconBgColor = if (faultCount == 0) emeraldBg else amberBg,
-                    onClick = onOpenFaultDiagnostics
-                )
+                if (faultCount > 0) {
+                    SettingsRowItem(
+                        icon = Icons.Default.ErrorOutline,
+                        title = "Diagnostics log",
+                        badgeText = "$faultCount Fault",
+                        badgeContainerColor = amberBg,
+                        badgeTextColor = amberWarning,
+                        iconTint = amberWarning,
+                        iconBgColor = amberBg,
+                        onClick = onOpenFaultDiagnostics
+                    )
+                }
             }
 
             // 4. EMERGENCY & SESSION

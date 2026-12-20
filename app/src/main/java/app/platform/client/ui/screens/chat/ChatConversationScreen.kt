@@ -42,6 +42,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ScheduleSend
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -53,8 +54,10 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -67,6 +70,11 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import app.platform.client.core.database.dao.GroupPolicyRecord
+import app.platform.client.core.database.polls.CreatePollDraft
+import app.platform.client.core.database.polls.PollLimits
+import app.platform.client.core.database.polls.PollMode
+import app.platform.client.core.database.polls.PollUiSummary
+import app.platform.client.core.database.polls.PollWireCodec
 import app.platform.client.core.database.remainders.ReminderRuleCalculator
 import app.platform.client.core.database.remainders.ReminderScheduleSpec
 import app.platform.client.core.database.remainders.ReminderSuggestion
@@ -79,6 +87,9 @@ import app.platform.client.core.notifications.PushNotificationCoordinator
 import app.platform.client.core.security.privacy.ConfidentialChatPolicy
 import app.platform.client.core.security.privacy.DisplayPrivacyShield
 import app.platform.client.core.session.SessionManager
+import app.platform.client.core.text.LithoqRichTextCodec
+import app.platform.client.core.text.LithoqStyleFlag
+import app.platform.client.core.text.LithoqTextSpan
 import app.platform.client.ui.screens.chat.components.*
 import app.platform.client.ui.screens.chat.components.group.ContactListScreen
 import app.platform.client.ui.screens.chat.components.group.GroupInfoModal
@@ -91,6 +102,12 @@ import app.platform.client.ui.screens.chat.scheduled.SavedScheduledMessagesScree
 import app.platform.client.ui.screens.chat.scheduled.ScheduleMessageBottomSheet
 import app.platform.client.ui.screens.chat.scheduled.ScheduleMessageSheetTarget
 import app.platform.client.ui.screens.chat.settings.MessageFunctions
+import app.platform.client.ui.screens.polls.CreatePollScreen
+import app.platform.client.ui.screens.polls.PinnedPollBanner
+import app.platform.client.ui.screens.polls.PollMessageBubble
+import app.platform.client.ui.screens.polls.SuggestOptionBottomSheet
+import app.platform.client.ui.screens.polls.ViewVotesBottomSheet
+import app.platform.client.ui.screens.polls.VoteNoteBottomSheet
 import app.platform.client.ui.screens.profile.PeerProfileNavTarget
 import app.platform.client.ui.screens.profile.UserProfileOverlay
 import app.platform.client.ui.screens.settings.components.SettingsBottomSheet
@@ -240,6 +257,7 @@ fun ChatConversationScreen(
         uiState = uiState,
         onBackClick = onBackClick,
         onInputTextChanged = { viewModel.onInputTextChanged(it) },
+        onToggleInputFormat = { start, end, flag -> viewModel.toggleInputFormatStyle(start, end, flag) },
         onSendMessage = { viewModel.sendMessage(context) },
         onAttachClick = { viewModel.setAttachmentSheetVisible(true) },
         onDismissAttachmentSheet = { viewModel.setAttachmentSheetVisible(false) },
@@ -436,7 +454,32 @@ fun ChatConversationScreen(
         onPauseDemoSchedule = { scheduleId -> viewModel.pauseDemoSchedule(context, scheduleId) },
         onResumeDemoSchedule = { scheduleId -> viewModel.resumeDemoSchedule(context, scheduleId) },
         onSkipDemoSchedule = { scheduleId -> viewModel.skipDemoSchedule(context, scheduleId) },
-        onDeleteDemoSchedule = { scheduleId -> viewModel.deleteDemoSchedule(context, scheduleId) }
+        onDeleteDemoSchedule = { scheduleId -> viewModel.deleteDemoSchedule(context, scheduleId) },
+        onOpenCreatePoll = { viewModel.openCreatePollFlow(context) },
+        onHandleCreatePollBack = { viewModel.handleCreatePollBack() },
+        onSelectCreatePollMode = { viewModel.selectCreatePollMode(it) },
+        onJumpCreatePollStep = { viewModel.jumpToCreatePollStep(it) },
+        onUpdateCreatePollQuestion = { viewModel.updateCreatePollQuestion(it) },
+        onUpdateCreatePollChoiceCap = { viewModel.updateCreatePollChoiceCap(it) },
+        onAddCreatePollOption = { viewModel.addCreatePollOption() },
+        onRemoveCreatePollOption = { viewModel.removeCreatePollOption(it) },
+        onUpdateCreatePollOptionText = { idx, value -> viewModel.updateCreatePollOptionText(idx, value) },
+        onUpdateCreatePollDraft = { viewModel.updateCreatePollDraft(it) },
+        onCreateAndStagePoll = { viewModel.createAndStagePollWithLoader(context) },
+        onSendStagedPoll = { viewModel.sendStagedPollToChat(context) },
+        onTogglePollVote = { pollId, optionId -> viewModel.togglePollVoteOption(context, pollId, optionId) },
+        onOpenViewVotes = { viewModel.openViewVotesSheet(it) },
+        onDismissViewVotes = { viewModel.dismissViewVotesSheet() },
+        onOpenVoteNote = { viewModel.openVoteNoteSheet(it) },
+        onDismissVoteNote = { viewModel.dismissVoteNoteSheet() },
+        onSaveVoteNote = { pollId, note -> viewModel.savePollVoteNote(context, pollId, note) },
+        onOpenSuggestPollOption = { viewModel.openSuggestPollOptionSheet(it) },
+        onDismissSuggestPollOption = { viewModel.dismissSuggestPollOptionSheet() },
+        onSubmitSuggestedPollOption = { pollId, label -> viewModel.submitSuggestedPollOption(context, pollId, label) },
+        onClosePollNow = { viewModel.closePollNow(context, it) },
+        onPinWinningPollDecision = { viewModel.pinWinningPollDecision(context, it) },
+        onScheduleReminderForPollWinner = { viewModel.scheduleReminderForPollWinner(context, it) },
+        onClearFocusedMessage = { viewModel.clearFocusedMessage() }
     )
 }
 
@@ -446,6 +489,7 @@ fun ChatConversationContent(
     uiState: ChatUiState,
     onBackClick: () -> Unit,
     onInputTextChanged: (String) -> Unit = {},
+    onToggleInputFormat: (Int, Int, Int) -> Unit = { _, _, _ -> },
     onSendMessage: () -> Unit = {},
     onAttachClick: () -> Unit = {},
     onDismissAttachmentSheet: () -> Unit = {},
@@ -549,7 +593,32 @@ fun ChatConversationContent(
     onPauseDemoSchedule: (String) -> Unit = {},
     onResumeDemoSchedule: (String) -> Unit = {},
     onSkipDemoSchedule: (String) -> Unit = {},
-    onDeleteDemoSchedule: (String) -> Unit = {}
+    onDeleteDemoSchedule: (String) -> Unit = {},
+    onOpenCreatePoll: () -> Unit = {},
+    onHandleCreatePollBack: () -> Unit = {},
+    onSelectCreatePollMode: (PollMode) -> Unit = {},
+    onJumpCreatePollStep: (CreatePollStep) -> Unit = {},
+    onUpdateCreatePollQuestion: (String) -> Unit = {},
+    onUpdateCreatePollChoiceCap: (Int) -> Unit = {},
+    onAddCreatePollOption: () -> Unit = {},
+    onRemoveCreatePollOption: (Int) -> Unit = {},
+    onUpdateCreatePollOptionText: (Int, String) -> Unit = { _, _ -> },
+    onUpdateCreatePollDraft: ((CreatePollDraft) -> CreatePollDraft) -> Unit = {},
+    onCreateAndStagePoll: () -> Unit = {},
+    onSendStagedPoll: () -> Unit = {},
+    onTogglePollVote: (String, String) -> Unit = { _, _ -> },
+    onOpenViewVotes: (String) -> Unit = {},
+    onDismissViewVotes: () -> Unit = {},
+    onOpenVoteNote: (String) -> Unit = {},
+    onDismissVoteNote: () -> Unit = {},
+    onSaveVoteNote: (String, String) -> Unit = { _, _ -> },
+    onOpenSuggestPollOption: (String) -> Unit = {},
+    onDismissSuggestPollOption: () -> Unit = {},
+    onSubmitSuggestedPollOption: (String, String) -> Unit = { _, _ -> },
+    onClosePollNow: (String) -> Unit = {},
+    onPinWinningPollDecision: (PollUiSummary) -> Unit = {},
+    onScheduleReminderForPollWinner: (PollUiSummary) -> Unit = {},
+    onClearFocusedMessage: () -> Unit = {}
 ) {
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
@@ -566,6 +635,27 @@ fun ChatConversationContent(
     var showOverflowBlockConfirm by remember { mutableStateOf(false) }
     var showTurnOffConfidentialConfirm by remember { mutableStateOf(false) }
     var memberProfileTarget by remember { mutableStateOf<PeerProfileNavTarget?>(null) }
+
+    var composerFieldValue by remember(uiState.peerId) {
+        mutableStateOf(
+            TextFieldValue(
+                text = uiState.inputText,
+                selection = TextRange(uiState.inputText.length)
+            )
+        )
+    }
+    LaunchedEffect(uiState.inputText) {
+        if (composerFieldValue.text != uiState.inputText) {
+            val clampedSel = TextRange(
+                composerFieldValue.selection.start.coerceIn(0, uiState.inputText.length),
+                composerFieldValue.selection.end.coerceIn(0, uiState.inputText.length)
+            )
+            composerFieldValue = TextFieldValue(
+                text = uiState.inputText,
+                selection = if (uiState.inputText.isEmpty()) TextRange.Zero else clampedSel
+            )
+        }
+    }
 
     val canManageConfidential = remember(uiState.isGroup, uiState.groupMembers) {
         if (!uiState.isGroup) {
@@ -584,10 +674,13 @@ fun ChatConversationContent(
         if (!uiState.isGroup) {
             true
         } else if (uiState.groupPolicies.sendMessagesRole == "ADMINS") {
-            uiState.groupMembers.any {
-                (it.id == "self" || it.role == GroupRole.OWNER) &&
-                    (it.role == GroupRole.OWNER || it.role == GroupRole.ADMIN)
+            val myId = SessionManager.getInstance(context).getAccountId().orEmpty()
+            val myMember = uiState.groupMembers.firstOrNull {
+                (myId.isNotBlank() && it.id == myId) || it.id == "self"
             }
+            myMember == null ||
+                myMember.role == GroupRole.OWNER ||
+                myMember.role == GroupRole.ADMIN
         } else {
             true
         }
@@ -654,6 +747,10 @@ fun ChatConversationContent(
                     expandedBlockedClusterKeys[entry.clusterKey] = true
                 }
                 listState.animateScrollToItem(index)
+                if (!uiState.isSearchActive) {
+                    kotlinx.coroutines.delay(1600L)
+                    onClearFocusedMessage()
+                }
             }
         }
     }
@@ -706,7 +803,14 @@ fun ChatConversationContent(
                     if (searchActive) {
                         val searchMatches = remember(uiState.searchQuery, uiState.messages) {
                             if (uiState.searchQuery.isBlank()) emptyList()
-                            else uiState.messages.filter { it.text.contains(uiState.searchQuery, ignoreCase = true) }
+                            else uiState.messages.filter {
+                                val textBody = if (PollWireCodec.isPollMessage(it.text)) {
+                                    PollWireCodec.copyableText(it.text)
+                                } else {
+                                    LithoqRichTextCodec.plainText(it.text)
+                                }
+                                textBody.contains(uiState.searchQuery, ignoreCase = true)
+                            }
                         }
 
                         SearchMessageTopBar(
@@ -948,15 +1052,26 @@ fun ChatConversationContent(
                 if (uiState.pinnedMessage != null && !uiState.isSearchActive) {
                     val pinnedIsBlocked = uiState.isGroup &&
                         isMessageFromBlockedMember(uiState.pinnedMessage, uiState.blockedGroupIdentifiers)
-                    PinnedMessageBanner(
-                        pinnedMessage = uiState.pinnedMessage,
-                        onUnpinClick = { onTogglePin(uiState.pinnedMessage) },
-                        primaryTeal = primaryTeal,
-                        textPrimary = textPrimary,
-                        cardWhite = cardWhite,
-                        borderLight = borderLight,
-                        isBlockedSender = pinnedIsBlocked
-                    )
+                    val pinnedPoll = uiState.pinnedPollSummary?.takeIf {
+                        it.poll.messageId == uiState.pinnedMessage.id
+                    }
+                    if (pinnedPoll != null && !pinnedIsBlocked) {
+                        PinnedPollBanner(
+                            summary = pinnedPoll,
+                            onJumpToPoll = { onJumpToMessageById(uiState.pinnedMessage.id) },
+                            onUnpinClick = { onTogglePin(uiState.pinnedMessage) }
+                        )
+                    } else {
+                        PinnedMessageBanner(
+                            pinnedMessage = uiState.pinnedMessage,
+                            onUnpinClick = { onTogglePin(uiState.pinnedMessage) },
+                            primaryTeal = primaryTeal,
+                            textPrimary = textPrimary,
+                            cardWhite = cardWhite,
+                            borderLight = borderLight,
+                            isBlockedSender = pinnedIsBlocked
+                        )
+                    }
                 }
 
                 AnimatedVisibility(
@@ -979,7 +1094,7 @@ fun ChatConversationContent(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.ScheduleSend,
+                                    imageVector = Icons.AutoMirrored.Filled.ScheduleSend,
                                     contentDescription = null,
                                     tint = primaryTeal,
                                     modifier = Modifier.size(15.dp)
@@ -1079,6 +1194,39 @@ fun ChatConversationContent(
                         }
                     }
                 } else {
+                    if (canSendMessages && !uiState.isRecordingVoice) {
+                        val textLen = composerFieldValue.text.length
+                        val selStart = minOf(composerFieldValue.selection.start, composerFieldValue.selection.end)
+                            .coerceIn(0, textLen)
+                        val selEnd = maxOf(composerFieldValue.selection.start, composerFieldValue.selection.end)
+                            .coerceIn(0, textLen)
+                        val hasSelection = !composerFieldValue.selection.collapsed && selEnd > selStart
+
+                        LithoqSelectionFormatStrip(
+                            visible = hasSelection,
+                            isBoldActive = hasSelection && LithoqRichTextCodec.isRangeFullyStyled(
+                                spans = uiState.inputFormatSpans,
+                                start = selStart,
+                                end = selEnd,
+                                styleFlag = LithoqStyleFlag.BOLD,
+                                maxLen = textLen
+                            ),
+                            isItalicActive = hasSelection && LithoqRichTextCodec.isRangeFullyStyled(
+                                spans = uiState.inputFormatSpans,
+                                start = selStart,
+                                end = selEnd,
+                                styleFlag = LithoqStyleFlag.ITALIC,
+                                maxLen = textLen
+                            ),
+                            onToggleBold = { onToggleInputFormat(selStart, selEnd, LithoqStyleFlag.BOLD) },
+                            onToggleItalic = { onToggleInputFormat(selStart, selEnd, LithoqStyleFlag.ITALIC) },
+                            primaryTeal = primaryTeal,
+                            modifier = Modifier
+                                .align(Alignment.CenterHorizontally)
+                                .padding(bottom = 2.dp)
+                        )
+                    }
+
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1149,15 +1297,25 @@ fun ChatConversationContent(
                                                 overflow = TextOverflow.Ellipsis
                                             )
                                         }
+                                        val richVisualTransformation = remember(uiState.inputFormatSpans) {
+                                            LithoqRichVisualTransformation(uiState.inputFormatSpans)
+                                        }
                                         BasicTextField(
-                                            value = uiState.inputText,
-                                            onValueChange = onInputTextChanged,
+                                            value = composerFieldValue,
+                                            onValueChange = { nextValue ->
+                                                val textChanged = nextValue.text != composerFieldValue.text
+                                                composerFieldValue = nextValue
+                                                if (textChanged) {
+                                                    onInputTextChanged(nextValue.text)
+                                                }
+                                            },
                                             enabled = canSendMessages,
                                             textStyle = TextStyle(
                                                 fontSize = 13.5.sp,
                                                 color = textPrimary,
                                                 lineHeight = 18.sp
                                             ),
+                                            visualTransformation = richVisualTransformation,
                                             cursorBrush = SolidColor(primaryTeal),
                                             maxLines = 4,
                                             modifier = Modifier.fillMaxWidth()
@@ -1307,7 +1465,7 @@ fun ChatConversationContent(
                                         },
                                         leadingIcon = {
                                             Icon(
-                                                imageVector = Icons.Default.ScheduleSend,
+                                                imageVector = Icons.AutoMirrored.Filled.ScheduleSend,
                                                 contentDescription = null,
                                                 tint = primaryTeal,
                                                 modifier = Modifier.size(20.dp)
@@ -1571,7 +1729,35 @@ fun ChatConversationContent(
                                         )
                                         entry.messages.forEach { quarantinedMsg ->
                                             val isFocusedMatch = quarantinedMsg.id == uiState.focusedMessageId
-                                            ReceivedMessageBubble(
+                                            if (quarantinedMsg.messageType == "POLL" || PollWireCodec.isPollMessage(quarantinedMsg.text)) {
+                                                PollMessageBubble(
+                                                    message = quarantinedMsg,
+                                                    summary = uiState.pollSummariesByMessageId[quarantinedMsg.id],
+                                                    isGroup = uiState.isGroup,
+                                                    searchQuery = currentQuery,
+                                                    isSearchFocused = isFocusedMatch,
+                                                    isBlockedSender = true,
+                                                    hasReminder = uiState.activeReminderMessageIds.contains(quarantinedMsg.id),
+                                                    onVoteOptionClick = onTogglePollVote,
+                                                    onViewVotesClick = onOpenViewVotes,
+                                                    onWhyNoteClick = onOpenVoteNote,
+                                                    onSuggestOptionClick = onOpenSuggestPollOption,
+                                                    onLongPress = onMessageLongPress,
+                                                    onSenderClick = if (uiState.isGroup) {
+                                                        { clickedMsg ->
+                                                            resolveGroupBubbleSenderTarget(
+                                                                message = clickedMsg,
+                                                                groupMembers = uiState.groupMembers,
+                                                                groupPeerId = uiState.peerId,
+                                                                blockedIdentifiers = uiState.blockedGroupIdentifiers
+                                                            )?.let { target ->
+                                                                memberProfileTarget = target
+                                                            }
+                                                        }
+                                                    } else null
+                                                )
+                                            } else {
+                                                ReceivedMessageBubble(
                                                 message = quarantinedMsg,
                                                 cardWhite = cardWhite,
                                                 textPrimary = textPrimary,
@@ -1622,6 +1808,7 @@ fun ChatConversationContent(
                                                     }
                                                 }
                                             )
+                                            }
                                         }
                                     }
                                 }
@@ -1640,7 +1827,34 @@ fun ChatConversationContent(
                                     )
                                 } else {
                                     Column(modifier = Modifier.fillMaxWidth()) {
-                                        if (message.isFromMe) {
+                                        if (message.messageType == "POLL" || PollWireCodec.isPollMessage(message.text)) {
+                                            PollMessageBubble(
+                                                message = message,
+                                                summary = uiState.pollSummariesByMessageId[message.id],
+                                                isGroup = uiState.isGroup,
+                                                searchQuery = currentQuery,
+                                                isSearchFocused = isFocusedMatch,
+                                                isBlockedSender = entry.isBlockedSender,
+                                                hasReminder = hasReminder,
+                                                onVoteOptionClick = onTogglePollVote,
+                                                onViewVotesClick = onOpenViewVotes,
+                                                onWhyNoteClick = onOpenVoteNote,
+                                                onSuggestOptionClick = onOpenSuggestPollOption,
+                                                onLongPress = onMessageLongPress,
+                                                onSenderClick = if (uiState.isGroup && !message.isFromMe) {
+                                                    { clickedMsg ->
+                                                        resolveGroupBubbleSenderTarget(
+                                                            message = clickedMsg,
+                                                            groupMembers = uiState.groupMembers,
+                                                            groupPeerId = uiState.peerId,
+                                                            blockedIdentifiers = uiState.blockedGroupIdentifiers
+                                                        )?.let { target ->
+                                                            memberProfileTarget = target
+                                                        }
+                                                    }
+                                                } else null
+                                            )
+                                        } else if (message.isFromMe) {
                                             SentMessageBubble(
                                                 message = message,
                                                 tealGradient = tealGradient,
@@ -1754,7 +1968,7 @@ fun ChatConversationContent(
                                                 null
                                             } else {
                                                 ReminderRuleCalculator.suggestReminder(
-                                                    messageText = message.text,
+                                                    messageText = LithoqRichTextCodec.plainText(message.text),
                                                     nowMs = nowMs,
                                                     expiresAtMs = message.expiresAt,
                                                     isConfidential = false,
@@ -1880,6 +2094,7 @@ fun ChatConversationContent(
         onGalleryClick = onGalleryOptionClick,
         onCameraClick = onCameraOptionClick,
         onAudioClick = onAudioOptionClick,
+        onPollClick = onOpenCreatePoll,
         isViewOnceEnabled = uiState.isViewOnceUploadEnabled,
         onViewOnceToggle = onViewOnceToggle,
         isStrictFlattenPdfEnabled = uiState.isStrictFlattenPdfEnabled,
@@ -2028,17 +2243,6 @@ fun ChatConversationContent(
         textSecondary = textSecondary
     )
 
-    SetReminderBottomSheet(
-        target = uiState.reminderSheetTarget,
-        onDismiss = onDismissReminderSheet,
-        onSaveReminder = onSaveReminder,
-        onDeleteReminder = onDeleteReminder,
-        primaryTeal = primaryTeal,
-        cardWhite = cardWhite,
-        textPrimary = textPrimary,
-        textSecondary = textSecondary
-    )
-
     val isDemoChatSession = remember(uiState.peerId, context) {
         val sm = SessionManager.getInstance(context)
         uiState.peerId.startsWith("demo_") ||
@@ -2071,11 +2275,11 @@ fun ChatConversationContent(
         borderLight = borderLight
     )
 
-    ScheduleMessageBottomSheet(
-        target = uiState.scheduleSheetTarget,
-        onDismiss = onDismissScheduleSheet,
-        onSaveSchedule = onSaveScheduledMessage,
-        onDeleteSchedule = onDeleteScheduledMessage,
+    SetReminderBottomSheet(
+        target = uiState.reminderSheetTarget,
+        onDismiss = onDismissReminderSheet,
+        onSaveReminder = onSaveReminder,
+        onDeleteReminder = onDeleteReminder,
         primaryTeal = primaryTeal,
         cardWhite = cardWhite,
         textPrimary = textPrimary,
@@ -2100,6 +2304,17 @@ fun ChatConversationContent(
         textPrimary = textPrimary,
         textSecondary = textSecondary,
         borderLight = borderLight
+    )
+
+    ScheduleMessageBottomSheet(
+        target = uiState.scheduleSheetTarget,
+        onDismiss = onDismissScheduleSheet,
+        onSaveSchedule = onSaveScheduledMessage,
+        onDeleteSchedule = onDeleteScheduledMessage,
+        primaryTeal = primaryTeal,
+        cardWhite = cardWhite,
+        textPrimary = textPrimary,
+        textSecondary = textSecondary
     )
 
     // Delete Message Confirmation Dialog
@@ -2454,6 +2669,55 @@ fun ChatConversationContent(
         isOpen = showTurnOffConfidentialConfirm,
         onConfirmTurnOff = { onToggleConfidentialMode(false) },
         onDismiss = { showTurnOffConfidentialConfirm = false }
+    )
+
+    val activeVotesSummary = uiState.activeViewVotesPollId?.let { pid ->
+        uiState.pollSummariesByMessageId.values.firstOrNull { it.poll.pollId == pid }
+    }
+    ViewVotesBottomSheet(
+        summary = activeVotesSummary,
+        isMessagePinned = activeVotesSummary?.poll?.messageId == uiState.pinnedMessage?.id,
+        onDismiss = onDismissViewVotes,
+        onClosePollNow = onClosePollNow,
+        onPinWinner = onPinWinningPollDecision,
+        onSetReminder = onScheduleReminderForPollWinner
+    )
+
+    val activeNoteSummary = uiState.activeVoteNotePollId?.let { pid ->
+        uiState.pollSummariesByMessageId.values.firstOrNull { it.poll.pollId == pid }
+    }
+    VoteNoteBottomSheet(
+        pollId = uiState.activeVoteNotePollId,
+        initialNote = activeNoteSummary?.viewerNote.orEmpty(),
+        onDismiss = onDismissVoteNote,
+        onSaveNote = onSaveVoteNote
+    )
+
+    val activeSuggestSummary = uiState.activeSuggestOptionPollId?.let { pid ->
+        uiState.pollSummariesByMessageId.values.firstOrNull { it.poll.pollId == pid }
+    }
+    SuggestOptionBottomSheet(
+        pollId = uiState.activeSuggestOptionPollId,
+        currentOptionCount = activeSuggestSummary?.options?.size ?: PollLimits.MIN_OPTIONS,
+        onDismiss = onDismissSuggestPollOption,
+        onSubmitOption = onSubmitSuggestedPollOption
+    )
+
+    CreatePollScreen(
+        createState = uiState.createPollState,
+        isGroup = uiState.isGroup,
+        groupMemberCount = uiState.groupMembers.size,
+        onHandleBack = onHandleCreatePollBack,
+        onSelectMode = onSelectCreatePollMode,
+        onJumpStep = onJumpCreatePollStep,
+        onUpdateQuestion = onUpdateCreatePollQuestion,
+        onUpdateChoiceCap = onUpdateCreatePollChoiceCap,
+        onAddOption = onAddCreatePollOption,
+        onRemoveOption = onRemoveCreatePollOption,
+        onUpdateOptionText = onUpdateCreatePollOptionText,
+        onUpdateDraft = onUpdateCreatePollDraft,
+        onCreatePollClick = onCreateAndStagePoll,
+        onSendPollClick = onSendStagedPoll
     )
 
     if (uiState.isConfidential && isExternalDisplayActive) {
@@ -3130,129 +3394,6 @@ fun VoiceRecordingComposerBar(
                 )
             }
         }
-    }
-}
-
-// =========================================================================
-// UI Previews for ChatConversationScreen (Phone, MLS Group, Empty, Tablet)
-// =========================================================================
-
-@Preview(name = "ChatConversation - Rich Test Thread", showSystemUi = true)
-@Composable
-fun ChatConversationRichPreview() {
-    LithoqTheme {
-        var previewMessages by remember {
-            mutableStateOf(DemoTestChatData.getInitialMessages(DemoTestChatData.DEMO_CHAT_ALICE_ID))
-        }
-        var draftText by remember { mutableStateOf("") }
-        var replyingTo by remember { mutableStateOf<ChatMessage?>(null) }
-        var pinnedMsg by remember { mutableStateOf(previewMessages.firstOrNull { it.isPinned }) }
-
-        ChatConversationContent(
-            uiState = ChatUiState(
-                peerId = DemoTestChatData.DEMO_CHAT_ALICE_ID,
-                peerName = "Alice Rivera",
-                peerUsername = "@alice",
-                peerInitials = "AR",
-                isGroup = false,
-                statusSubtitle = "End-to-end encrypted",
-                messages = previewMessages,
-                inputText = draftText,
-                replyingToMessage = replyingTo,
-                pinnedMessage = pinnedMsg,
-                safetyNumber = DemoTestChatData.demoChats.first().safetyNumber,
-                isSafetyNumberVerified = true
-            ),
-            onBackClick = {},
-            onInputTextChanged = { draftText = it },
-            onSendMessage = {
-                val trimmed = draftText.trim()
-                if (trimmed.isNotEmpty()) {
-                    val now = System.currentTimeMillis()
-                    previewMessages = previewMessages + ChatMessage(
-                        id = "preview_sent_${now}",
-                        text = trimmed,
-                        senderName = "Me",
-                        isFromMe = true,
-                        timestamp = "Just now",
-                        timestampMillis = now,
-                        status = "READ",
-                        isDelivered = true,
-                        isRead = true,
-                        replyToId = replyingTo?.id,
-                        replyToText = replyingTo?.text,
-                        replyToSender = replyingTo?.senderName
-                    )
-                    draftText = ""
-                    replyingTo = null
-                }
-            },
-            onReplyMessage = { replyingTo = it },
-            onCancelReply = { replyingTo = null },
-            onTogglePin = { msg -> pinnedMsg = if (pinnedMsg?.id == msg.id) null else msg }
-        )
-    }
-}
-
-@Preview(name = "ChatConversation - MLS Group Thread", showSystemUi = true)
-@Composable
-fun ChatConversationGroupPreview() {
-    LithoqTheme {
-        val groupMessages = DemoTestChatData.getInitialMessages(DemoTestChatData.DEMO_GROUP_CORE_ID)
-        ChatConversationContent(
-            uiState = ChatUiState(
-                peerId = DemoTestChatData.DEMO_GROUP_CORE_ID,
-                peerName = "Product Team",
-                peerUsername = "@eng_core",
-                peerInitials = "PT",
-                isGroup = true,
-                statusSubtitle = "3 members",
-                messages = groupMessages,
-                pinnedMessage = groupMessages.firstOrNull { it.isPinned },
-                groupMembers = DemoTestChatData.demoGroupMembers,
-                isSafetyNumberVerified = true
-            ),
-            onBackClick = {}
-        )
-    }
-}
-
-@Preview(name = "ChatConversation - Empty E2EE State", showSystemUi = true)
-@Composable
-fun ChatConversationEmptyPreview() {
-    LithoqTheme {
-        ChatConversationContent(
-            uiState = ChatUiState(
-                peerId = "preview_new_peer",
-                peerName = "Dr. Maya Lin",
-                peerUsername = "@maya",
-                peerInitials = "ML",
-                statusSubtitle = "End-to-end encrypted",
-                messages = emptyList()
-            ),
-            onBackClick = {}
-        )
-    }
-}
-
-@Preview(name = "ChatConversation - Tablet / Foldable (840dp)", widthDp = 840, heightDp = 900, showBackground = true)
-@Composable
-fun ChatConversationTabletPreview() {
-    LithoqTheme {
-        val tabletMessages = DemoTestChatData.getInitialMessages(DemoTestChatData.DEMO_CHAT_ALICE_ID)
-        ChatConversationContent(
-            uiState = ChatUiState(
-                peerId = DemoTestChatData.DEMO_CHAT_ALICE_ID,
-                peerName = "Alice Rivera",
-                peerUsername = "@alice",
-                peerInitials = "AR",
-                statusSubtitle = "End-to-end encrypted",
-                messages = tabletMessages,
-                pinnedMessage = tabletMessages.firstOrNull { it.isPinned },
-                isSafetyNumberVerified = true
-            ),
-            onBackClick = {}
-        )
     }
 }
 

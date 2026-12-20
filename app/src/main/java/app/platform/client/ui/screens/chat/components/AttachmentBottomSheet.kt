@@ -19,6 +19,7 @@ import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.LooksOne
 import androidx.compose.material.icons.filled.PictureAsPdf
+import androidx.compose.material.icons.filled.Poll
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.*
@@ -50,6 +51,7 @@ fun AttachmentBottomSheet(
     onGalleryClick: () -> Unit,
     onCameraClick: () -> Unit,
     onAudioClick: () -> Unit = {},
+    onPollClick: () -> Unit = {},
     isViewOnceEnabled: Boolean = false,
     onViewOnceToggle: (Boolean) -> Unit = {},
     isStrictFlattenPdfEnabled: Boolean = false,
@@ -93,7 +95,7 @@ fun AttachmentBottomSheet(
                     )
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
-                        text = "Choose photos, videos, audio, or up to 10 files",
+                        text = "Choose photos, videos, audio, polls, or up to 10 files",
                         fontSize = 12.5.sp,
                         color = Color(0xFF64748B)
                     )
@@ -103,7 +105,7 @@ fun AttachmentBottomSheet(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceEvenly,
                     verticalArrangement = Arrangement.spacedBy(8.dp),
-                    maxItemsInEachRow = if (metrics.isNarrow) 2 else 4
+                    maxItemsInEachRow = if (metrics.isNarrow) 3 else 5
                 ) {
                     AttachmentOption(
                         icon = Icons.Default.Description,
@@ -131,6 +133,13 @@ fun AttachmentBottomSheet(
                         title = "Audio",
                         onClick = onAudioClick,
                         accentTint = Color(0xFF059669),
+                        textPrimary = textPrimary
+                    )
+                    AttachmentOption(
+                        icon = Icons.Default.Poll,
+                        title = "Poll",
+                        onClick = onPollClick,
+                        accentTint = Color(0xFF0F766E),
                         textPrimary = textPrimary
                     )
                 }

@@ -70,8 +70,10 @@ import app.platform.client.core.call.service.BlindCallTokenManager
 import app.platform.client.core.call.service.CallCoordinator
 import app.platform.client.core.call.service.CallPhase
 import app.platform.client.core.call.service.CallPrivacyPreferencesManager
+import app.platform.client.core.notifications.NotificationPreferencesManager
 import app.platform.client.core.notifications.SovereignNotificationChannels
 import app.platform.client.core.security.privacy.DisplayPrivacyShield
+import app.platform.client.core.security.suicide.DuressSecurityManager
 import app.platform.client.ui.theme.HybridCanvasDark
 import app.platform.client.ui.theme.HybridEmeraldAccent
 import app.platform.client.ui.theme.HybridSentGradientEnd
@@ -312,8 +314,43 @@ class IncomingCallActivity : ComponentActivity() {
                     // Prevent accidental back press from dropping a live incoming call ring.
                 }
 
+                val securityRefreshTick = remember { mutableStateOf(0) }
+                androidx.compose.runtime.DisposableEffect(this@IncomingCallActivity) {
+                    val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+                        if (event == androidx.lifecycle.Lifecycle.Event.ON_START ||
+                            event == androidx.lifecycle.Lifecycle.Event.ON_RESUME
+                        ) {
+                            securityRefreshTick.value += 1
+                        }
+                    }
+                    this@IncomingCallActivity.lifecycle.addObserver(observer)
+                    onDispose {
+                        this@IncomingCallActivity.lifecycle.removeObserver(observer)
+                    }
+                }
+                val appLockEnabled = remember(securityRefreshTick.value) {
+                    runCatching { DuressSecurityManager.isAppLockEnabled(this@IncomingCallActivity) }
+                        .getOrDefault(false)
+                }
+                val notifPrefs = remember(securityRefreshTick.value) {
+                    runCatching { NotificationPreferencesManager.getPreferences(this@IncomingCallActivity) }
+                        .getOrNull()
+                }
+                val keyguardManager = remember {
+                    getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+                }
+                val isLockscreenActive = keyguardManager?.isKeyguardLocked == true
+                val redactCallerIdentity = (notifPrefs?.blindWakeupPreviewOnly == true) ||
+                    (notifPrefs?.hideMessageContent == true) ||
+                    (appLockEnabled && isLockscreenActive)
+                val visibleCallerName = if (redactCallerIdentity) {
+                    "Incoming Encrypted Call"
+                } else {
+                    state.peerDisplayName
+                }
+
                 IncomingCallRingingScreen(
-                    peerDisplayName = state.peerDisplayName,
+                    peerDisplayName = visibleCallerName,
                     isVideo = state.isVideo,
                     onDecline = {
                         scope.launch {

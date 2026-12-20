@@ -93,10 +93,30 @@ class MessageDao(private val db: SQLiteDatabase) {
         }
     }
 
+    fun getUnhydratedPollMessages(conversationId: String, limit: Int = 200): List<MessageRecord> {
+        val messages = mutableListOf<MessageRecord>()
+        val query = """
+            SELECT m.* FROM messages m
+            LEFT JOIN polls p ON p.message_id = m.message_id
+            WHERE m.conversation_id = ?
+              AND (m.message_type = 'POLL' OR m.content LIKE '[[LQPOLL:1|%')
+              AND p.poll_id IS NULL
+            ORDER BY m.timestamp DESC
+            LIMIT ?
+        """.trimIndent()
+        db.rawQuery(query, arrayOf(conversationId, limit.toString())).use { cursor ->
+            while (cursor.moveToNext()) {
+                messages.add(mapCursorToRecord(cursor))
+            }
+        }
+        return messages
+    }
+
     fun deleteMessage(messageId: String): Boolean {
         val deleted = db.delete("messages", "message_id = ?", arrayOf(messageId)) > 0
         if (deleted) {
             runCatching { MessageReminderDao(db).deleteByMessageId(messageId) }
+            runCatching { PollDao(db).deleteByMessageId(messageId) }
         }
         return deleted
     }
@@ -307,6 +327,7 @@ class MessageDao(private val db: SQLiteDatabase) {
                 redactedContent.startsWith("[MEDIA_VIEW_ONCE_BURNED:"))
         ) {
             runCatching { MessageReminderDao(db).deleteByMessageId(messageId) }
+            runCatching { PollDao(db).deleteByMessageId(messageId) }
         }
         return updated
     }
@@ -362,16 +383,19 @@ class MessageDao(private val db: SQLiteDatabase) {
     fun deleteMessagesByConversation(conversationId: String) {
         db.delete("messages", "conversation_id = ?", arrayOf(conversationId))
         runCatching { MessageReminderDao(db).deleteByConversationId(conversationId) }
+        runCatching { PollDao(db).deleteByConversationId(conversationId) }
     }
 
     fun deleteAllMessages() {
         db.delete("messages", null, null)
         runCatching { MessageReminderDao(db).deleteAll() }
+        runCatching { PollDao(db).deleteAll() }
     }
 
     fun purgeExpiredMessages(nowMillis: Long = System.currentTimeMillis()): Int {
         val deleted = db.delete("messages", "expires_at > 0 AND expires_at < ?", arrayOf(nowMillis.toString()))
         runCatching { MessageReminderDao(db).purgeExpiredAndOrphaned(nowMillis) }
+        runCatching { PollDao(db).purgeOrphanedAndExpired(nowMillis) }
         return deleted
     }
 

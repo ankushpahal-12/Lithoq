@@ -13,6 +13,7 @@ import app.platform.client.core.network.api.RegisterPushTokenRequest
 import app.platform.client.core.network.model.NetworkResult
 import app.platform.client.core.security.sim.SimBindingManager
 import app.platform.client.core.security.suicide.SuicideWiper
+import app.platform.client.core.session.HardRevokeCause
 import app.platform.client.core.session.SessionManager
 import app.platform.client.repository.MessageRepository
 import app.platform.client.repository.PrekeyRepository
@@ -546,9 +547,15 @@ object PushNotificationCoordinator {
                         isSecurityAlert = true
                     )
                     SseNotificationStreamClient.stop(pausedByUser = false)
-                    sessionManager.clearSession()
                     PrekeyRepository.clearWatermarks(appContext)
                     PrekeyReplenishmentManager.onSessionCleared(appContext)
+                    sessionManager.clearSessionDueToExpiration(
+                        reason = summaryText,
+                        isSimViolation = false,
+                        cause = HardRevokeCause.REMOTE_REVOCATION,
+                        titleOverride = event.title ?: "Device Session Revoked",
+                        showNoticeDialog = true
+                    )
                     _sessionTerminationSignals.tryEmit(
                         SessionTerminationSignal(
                             reason = summaryText,
@@ -584,9 +591,19 @@ object PushNotificationCoordinator {
                 )
                 SseNotificationStreamClient.stop(pausedByUser = false)
                 SuicideWiper.wipeStorageWithoutExit(appContext)
-                sessionManager.clearSession()
                 PrekeyRepository.clearWatermarks(appContext)
                 PrekeyReplenishmentManager.onSessionCleared(appContext)
+                sessionManager.clearSessionDueToExpiration(
+                    reason = summaryText,
+                    isSimViolation = false,
+                    cause = if (eventType == "PANIC_LOCK_WIPE") {
+                        HardRevokeCause.PANIC_LOCK
+                    } else {
+                        HardRevokeCause.REMOTE_REVOCATION
+                    },
+                    titleOverride = event.title ?: "Emergency Wipe Executed",
+                    showNoticeDialog = true
+                )
                 _sessionTerminationSignals.tryEmit(
                     SessionTerminationSignal(
                         reason = summaryText,

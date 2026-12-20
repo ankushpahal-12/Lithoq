@@ -64,10 +64,12 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.platform.client.core.database.polls.PollWireCodec
 import app.platform.client.core.network.api.MediaTransferProgress
 import app.platform.client.core.network.api.SovereignChunkCrypto
 import app.platform.client.core.security.privacy.SovereignFileSanitizer
 import app.platform.client.core.session.SessionManager
+import app.platform.client.core.text.LithoqRichTextCodec
 import app.platform.client.repository.MessageRepository
 import app.platform.client.repository.SearchableArchiveEntry
 import app.platform.client.ui.screens.chat.ChatItem
@@ -353,9 +355,14 @@ fun MediaLinkScreen(
             if (!isGlobalMode) emptyList()
             else if (queryLower.isBlank()) allChatsSnapshot
             else allChatsSnapshot.filter {
+                val cleanLast = if (PollWireCodec.isPollMessage(it.lastMessage)) {
+                    PollWireCodec.plainSummary(it.lastMessage, forceConfidential = it.isConfidential)
+                } else {
+                    LithoqRichTextCodec.plainText(it.lastMessage)
+                }
                 it.name.lowercase(Locale.US).contains(queryLower) ||
                     it.username.lowercase(Locale.US).contains(queryLower) ||
-                    it.lastMessage.lowercase(Locale.US).contains(queryLower)
+                    cleanLast.lowercase(Locale.US).contains(queryLower)
             }
         }
 
@@ -402,7 +409,12 @@ fun MediaLinkScreen(
             if (!isGlobalMode) emptyList()
             else if (queryLower.isBlank()) archiveData.textMessages.take(8)
             else archiveData.textMessages.filter {
-                it.message.text.lowercase(Locale.US).contains(queryLower) ||
+                val bodyText = if (PollWireCodec.isPollMessage(it.message.text)) {
+                    PollWireCodec.copyableText(it.message.text)
+                } else {
+                    LithoqRichTextCodec.plainText(it.message.text)
+                }
+                bodyText.lowercase(Locale.US).contains(queryLower) ||
                     it.chatName.lowercase(Locale.US).contains(queryLower) ||
                     it.senderLabel.lowercase(Locale.US).contains(queryLower)
             }
@@ -1781,10 +1793,15 @@ private fun ConversationSearchRow(
                 overflow = TextOverflow.Ellipsis
             )
             if (chat.lastMessage.isNotBlank()) {
+                val displayLast = if (PollWireCodec.isPollMessage(chat.lastMessage)) {
+                    PollWireCodec.plainSummary(chat.lastMessage, forceConfidential = chat.isConfidential)
+                } else {
+                    LithoqRichTextCodec.plainText(chat.lastMessage)
+                }
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
                     text = buildSearchHighlightedText(
-                        fullText = chat.lastMessage,
+                        fullText = displayLast,
                         query = query,
                         textColor = textSecondary
                     ),
@@ -1831,9 +1848,14 @@ private fun MatchedMessageSearchRow(
                 overflow = TextOverflow.Ellipsis
             )
             Spacer(modifier = Modifier.height(2.dp))
+            val displaySnippet = if (PollWireCodec.isPollMessage(item.message.text)) {
+                PollWireCodec.plainSummary(item.message.text)
+            } else {
+                LithoqRichTextCodec.plainText(item.message.text)
+            }
             Text(
                 text = buildSearchHighlightedText(
-                    fullText = "${item.senderLabel}: ${item.message.text} • ${item.dateLabel}",
+                    fullText = "${item.senderLabel}: $displaySnippet • ${item.dateLabel}",
                     query = query,
                     textColor = textSecondary
                 ),
@@ -1991,7 +2013,13 @@ private fun buildArchiveIndex(
                 }
             }
         } else {
-            val urls = SovereignLinkInspector.extractUrlsFromText(msg.text)
+            val isPoll = PollWireCodec.isPollMessage(msg.text)
+            val plainBody = if (isPoll) {
+                PollWireCodec.plainSummary(msg.text)
+            } else {
+                LithoqRichTextCodec.plainText(msg.text)
+            }
+            val urls = if (isPoll) emptyList() else SovereignLinkInspector.extractUrlsFromText(plainBody)
             for (u in urls) {
                 val inspected = SovereignLinkInspector.inspectUrl(u.url)
                 linkList.add(
@@ -2002,14 +2030,14 @@ private fun buildArchiveIndex(
                         conversationId = entry.conversationId,
                         chatName = entry.chatName,
                         senderLabel = senderLabel,
-                        snippet = msg.text.replace('\n', ' ').trim(),
+                        snippet = plainBody.replace('\n', ' ').trim(),
                         timestampMs = ts,
                         monthLabel = monthLabel,
                         dateLabel = dateLabel
                     )
                 )
             }
-            if (msg.text.isNotBlank()) {
+            if (plainBody.isNotBlank()) {
                 textMatchList.add(
                     IndexedTextMatchItem(
                         message = msg,

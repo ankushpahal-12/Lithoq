@@ -34,7 +34,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.platform.client.core.database.polls.PollWireCodec
 import app.platform.client.core.security.suicide.DuressSecurityManager
+import app.platform.client.core.text.LithoqRichTextCodec
 import app.platform.client.ui.screens.chat.components.ChatFileHelper
 import app.platform.client.ui.screens.chat.components.SovereignCircularAvatar
 import app.platform.client.ui.theme.LithoqMetrics
@@ -408,9 +410,11 @@ fun ChatsTabContent(
                 val isHighlightUnread = isUnread && !chat.isMuted
                 val previewText = when {
                     chat.isBlocked -> "Blocked contact"
+                    PollWireCodec.isPollMessage(chat.lastMessage) ->
+                        PollWireCodec.plainSummary(chat.lastMessage, forceConfidential = chat.isConfidential)
                     chat.lastMessage.startsWith("[MEDIA:") ->
                         ChatFileHelper.formatMediaSnippet(chatListContext, chat.lastMessage, isFromMe = true)
-                    else -> chat.lastMessage.ifBlank { "No messages yet" }
+                    else -> LithoqRichTextCodec.plainText(chat.lastMessage).ifBlank { "No messages yet" }
                 }
 
                 Column(

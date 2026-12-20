@@ -125,6 +125,19 @@ interface IdentityApiService {
         @Body request: RefreshTokenRequest
     ): Response<Map<String, String>>
 
+    @POST("/api/v1/auth/quick-reauth/enroll")
+    suspend fun enrollQuickReauth(
+        @Body request: QuickReauthEnrollRequest
+    ): Response<Map<String, String>>
+
+    @DELETE("/api/v1/auth/quick-reauth")
+    suspend fun revokeQuickReauth(): Response<Map<String, String>>
+
+    @POST("/api/v1/auth/quick-login")
+    suspend fun quickLogin(
+        @Body request: QuickLoginRequest
+    ): Response<AuthSessionResponse>
+
     @GET("/api/v1/auth/sessions")
     suspend fun getLinkedDevices(
         @Header("Authorization") authHeader: String? = null
@@ -467,6 +480,12 @@ interface IdentityApiService {
         @Path("targetIdentifier") targetIdentifier: String
     ): Response<UnblockUserResponse>
 
+    @POST("/api/v1/accounts/me/verify-pin")
+    suspend fun verifySovereignPin(
+        @Header("Authorization") authHeader: String? = null,
+        @Body request: VerifySovereignPinRequest = VerifySovereignPinRequest()
+    ): Response<VerifySovereignPinResponse>
+
     @POST("/api/v1/accounts/me/contact/verify-pin")
     suspend fun verifyPinForContactMigration(
         @Header("Authorization") authHeader: String? = null,
@@ -733,7 +752,8 @@ data class RefreshTokenRequest(
     val attestationNonce: String? = null,
     val attestationCertificateChain: List<String>? = null,
     val playIntegrityToken: String? = null,
-    val rebootDetected: Boolean? = null
+    val rebootDetected: Boolean? = null,
+    val revokeQuickReauth: Boolean? = null
 )
 
 @Serializable
@@ -1450,6 +1470,17 @@ data class ConfirmRecoveryEmailRequest(
 )
 
 @Serializable
+data class VerifySovereignPinRequest(
+    val recoveryPin: String? = null
+)
+
+@Serializable
+data class VerifySovereignPinResponse(
+    val verified: Boolean = false,
+    val hasRecoveryPin: Boolean = true
+)
+
+@Serializable
 data class VerifyContactMigrationPinRequest(
     val recoveryPin: String
 )
@@ -1762,4 +1793,21 @@ data class DeviceSyncAckRequest(
 data class DeviceSyncAckResponse(
     val status: String = "",
     val deletedCount: Int = 0
+)
+
+@Serializable
+data class QuickReauthEnrollRequest(
+    val pqcPublicKeyBase64: String
+)
+
+@Serializable
+data class QuickLoginRequest(
+    val identifier: String,
+    val challengeId: String,
+    val pqcSignature: String,
+    val challengeNonce: String? = null,
+    val hardwareAttestationStatement: String? = null,
+    val attestationCertificateChain: List<String>? = null,
+    val playIntegrityToken: String? = null,
+    val simBinding: SimAttestationPayload? = null
 )

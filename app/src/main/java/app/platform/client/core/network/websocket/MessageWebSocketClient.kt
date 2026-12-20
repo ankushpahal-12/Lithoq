@@ -15,6 +15,7 @@ import app.platform.client.core.network.transport.CensorshipResilientTransportMa
 import app.platform.client.core.security.antiforensic.SecureZeroizer
 import app.platform.client.core.security.sim.SimBindingManager
 import app.platform.client.core.security.suicide.SuicideWiper
+import app.platform.client.core.session.ClientSessionState
 import app.platform.client.core.session.SessionManager
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -107,7 +108,8 @@ class MessageWebSocketClient private constructor(
      */
     @Synchronized
     fun connect() {
-        if (SimBindingManager.isSessionHardLocked(context) ||
+        if (sessionManager.currentClientState(context) != ClientSessionState.ACTIVE ||
+            SimBindingManager.isSessionHardLocked(context) ||
             SimBindingManager.isSimMissingOrMismatched(context) ||
             SimBindingManager.isAwaitingSimReadiness(context)
         ) {

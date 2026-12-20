@@ -15,6 +15,27 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
+
+enum class ClientSessionState {
+    ACTIVE,
+    SOFT_LOCKED,
+    HARD_REVOKED
+}
+
+enum class SoftLockReason {
+    SIM_SETTLING,
+    APP_LOCK,
+    STRONGBOX_AUTH_REQUIRED
+}
+
+enum class HardRevokeCause {
+    REFRESH_REJECTED,
+    SIM_SWAP_OR_EJECTED,
+    USER_LOGOUT,
+    PANIC_LOCK,
+    REMOTE_REVOCATION
+}
 
 data class PrivacyDiscoverySnapshot(
     val phoneDiscoveryEnabled: Boolean = false,
@@ -26,9 +47,23 @@ data class PrivacyDiscoverySnapshot(
     val localChatPinPreview: String? = null
 )
 
+/**
+ * Non-secret saved-account card metadata preserved across explicit manual logout only.
+ * Never holds PINs, recovery phrases, bearer tokens, or refresh tokens.
+ */
+data class SavedAccountSummary(
+    val accountId: String,
+    val username: String,
+    val quickReauthEnrolled: Boolean = false,
+    val savedAtMs: Long = 0L
+)
+
 data class SessionExpiredSignal(
     val reason: String,
-    val isSimViolation: Boolean = false
+    val isSimViolation: Boolean = false,
+    val cause: HardRevokeCause = HardRevokeCause.REFRESH_REJECTED,
+    val titleOverride: String? = null,
+    val showNoticeDialog: Boolean = true
 )
 
 /**
@@ -72,10 +107,57 @@ class SessionManager private constructor(
         private const val KEY_LOCAL_CHAT_PIN_PREVIEW = "local_chat_pin_preview"
         private const val KEY_LAST_ATTESTED_EPOCH_MS = "last_attested_epoch_ms"
         private const val KEY_LAST_ATTESTED_BOOT_COUNT = "last_attested_boot_count"
+        private const val KEY_SAVED_ACCOUNT_ID = "saved_account_id"
+        private const val KEY_SAVED_USERNAME = "saved_username"
+        private const val KEY_SAVED_QUICK_AUTH_ENROLLED = "saved_quick_auth_enrolled"
+        private const val KEY_SAVED_AT_MS = "saved_at_ms"
         const val PERIODIC_REATTESTATION_INTERVAL_MS = 7L * 24L * 60L * 60L * 1000L
 
         @Volatile
         private var instance: SessionManager? = null
+
+        private val _appLockLocked = MutableStateFlow(false)
+        val appLockLocked: StateFlow<Boolean> = _appLockLocked.asStateFlow()
+
+        private val activePreSealedDispatches = AtomicInteger(0)
+
+        fun setAppLockLocked(locked: Boolean) {
+            _appLockLocked.value = locked
+        }
+
+        fun isAppLockLocked(): Boolean = _appLockLocked.value
+
+        suspend fun <T> withPreSealedDispatch(block: suspend () -> T): T {
+            activePreSealedDispatches.incrementAndGet()
+            return try {
+                block()
+            } finally {
+                activePreSealedDispatches.decrementAndGet()
+            }
+        }
+
+        fun isPreSealedDispatchActive(): Boolean = activePreSealedDispatches.get() > 0
+
+        fun resolveSoftLockReason(
+            isSimSettling: Boolean,
+            isAppLockLocked: Boolean,
+            isStrongBoxLocked: Boolean
+        ): SoftLockReason? = when {
+            isAppLockLocked -> SoftLockReason.APP_LOCK
+            isStrongBoxLocked -> SoftLockReason.STRONGBOX_AUTH_REQUIRED
+            isSimSettling -> SoftLockReason.SIM_SETTLING
+            else -> null
+        }
+
+        fun resolveClientSessionState(
+            isLoggedIn: Boolean,
+            isSoftLocked: Boolean,
+            isHardRevoked: Boolean
+        ): ClientSessionState = when {
+            isHardRevoked || !isLoggedIn -> ClientSessionState.HARD_REVOKED
+            isSoftLocked -> ClientSessionState.SOFT_LOCKED
+            else -> ClientSessionState.ACTIVE
+        }
 
         fun getInstance(context: Context): SessionManager {
             val appCtx = context.applicationContext ?: context
@@ -290,6 +372,34 @@ class SessionManager private constructor(
         return acc == "TEST-8842-DEM9" || tok.startsWith("test_")
     }
 
+    fun currentSoftLockReason(ctx: Context = context): SoftLockReason? {
+        if (!isLoggedIn() || isDemoSession()) return null
+        val simSettling = runCatching {
+            app.platform.client.core.security.sim.SimBindingManager.isAwaitingSimReadiness(ctx) ||
+                app.platform.client.core.security.sim.SimBindingManager.isNumberChangeWindowActive()
+        }.getOrDefault(false)
+        val appLockEngaged = runCatching {
+            _appLockLocked.value &&
+                app.platform.client.core.security.suicide.DuressSecurityManager.isAppLockEnabled(ctx)
+        }.getOrDefault(false)
+        val strongBoxLocked = runCatching {
+            app.platform.client.core.database.security.UnifiedDatabaseKeyManager.authenticationRequired.value
+        }.getOrDefault(false)
+        return resolveSoftLockReason(
+            isSimSettling = simSettling,
+            isAppLockLocked = appLockEngaged,
+            isStrongBoxLocked = strongBoxLocked
+        )
+    }
+
+    fun currentClientState(ctx: Context = context): ClientSessionState {
+        return resolveClientSessionState(
+            isLoggedIn = isLoggedIn(),
+            isSoftLocked = currentSoftLockReason(ctx) != null,
+            isHardRevoked = !isLoggedIn()
+        )
+    }
+
     @Volatile
     private var pendingSessionExpiredSignal: SessionExpiredSignal? = null
 
@@ -371,6 +481,71 @@ class SessionManager private constructor(
     }
     val privacyDiscoveryFlow: StateFlow<PrivacyDiscoverySnapshot>
         get() = _privacyDiscoveryFlow.asStateFlow()
+
+    private val _savedAccountFlow: MutableStateFlow<SavedAccountSummary?> by lazy {
+        MutableStateFlow(readSavedAccountSummary())
+    }
+    val savedAccountFlow: StateFlow<SavedAccountSummary?>
+        get() = _savedAccountFlow.asStateFlow()
+
+    private fun readSavedAccountSummary(): SavedAccountSummary? {
+        return withSecurePrefs(null) {
+            val savedId = it.getString(KEY_SAVED_ACCOUNT_ID, null)?.trim()?.takeIf { id -> id.isNotBlank() }
+                ?: return@withSecurePrefs null
+            val savedUser = it.getString(KEY_SAVED_USERNAME, null)?.trim()?.takeIf { u -> u.isNotBlank() }
+                ?: return@withSecurePrefs null
+            val enrolled = it.getBoolean(KEY_SAVED_QUICK_AUTH_ENROLLED, false)
+            val savedAt = it.getLong(KEY_SAVED_AT_MS, 0L)
+            SavedAccountSummary(
+                accountId = savedId,
+                username = savedUser,
+                quickReauthEnrolled = enrolled,
+                savedAtMs = savedAt
+            )
+        }
+    }
+
+    fun getSavedAccountSummary(): SavedAccountSummary? = readSavedAccountSummary()
+
+    /**
+     * Persists strictly non-secret account card metadata (accountId + username + quick-auth flag)
+     * after explicit user logout. Rejects storing empty values or secrets.
+     */
+    fun saveSavedAccountSummary(
+        accountId: String?,
+        username: String?,
+        quickReauthEnrolled: Boolean,
+        savedAtMs: Long = System.currentTimeMillis()
+    ) {
+        val cleanId = accountId?.trim()?.uppercase()?.takeIf { it.isNotBlank() } ?: return
+        val cleanUser = username?.trim()?.removePrefix("@")?.takeIf { it.isNotBlank() } ?: return
+        withSecurePrefs(Unit) {
+            val editor = it.edit() ?: return@withSecurePrefs
+            editor.putString(KEY_SAVED_ACCOUNT_ID, cleanId)
+            editor.putString(KEY_SAVED_USERNAME, cleanUser)
+            editor.putBoolean(KEY_SAVED_QUICK_AUTH_ENROLLED, quickReauthEnrolled)
+            editor.putLong(KEY_SAVED_AT_MS, savedAtMs)
+            editor.apply()
+        }
+        _savedAccountFlow.value = SavedAccountSummary(
+            accountId = cleanId,
+            username = cleanUser,
+            quickReauthEnrolled = quickReauthEnrolled,
+            savedAtMs = savedAtMs
+        )
+    }
+
+    fun clearSavedAccountSummary() {
+        withSecurePrefs(Unit) {
+            it.edit()
+                ?.remove(KEY_SAVED_ACCOUNT_ID)
+                ?.remove(KEY_SAVED_USERNAME)
+                ?.remove(KEY_SAVED_QUICK_AUTH_ENROLLED)
+                ?.remove(KEY_SAVED_AT_MS)
+                ?.apply()
+        }
+        _savedAccountFlow.value = null
+    }
 
     private fun readPrivacyDiscoverySnapshot(): PrivacyDiscoverySnapshot {
         return withSecurePrefs(PrivacyDiscoverySnapshot()) {
@@ -467,6 +642,7 @@ class SessionManager private constructor(
                 app.platform.client.core.sync.CompanionDeviceSyncManager.clearLocalSyncState(context)
             }
             _privacyDiscoveryFlow.value = PrivacyDiscoverySnapshot()
+            _savedAccountFlow.value = null
             pendingSessionExpiredSignal = null
         } catch (se: SecurityException) {
             throw se
@@ -476,33 +652,49 @@ class SessionManager private constructor(
     }
 
     /**
-     * Clears session credentials after an authoritative server-side expiration or revocation
-     * (401/403 from /api/v1/auth/refresh) and emits [sessionExpiredEvents] for UI navigation.
+     * Clears session credentials after an authoritative revocation (server 401/403 on /refresh,
+     * SIM swap/ejection, manual logout, panic lock, or remote termination) and emits
+     * [sessionExpiredEvents] to [MainActivity] with the exact reason.
      */
     fun clearSessionDueToExpiration(
         reason: String = "Your session expired or was revoked. Please sign in again.",
-        isSimViolation: Boolean = false
+        isSimViolation: Boolean = false,
+        cause: HardRevokeCause = if (isSimViolation) HardRevokeCause.SIM_SWAP_OR_EJECTED else HardRevokeCause.REFRESH_REJECTED,
+        titleOverride: String? = null,
+        showNoticeDialog: Boolean = cause != HardRevokeCause.USER_LOGOUT
     ) {
         val resolvedReason = reason.ifBlank {
             "Your session expired or was revoked. Please sign in again."
         }
         clearSession()
+        if (cause != HardRevokeCause.USER_LOGOUT) {
+            clearSavedAccountSummary()
+            runCatching { QuickAuthKeyManager.clearAll(context) }
+        }
         val signal = SessionExpiredSignal(
             reason = resolvedReason,
-            isSimViolation = isSimViolation
+            isSimViolation = isSimViolation,
+            cause = cause,
+            titleOverride = titleOverride,
+            showNoticeDialog = showNoticeDialog
         )
         pendingSessionExpiredSignal = signal
         _sessionExpiredEvents.tryEmit(signal)
     }
 
     override fun onSessionExpired(reason: String) {
-        clearSessionDueToExpiration(reason = reason, isSimViolation = false)
+        clearSessionDueToExpiration(
+            reason = reason,
+            isSimViolation = false,
+            cause = HardRevokeCause.REFRESH_REJECTED
+        )
     }
 
     fun onSessionExpired() {
         clearSessionDueToExpiration(
             reason = "Your session expired or was revoked. Please sign in again.",
-            isSimViolation = false
+            isSimViolation = false,
+            cause = HardRevokeCause.REFRESH_REJECTED
         )
     }
 }

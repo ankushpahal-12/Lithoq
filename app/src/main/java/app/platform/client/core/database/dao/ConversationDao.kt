@@ -180,6 +180,7 @@ class ConversationDao(private val db: SQLiteDatabase) {
     fun deleteConversation(conversationId: String) {
         db.delete("conversations", "conversation_id = ?", arrayOf(conversationId))
         runCatching { MessageReminderDao(db).deleteByConversationId(conversationId) }
+        runCatching { PollDao(db).deleteByConversationId(conversationId) }
     }
 
     fun updateDisappearingTimer(conversationId: String, seconds: Long) {

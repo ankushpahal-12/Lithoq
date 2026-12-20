@@ -62,6 +62,7 @@ fun LoginScreen(
     onLoginSuccess: () -> Unit,
     onNavigateToRestore: () -> Unit = {},
     initialMagicLoginToken: String? = null,
+    initialIdentifier: String? = null,
     viewModel: LoginViewModel = viewModel()
 ) {
     val context = LocalContext.current
@@ -118,14 +119,39 @@ fun LoginScreen(
         }
     }
 
+    var initializedFlow by rememberSaveable { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        if (!initializedFlow || viewModel.uiState.value.currentStep == LoginStep.SUCCESS) {
+            val prefill = initialIdentifier?.trim()?.takeIf { it.isNotBlank() }
+            viewModel.resetForNewFlow(prefill)
+            useAccountIdMode = prefill?.matches(Regex("^[A-Za-z0-9]{4}-[A-Za-z0-9]{4}-[A-Za-z0-9]{4}$")) == true
+            initializedFlow = true
+        }
+    }
+
     LaunchedEffect(initialMagicLoginToken) {
         if (!initialMagicLoginToken.isNullOrBlank()) {
             viewModel.verifyMagicLoginLink(context, initialMagicLoginToken)
         }
     }
 
+    LaunchedEffect(initialIdentifier) {
+        val prefill = initialIdentifier?.trim()?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
+        if (prefill.matches(Regex("^[A-Za-z0-9]{4}-[A-Za-z0-9]{4}-[A-Za-z0-9]{4}$"))) {
+            useAccountIdMode = true
+        }
+        val state = viewModel.uiState.value
+        if (state.currentStep == LoginStep.IDENTIFIER_INPUT &&
+            (state.identifier.isBlank() || !state.identifier.equals(prefill, ignoreCase = true))
+        ) {
+            viewModel.onIdentifierChanged(prefill)
+        }
+    }
+
     LaunchedEffect(uiState.currentStep) {
         if (uiState.currentStep == LoginStep.SUCCESS) {
+            viewModel.resetForNewFlow()
             onLoginSuccess()
         }
     }

@@ -19,12 +19,24 @@ enum class SettingsDestination {
     ENCRYPTION_KEYS,
     CHAT_BACKUP,
     CALL_PRIVACY,
-    BLOCKED_CONTACTS
+    BLOCKED_CONTACTS,
+    APP_LOCK
+}
+
+enum class AppLockSheetMode {
+    NONE,
+    SET_PIN,
+    CHANGE_PIN,
+    DISABLE_LOCK,
+    EXTEND_TIMEOUT,
+    SET_DURESS,
+    REMOVE_DURESS
 }
 
 data class SettingsUiState(
     val currentDestination: SettingsDestination = SettingsDestination.HOME,
     val chatBackupReturnDestination: SettingsDestination = SettingsDestination.HOME,
+    val appLockReturnDestination: SettingsDestination = SettingsDestination.HOME,
     val accountId: String = "",
     val username: String = "",
     val deadManInactivityHours: Int = 168,
@@ -47,6 +59,9 @@ data class SettingsUiState(
     val showEnvironmentDialog: Boolean = false,
     val showPanicLockDialog: Boolean = false,
     val showDeactivateDialog: Boolean = false,
+    val deactivatePinInput: String = "",
+    val isDeactivatePinVisible: Boolean = false,
+    val deactivateError: String? = null,
     val showLogoutConfirmDialog: Boolean = false,
     val showScreenCaptureSheet: Boolean = false,
     val showFaultDiagnosticsSheet: Boolean = false,
@@ -62,6 +77,14 @@ data class SettingsUiState(
     val isSavingBackupVault: Boolean = false,
     val isShreddingBackupVault: Boolean = false,
     val backupVaultError: String? = null,
+    // Hardware-Sealed 24-Word Recovery Phrase Export
+    val hasLocalRecoveryPhraseSealed: Boolean = false,
+    val showRecoveryPhraseSheet: Boolean = false,
+    val recoveryPhrasePinInput: String = "",
+    val isRecoveryPhrasePinVisible: Boolean = false,
+    val isVerifyingRecoveryPhrase: Boolean = false,
+    val recoveryPhraseError: String? = null,
+    val exportedRecoveryWords: List<String> = emptyList(),
     // Encrypted Chats Backup + Hardware Enclave Split-Shares
     val chatBackupStatus: ChatBackupStatusResponse? = null,
     val isCustodySplitArmedLocally: Boolean = false,
@@ -93,10 +116,16 @@ data class SettingsUiState(
     // App Lock & Duress PINs
     val isAppLockEnabled: Boolean = false,
     val isDuressPinConfigured: Boolean = false,
+    val isBiometricUnlockEnabled: Boolean = false,
+    val isAppLockDeviceAuthAvailable: Boolean = false,
+    val hasLegacyExtendedAppLockPin: Boolean = false,
     val appLockTimeout: DuressSecurityManager.AppLockTimeout = DuressSecurityManager.AppLockTimeout.IMMEDIATE,
     val showDuressDialog: Boolean = false,
+    val appLockSheetMode: AppLockSheetMode = AppLockSheetMode.NONE,
+    val pendingAppLockTimeout: DuressSecurityManager.AppLockTimeout? = null,
     val currentAppLockPinInput: String = "",
     val appLockPinInput: String = "",
+    val confirmAppLockPinInput: String = "",
     val duressPinInput: String = "",
     val confirmDuressPinInput: String = "",
     val isSavingDuressSettings: Boolean = false,
@@ -110,6 +139,8 @@ data class SettingsUiState(
     val hasPhoneStatePermission: Boolean = false,
     val isLoadingSimBinding: Boolean = false,
     val isUpdatingSimBinding: Boolean = false,
+    val simBindingPinInput: String = "",
+    val isSimBindingPinVisible: Boolean = false,
     val simBindingError: String? = null,
     // Call Privacy & Option A Blind Call Tokens (wk_...)
     val callPrivacy: CallPrivacyPreferences = CallPrivacyPreferences(),

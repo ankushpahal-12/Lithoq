@@ -28,6 +28,7 @@ import app.platform.client.core.network.NetworkModule
 import app.platform.client.core.notifications.PushNotificationCoordinator
 import app.platform.client.core.notifications.SovereignNotificationChannels
 import app.platform.client.core.session.SessionManager
+import app.platform.client.core.text.LithoqRichTextCodec
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -1189,7 +1190,7 @@ class ScheduledMessageRepository {
         val preview = if (maskContent) {
             "Confidential scheduled message"
         } else {
-            rec.content.trim().replace('\n', ' ').take(160)
+            LithoqRichTextCodec.plainText(rec.content).trim().replace('\n', ' ').take(160)
         }
         val zone = ScheduledRuleCalculator.safeZoneId(rec.zoneId)
         return SavedScheduledUiItem(
@@ -1220,7 +1221,7 @@ class ScheduledMessageRepository {
             sentCount = rec.sentCount,
             status = rec.status,
             lastResult = rec.lastResult,
-            rawEditableContent = if (maskContent) "" else rec.content
+            rawEditableContent = if (maskContent) "" else LithoqRichTextCodec.plainText(rec.content)
         )
     }
 

@@ -17,6 +17,21 @@ import app.platform.client.core.database.dao.GroupPolicyRecord
 import app.platform.client.core.database.dao.MessageReminderRecord
 import app.platform.client.core.database.dao.ScheduledMessageRecord
 import app.platform.client.core.database.engine.LithoqDatabase
+import app.platform.client.core.database.polls.CreatePollDraft
+import app.platform.client.core.database.polls.PollCloseRule
+import app.platform.client.core.database.polls.PollEligibility
+import app.platform.client.core.database.polls.PollLimits
+import app.platform.client.core.database.polls.PollMode
+import app.platform.client.core.database.polls.PollOptionRecord
+import app.platform.client.core.database.polls.PollOptionWirePayload
+import app.platform.client.core.database.polls.PollPolicyEngine
+import app.platform.client.core.database.polls.PollRecord
+import app.platform.client.core.database.polls.PollShieldMode
+import app.platform.client.core.database.polls.PollUiSummary
+import app.platform.client.core.database.polls.PollVisibilityRule
+import app.platform.client.core.database.polls.PollVoteRecord
+import app.platform.client.core.database.polls.PollWireCodec
+import app.platform.client.core.database.polls.PollWirePayload
 import app.platform.client.core.database.remainders.ReminderRepeatType
 import app.platform.client.core.database.remainders.ReminderRuleCalculator
 import app.platform.client.core.database.remainders.ReminderScheduleSpec
@@ -48,8 +63,11 @@ import app.platform.client.core.security.privacy.SenderFileAliasStore
 import app.platform.client.core.security.privacy.SovereignFileSanitizer
 import app.platform.client.core.security.storage.SovereignMediaCache
 import app.platform.client.core.session.SessionManager
+import app.platform.client.core.text.LithoqRichTextCodec
 import app.platform.client.repository.ContactRepository
 import app.platform.client.repository.MessageRepository
+import app.platform.client.repository.PollActionOutcome
+import app.platform.client.repository.PollRepository
 import app.platform.client.repository.ReminderRepository
 import app.platform.client.repository.SaveReminderOutcome
 import app.platform.client.repository.SaveScheduledOutcome
@@ -104,6 +122,12 @@ class ChatViewModel(
     private val demoReminders = mutableMapOf<String, MessageReminderRecord>()
     private val scheduledRepository = ScheduledMessageRepository.getInstance()
     private val demoScheduledRecords = LinkedHashMap<String, ScheduledMessageRecord>()
+    private val pollRepository = PollRepository.getInstance()
+    private val demoPollsById = LinkedHashMap<String, PollRecord>()
+    private val demoPollOptionsById = LinkedHashMap<String, MutableList<PollOptionRecord>>()
+    private val demoPollVotesById = LinkedHashMap<String, MutableMap<String, PollVoteRecord>>()
+    private var pollExpiryTimerJob: Job? = null
+    private var createPollStageJob: Job? = null
 
     @Volatile
     private var boundAppContext: Context? = null
@@ -208,6 +232,17 @@ class ChatViewModel(
                 refreshActiveScheduledSummary(ctx)
             }
         }
+        viewModelScope.launch {
+            PollRepository.pollUpdates.collect { updatedConvId ->
+                val ctx = boundAppContext ?: return@collect
+                val convId = currentChat?.id ?: _uiState.value.peerId
+                if (convId.isNotBlank() && !isUiTestMode(ctx) &&
+                    (updatedConvId == "*" || updatedConvId.equals(convId, ignoreCase = true))
+                ) {
+                    refreshPollsForConversation(ctx, convId, _uiState.value.peerName)
+                }
+            }
+        }
     }
 
     fun updateChatMuteState(isMuted: Boolean) {
@@ -274,6 +309,7 @@ class ChatViewModel(
                 statusSubtitle = statusSubtitle,
                 messages = emptyList(),
                 inputText = "",
+                inputFormatSpans = emptyList(),
                 isAttachmentSheetOpen = false,
                 isSafetyNumberModalOpen = false,
                 safetyNumber = dynamicSafetyNumber,
@@ -315,9 +351,17 @@ class ChatViewModel(
                 activeScheduledCount = 0,
                 nextScheduledSendLabel = null,
                 scheduleSheetTarget = null,
-                isSavedScheduledOpen = false
+                isSavedScheduledOpen = false,
+                pollSummariesByMessageId = emptyMap(),
+                pinnedPollSummary = null,
+                createPollState = CreatePollUiState(),
+                activeViewVotesPollId = null,
+                activeVoteNotePollId = null,
+                activeSuggestOptionPollId = null
             )
         }
+        pollExpiryTimerJob?.cancel()
+        createPollStageJob?.cancel()
 
         if (context != null) {
             policyObserverJob?.cancel()
@@ -354,6 +398,7 @@ class ChatViewModel(
                     qrCodePayload = "lithoq://verify?id=${chat.id}&sn=${dynamicSafetyNumber.replace(" ", "")}"
                 )
             }
+            refreshDemoPolls(chat.id)
             return
         }
 
@@ -405,6 +450,11 @@ class ChatViewModel(
                     val mediaMessages = messageRepository.getMediaMessages(context, resolvedConvId)
                     val activeReminderIds = reminderRepository.getActiveReminderMessageIds(context, resolvedConvId)
                     val activeScheduled = scheduledRepository.getActiveScheduledForConversation(context, resolvedConvId)
+                    val pollSummaries = pollRepository.loadSummariesForConversation(
+                        context = context,
+                        conversationId = resolvedConvId,
+                        peerDisplayName = chat.name
+                    )
 
                     _uiState.update { 
                         it.copy(
@@ -419,9 +469,12 @@ class ChatViewModel(
                             activeReminderMessageIds = activeReminderIds,
                             activeScheduledCount = activeScheduled.size,
                             nextScheduledSendLabel = activeScheduled.firstOrNull()?.nextSendLabel,
+                            pollSummariesByMessageId = pollSummaries,
+                            pinnedPollSummary = selectPinnedPollSummary(pollSummaries, pinned),
                             focusedMessageId = it.focusedMessageId ?: initialFocusedMessageId?.takeIf { id -> id.isNotBlank() }
                         ) 
                     }
+                    scheduleNextPollExpiryTick(context, resolvedConvId, chat.name, pollSummaries.values)
 
                     // Poll for any in-flight frames in the ephemeral blind dead-drop
                     val inbound = messageRepository.pollInboundMessages(
@@ -429,20 +482,33 @@ class ChatViewModel(
                         peerAccountId = resolvedPeerId,
                         conversationId = resolvedConvId
                     )
-                    if (inbound.isNotEmpty()) {
+                    val refreshedPollsAfterPoll = pollRepository.loadSummariesForConversation(
+                        context = context,
+                        conversationId = resolvedConvId,
+                        peerDisplayName = chat.name
+                    )
+                    if (inbound.isNotEmpty() || refreshedPollsAfterPoll != pollSummaries) {
                         val updatedConf = messageRepository.getConfidentialMode(context, resolvedConvId)
                         val updatedGroupPolicies = if (chat.isGroup) {
                             messageRepository.getGroupPolicies(context, resolvedConvId)
                         } else {
                             null
                         }
+                        val refreshedPinned = messageRepository.getPinnedMessage(context, resolvedConvId)
                         _uiState.update { state ->
                             state.copy(
                                 messages = state.messages + inbound,
+                                pinnedMessage = refreshedPinned ?: state.pinnedMessage,
                                 isConfidential = updatedConf,
-                                groupPolicies = updatedGroupPolicies ?: state.groupPolicies
+                                groupPolicies = updatedGroupPolicies ?: state.groupPolicies,
+                                pollSummariesByMessageId = refreshedPollsAfterPoll,
+                                pinnedPollSummary = selectPinnedPollSummary(refreshedPollsAfterPoll, refreshedPinned ?: state.pinnedMessage)
                             )
                         }
+                        scheduleNextPollExpiryTick(context, resolvedConvId, chat.name, refreshedPollsAfterPoll.values)
+                    }
+                    viewModelScope.launch {
+                        runCatching { pollRepository.flushPendingVotes(context) }
                     }
 
                     // Surface persisted key-change warnings, ML-DSA-44 continuity notices, and KT gossip alerts
@@ -478,11 +544,19 @@ class ChatViewModel(
                         val hideNow = DuressSecurityManager.isDuressModeActive(context)
                         _uiState.update { state ->
                             val effectiveConf = persistedPolicies.isConfidential || state.isConfidential
+                            val updatedMembers = if (persistedMembers.isNotEmpty()) persistedMembers else state.groupMembers
+                            val tempState = state.copy(groupMembers = updatedMembers)
+                            val refreshedCreatorRole = resolveLocalViewerRole(context, tempState)
                             state.copy(
-                                groupMembers = if (persistedMembers.isNotEmpty()) persistedMembers else state.groupMembers,
+                                groupMembers = updatedMembers,
                                 groupPolicies = persistedPolicies.copy(isConfidential = effectiveConf),
                                 isConfidential = effectiveConf,
-                                peerAvatarUrl = if (hideNow) null else persistedGroup?.groupAvatarUri ?: state.peerAvatarUrl
+                                peerAvatarUrl = if (hideNow) null else persistedGroup?.groupAvatarUri ?: state.peerAvatarUrl,
+                                createPollState = if (state.createPollState.isOpen) {
+                                    state.createPollState.copy(creatorRole = refreshedCreatorRole)
+                                } else {
+                                    state.createPollState
+                                }
                             )
                         }
                         if (!hideNow && !isUiTestMode(context)) {
@@ -591,7 +665,18 @@ class ChatViewModel(
                                         }
                                     }
                                 }
-                                state.copy(messages = state.messages + incomingMsg)
+                                val shouldPin = incomingMsg.isPinned && !isQuarantined
+                                val baseMessages = if (shouldPin) {
+                                    state.messages.map { it.copy(isPinned = false) }
+                                } else {
+                                    state.messages
+                                }
+                                val nextPinned = if (shouldPin) incomingMsg else state.pinnedMessage
+                                state.copy(
+                                    messages = baseMessages + incomingMsg,
+                                    pinnedMessage = nextPinned,
+                                    pinnedPollSummary = selectPinnedPollSummary(state.pollSummariesByMessageId, nextPinned)
+                                )
                             } else {
                                 state
                             }
@@ -604,11 +689,37 @@ class ChatViewModel(
     }
 
     fun onInputTextChanged(text: String) {
-        _uiState.update { it.copy(inputText = text) }
+        _uiState.update { state ->
+            val remappedSpans = LithoqRichTextCodec.remapSpansForTextEdit(
+                oldText = state.inputText,
+                newText = text,
+                oldSpans = state.inputFormatSpans
+            )
+            state.copy(
+                inputText = text,
+                inputFormatSpans = remappedSpans
+            )
+        }
+    }
+
+    fun toggleInputFormatStyle(selectionStart: Int, selectionEnd: Int, styleFlag: Int) {
+        _uiState.update { state ->
+            val updated = LithoqRichTextCodec.toggleStyle(
+                spans = state.inputFormatSpans,
+                start = selectionStart,
+                end = selectionEnd,
+                styleFlag = styleFlag,
+                maxLen = state.inputText.length
+            )
+            state.copy(inputFormatSpans = updated)
+        }
     }
 
     fun sendMessage(context: Context? = null) {
-        val text = _uiState.value.inputText.trim()
+        val text = LithoqRichTextCodec.trimAndEncode(
+            body = _uiState.value.inputText,
+            spans = _uiState.value.inputFormatSpans
+        )
         if (text.isBlank() || _uiState.value.isBlocked) return
 
         val now = System.currentTimeMillis()
@@ -643,6 +754,7 @@ class ChatViewModel(
             it.copy(
                 messages = it.messages + optimisticMessage,
                 inputText = "",
+                inputFormatSpans = emptyList(),
                 replyingToMessage = null
             )
         }
@@ -805,7 +917,11 @@ class ChatViewModel(
         ) {
             return
         }
-        val baseForwardedContent = SovereignChunkCrypto.anonymizeMediaDescriptor(message.text)
+        val baseForwardedContent = if (PollWireCodec.isPollMessage(message.text)) {
+            PollWireCodec.copyableText(message.text)
+        } else {
+            SovereignChunkCrypto.anonymizeMediaDescriptor(message.text)
+        }
         if (isUiTestMode(context)) {
             val now = System.currentTimeMillis()
             val timeStr = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date(now))
@@ -889,9 +1005,11 @@ class ChatViewModel(
                 if (it.id == message.id) it.copy(isPinned = newPinned) else if (newPinned) it.copy(isPinned = false) else it
             }
             if (isUiTestMode(context) && conversationId.isNotBlank()) demoThreads[conversationId] = updated
+            val nextPinned = if (newPinned) message.copy(isPinned = true) else null
             state.copy(
                 messages = updated,
-                pinnedMessage = if (newPinned) message.copy(isPinned = true) else null
+                pinnedMessage = nextPinned,
+                pinnedPollSummary = selectPinnedPollSummary(state.pollSummariesByMessageId, nextPinned)
             )
         }
         if (isUiTestMode(context)) return
@@ -918,10 +1036,19 @@ class ChatViewModel(
                 demoSavedReminderItems = state.demoSavedReminderItems.filterNot { it.messageId == message.id }
             )
         }
-        if (isUiTestMode(context)) return
+        if (isUiTestMode(context)) {
+            demoPollsById.values.filter { it.messageId == message.id }.map { it.pollId }.forEach { pid ->
+                demoPollsById.remove(pid)
+                demoPollOptionsById.remove(pid)
+                demoPollVotesById.remove(pid)
+            }
+            refreshDemoPolls(conversationId)
+            return
+        }
         viewModelScope.launch {
             try {
                 messageRepository.deleteMessage(context, conversationId, message.id, forEveryone)
+                refreshPollsForConversation(context, conversationId, _uiState.value.peerName)
             } catch (_: Exception) {}
         }
     }
@@ -2889,11 +3016,21 @@ class ChatViewModel(
         }
     }
 
+    private fun searchablePlainText(rawText: String): String {
+        return if (PollWireCodec.isPollMessage(rawText)) {
+            PollWireCodec.copyableText(rawText)
+        } else {
+            LithoqRichTextCodec.plainText(rawText)
+        }
+    }
+
     fun updateSearchQuery(query: String) {
         val matches = if (query.isBlank()) {
             emptyList()
         } else {
-            _uiState.value.messages.filter { it.text.contains(query, ignoreCase = true) }
+            _uiState.value.messages.filter {
+                searchablePlainText(it.text).contains(query, ignoreCase = true)
+            }
         }
         val firstMatchId = matches.firstOrNull()?.id
         _uiState.update {
@@ -2908,7 +3045,9 @@ class ChatViewModel(
     fun nextSearchMatch() {
         val query = _uiState.value.searchQuery
         if (query.isBlank()) return
-        val matches = _uiState.value.messages.filter { it.text.contains(query, ignoreCase = true) }
+        val matches = _uiState.value.messages.filter {
+            searchablePlainText(it.text).contains(query, ignoreCase = true)
+        }
         if (matches.isEmpty()) return
 
         val nextIndex = (_uiState.value.searchMatchIndex + 1) % matches.size
@@ -2923,7 +3062,9 @@ class ChatViewModel(
     fun previousSearchMatch() {
         val query = _uiState.value.searchQuery
         if (query.isBlank()) return
-        val matches = _uiState.value.messages.filter { it.text.contains(query, ignoreCase = true) }
+        val matches = _uiState.value.messages.filter {
+            searchablePlainText(it.text).contains(query, ignoreCase = true)
+        }
         if (matches.isEmpty()) return
 
         val prevIndex = (_uiState.value.searchMatchIndex - 1 + matches.size) % matches.size
@@ -3031,7 +3172,15 @@ class ChatViewModel(
             ).show()
             return
         }
-        app.platform.client.ui.screens.chat.settings.MessageFunctions.copyMessageText(context, message.text)
+        val copyText = if (PollWireCodec.isPollMessage(message.text)) {
+            PollWireCodec.copyableText(message.text)
+        } else {
+            LithoqRichTextCodec.plainText(message.text)
+        }
+        app.platform.client.ui.screens.chat.settings.MessageFunctions.copyMessageText(
+            context,
+            copyText
+        )
     }
 
     private fun isDescriptorProtectedByConfidential(rawDescriptor: String): Boolean {
@@ -3896,14 +4045,27 @@ class ChatViewModel(
     // =========================================================================
 
     fun openScheduleForComposer(context: Context, initialDraftOverride: String? = null) {
-        if (_uiState.value.isBlocked) {
-            Toast.makeText(context, "Unblock ${_uiState.value.peerName} to schedule messages.", Toast.LENGTH_SHORT).show()
+        val state = _uiState.value
+        if (state.isBlocked) {
+            Toast.makeText(context, "Unblock ${state.peerName} to schedule messages.", Toast.LENGTH_SHORT).show()
             return
         }
-        val state = _uiState.value
+        if (state.isGroup && state.groupPolicies.sendMessagesRole == "ADMINS") {
+            val myId = SessionManager.getInstance(context).getAccountId().orEmpty()
+            val myMember = state.groupMembers.firstOrNull {
+                (myId.isNotBlank() && it.id == myId) || it.id == "self"
+            }
+            val canSend = myMember == null ||
+                myMember.role == GroupRole.OWNER ||
+                myMember.role == GroupRole.ADMIN
+            if (!canSend) {
+                Toast.makeText(context, "Only group admins can send or schedule messages here.", Toast.LENGTH_SHORT).show()
+                return
+            }
+        }
         val convId = currentChat?.id ?: state.peerId
         if (convId.isBlank()) return
-        val draft = (initialDraftOverride ?: state.inputText).trim()
+        val draft = LithoqRichTextCodec.plainText(initialDraftOverride ?: state.inputText).trim()
         _uiState.update {
             it.copy(
                 isThreeDotMenuOpen = false,
@@ -3951,6 +4113,7 @@ class ChatViewModel(
                         state.copy(
                             scheduleSheetTarget = null,
                             inputText = if (shouldClearInput) "" else state.inputText,
+                            inputFormatSpans = if (shouldClearInput) emptyList() else state.inputFormatSpans,
                             activeScheduledCount = activeScheduled.size,
                             nextScheduledSendLabel = activeScheduled.firstOrNull()?.nextSendLabel
                         )
@@ -4078,6 +4241,7 @@ class ChatViewModel(
             state.copy(
                 scheduleSheetTarget = null,
                 inputText = if (shouldClearInput) "" else state.inputText,
+                inputFormatSpans = if (shouldClearInput) emptyList() else state.inputFormatSpans,
                 activeScheduledCount = active.size,
                 nextScheduledSendLabel = active.firstOrNull()?.nextSendLabel,
                 demoSavedScheduledItems = all
@@ -4157,7 +4321,7 @@ class ChatViewModel(
                     conversationId = rec.conversationId,
                     peerAccountId = rec.peerAccountId,
                     conversationTitle = peerName,
-                    displayPreviewText = rec.content.trim().replace('\n', ' ').take(160),
+                    displayPreviewText = LithoqRichTextCodec.plainText(rec.content).trim().replace('\n', ' ').take(160),
                     isConfidential = rec.isConfidential,
                     isConfidentialMasked = false,
                     isGroup = rec.isGroup,
@@ -4180,9 +4344,831 @@ class ChatViewModel(
                     sentCount = rec.sentCount,
                     status = rec.status,
                     lastResult = rec.lastResult,
-                    rawEditableContent = rec.content
+                    rawEditableContent = LithoqRichTextCodec.plainText(rec.content)
                 )
             }
+    }
+
+    // =========================================================================
+    // Lithoq E2EE Poll Flow (Dedicated Create Flow + Live Role-Governed Voting)
+    // =========================================================================
+
+    fun openCreatePollFlow(context: Context) {
+        val state = _uiState.value
+        if (state.isBlocked) {
+            _uiState.update { it.copy(isAttachmentSheetOpen = false, isThreeDotMenuOpen = false) }
+            Toast.makeText(context, "Unblock ${state.peerName} to create a poll.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val creatorRole = resolveLocalViewerRole(context, state)
+        if (state.isGroup && state.groupPolicies.sendMessagesRole == "ADMINS" &&
+            creatorRole != "OWNER" && creatorRole != "ADMIN"
+        ) {
+            _uiState.update { it.copy(isAttachmentSheetOpen = false, isThreeDotMenuOpen = false) }
+            Toast.makeText(context, "Only group admins can create polls here.", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        createPollStageJob?.cancel()
+        val defaultVis = if (creatorRole == "OWNER") {
+            PollVisibilityRule.OWNER_ONLY
+        } else {
+            PollVisibilityRule.OWNER_AND_ADMINS
+        }
+        val defaultTomorrowMs = System.currentTimeMillis() + 86_400_000L
+        val defaultQuorum = if (state.isGroup) {
+            maxOf(2, minOf(state.groupMembers.size.coerceAtLeast(2), PollLimits.DEFAULT_QUORUM))
+        } else {
+            2
+        }
+
+        _uiState.update {
+            it.copy(
+                isAttachmentSheetOpen = false,
+                isThreeDotMenuOpen = false,
+                createPollState = CreatePollUiState(
+                    isOpen = true,
+                    step = CreatePollStep.MODE,
+                    draft = CreatePollDraft(
+                        visibilityRule = defaultVis,
+                        customCloseAtMs = defaultTomorrowMs,
+                        customQuorumTarget = defaultQuorum
+                    ),
+                    isCreating = false,
+                    stagedPayload = null,
+                    creatorRole = creatorRole,
+                    validationError = null
+                )
+            )
+        }
+    }
+
+    fun closeCreatePollFlow() {
+        createPollStageJob?.cancel()
+        _uiState.update { it.copy(createPollState = CreatePollUiState()) }
+    }
+
+    fun handleCreatePollBack() {
+        val cp = _uiState.value.createPollState
+        if (!cp.isOpen || cp.isCreating) return
+        when (cp.step) {
+            CreatePollStep.SETTINGS -> jumpToCreatePollStep(CreatePollStep.CREATED)
+            CreatePollStep.CREATED -> jumpToCreatePollStep(CreatePollStep.COMPOSE)
+            CreatePollStep.COMPOSE -> jumpToCreatePollStep(CreatePollStep.MODE)
+            CreatePollStep.MODE -> closeCreatePollFlow()
+        }
+    }
+
+    fun selectCreatePollMode(mode: PollMode) {
+        _uiState.update { state ->
+            val currentDraft = state.createPollState.draft
+            val nextDraft = currentDraft.copy(
+                mode = mode,
+                allowSuggestOptions = if (mode == PollMode.PULSE) false else currentDraft.allowSuggestOptions,
+                options = if (currentDraft.options.size < PollLimits.MIN_OPTIONS) listOf("", "") else currentDraft.options
+            )
+            state.copy(
+                createPollState = state.createPollState.copy(
+                    step = CreatePollStep.COMPOSE,
+                    draft = nextDraft,
+                    stagedPayload = null,
+                    validationError = null
+                )
+            )
+        }
+    }
+
+    fun jumpToCreatePollStep(step: CreatePollStep) {
+        _uiState.update { state ->
+            if (!state.createPollState.isOpen) return@update state
+            state.copy(
+                createPollState = state.createPollState.copy(
+                    step = step,
+                    validationError = null
+                )
+            )
+        }
+    }
+
+    fun updateCreatePollQuestion(question: String) {
+        val bounded = question.take(PollLimits.MAX_QUESTION_LEN)
+        _uiState.update { state ->
+            state.copy(
+                createPollState = state.createPollState.copy(
+                    draft = state.createPollState.draft.copy(question = bounded),
+                    validationError = null
+                )
+            )
+        }
+    }
+
+    fun updateCreatePollChoiceCap(cap: Int) {
+        _uiState.update { state ->
+            state.copy(
+                createPollState = state.createPollState.copy(
+                    draft = state.createPollState.draft.copy(choiceCap = cap.coerceAtLeast(0))
+                )
+            )
+        }
+    }
+
+    fun addCreatePollOption() {
+        _uiState.update { state ->
+            val opts = state.createPollState.draft.options
+            if (opts.size >= PollLimits.MAX_OPTIONS) return@update state
+            state.copy(
+                createPollState = state.createPollState.copy(
+                    draft = state.createPollState.draft.copy(options = opts + ""),
+                    validationError = null
+                )
+            )
+        }
+    }
+
+    fun removeCreatePollOption(index: Int) {
+        _uiState.update { state ->
+            val opts = state.createPollState.draft.options
+            if (opts.size <= PollLimits.MIN_OPTIONS || index !in opts.indices) return@update state
+            val next = opts.toMutableList().apply { removeAt(index) }
+            state.copy(
+                createPollState = state.createPollState.copy(
+                    draft = state.createPollState.draft.copy(options = next),
+                    validationError = null
+                )
+            )
+        }
+    }
+
+    fun updateCreatePollOptionText(index: Int, text: String) {
+        val bounded = text.take(PollLimits.MAX_OPTION_LEN)
+        _uiState.update { state ->
+            val opts = state.createPollState.draft.options
+            if (index !in opts.indices) return@update state
+            val next = opts.toMutableList().apply { set(index, bounded) }
+            state.copy(
+                createPollState = state.createPollState.copy(
+                    draft = state.createPollState.draft.copy(options = next),
+                    validationError = null
+                )
+            )
+        }
+    }
+
+    fun updateCreatePollDraft(transform: (CreatePollDraft) -> CreatePollDraft) {
+        _uiState.update { state ->
+            state.copy(
+                createPollState = state.createPollState.copy(
+                    draft = transform(state.createPollState.draft)
+                )
+            )
+        }
+    }
+
+    fun createAndStagePollWithLoader(context: Context) {
+        val state = _uiState.value
+        val cp = state.createPollState
+        if (!cp.isOpen || cp.isCreating) return
+
+        val draft = cp.draft
+        val cleanQuestion = draft.question.trim()
+        if (cleanQuestion.isEmpty()) {
+            _uiState.update {
+                it.copy(createPollState = cp.copy(validationError = "Enter a poll question first"))
+            }
+            return
+        }
+        if (draft.mode != PollMode.PULSE) {
+            val validCount = draft.options.count { it.trim().isNotEmpty() }
+            if (validCount < PollLimits.MIN_OPTIONS) {
+                _uiState.update {
+                    it.copy(createPollState = cp.copy(validationError = "Fill at least 2 options"))
+                }
+                return
+            }
+        }
+
+        val convId = currentChat?.id ?: state.peerId
+        if (convId.isBlank()) return
+
+        _uiState.update {
+            it.copy(createPollState = cp.copy(isCreating = true, validationError = null))
+        }
+
+        createPollStageJob?.cancel()
+        createPollStageJob = viewModelScope.launch {
+            val startMs = System.currentTimeMillis()
+            val stagedResult = if (isUiTestMode(context)) {
+                delay(450L)
+                Result.success(buildDemoWirePayload(draft, cp.creatorRole))
+            } else {
+                val targetPeerId = state.peerId.ifBlank { convId }
+                val res = pollRepository.stageDraftPoll(
+                    context = context,
+                    conversationId = convId,
+                    peerAccountId = targetPeerId,
+                    draft = draft
+                )
+                val elapsed = System.currentTimeMillis() - startMs
+                if (elapsed < 420L) delay(420L - elapsed)
+                res
+            }
+
+            stagedResult.onSuccess { payload ->
+                _uiState.update { cur ->
+                    cur.copy(
+                        createPollState = cur.createPollState.copy(
+                            isCreating = false,
+                            step = CreatePollStep.CREATED,
+                            stagedPayload = payload,
+                            validationError = null
+                        )
+                    )
+                }
+            }.onFailure { err ->
+                val msg = err.message?.takeIf { it.isNotBlank() } ?: "Could not create poll"
+                _uiState.update { cur ->
+                    cur.copy(
+                        createPollState = cur.createPollState.copy(
+                            isCreating = false,
+                            validationError = msg
+                        )
+                    )
+                }
+                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    fun sendStagedPollToChat(context: Context) {
+        val state = _uiState.value
+        val cp = state.createPollState
+        val staged = cp.stagedPayload ?: return
+        val convId = currentChat?.id ?: state.peerId
+        if (convId.isBlank()) return
+
+        val now = System.currentTimeMillis()
+        if (isUiTestMode(context)) {
+            val finalPayload = applyDraftSettingsToPayload(
+                staged = staged,
+                draft = cp.draft,
+                creatorAccountId = "self",
+                creatorRole = cp.creatorRole,
+                isGroup = state.isGroup,
+                nowMs = now
+            )
+            val wireContent = PollWireCodec.encodePoll(finalPayload)
+            val msgId = "demo_poll_${UUID.randomUUID()}"
+            val expiresAt = if (state.disappearingSeconds > 0L) now + state.disappearingSeconds * 1000L else 0L
+            val timeFormat = SimpleDateFormat("h:mm a", Locale.getDefault())
+            val demoMsg = ChatMessage(
+                id = msgId,
+                text = wireContent,
+                senderName = "Me",
+                isFromMe = true,
+                timestamp = timeFormat.format(Date(now)),
+                timestampMillis = now,
+                status = "DELIVERED",
+                isDelivered = true,
+                isRead = true,
+                isEncrypted = true,
+                isPinned = finalPayload.autoPin,
+                messageType = "POLL",
+                expiresAt = expiresAt,
+                senderAccountId = "self",
+                isConfidential = state.isConfidential
+            )
+            val record = PollRecord(
+                pollId = finalPayload.pollId,
+                messageId = msgId,
+                conversationId = convId,
+                creatorAccountId = "self",
+                creatorRoleSnapshot = finalPayload.creatorRole,
+                mode = PollMode.fromWire(finalPayload.mode),
+                choiceCap = finalPayload.choiceCap,
+                question = finalPayload.question,
+                visibilityRule = PollVisibilityRule.fromWire(finalPayload.visibility),
+                shieldMode = PollShieldMode.fromWire(finalPayload.shield),
+                closeRule = PollCloseRule.fromWire(finalPayload.closeRule),
+                closeAtMs = finalPayload.closeAtMs,
+                quorumTarget = finalPayload.quorumTarget,
+                eligibility = PollEligibility.fromWire(finalPayload.eligibility),
+                snapshotMemberIds = finalPayload.snapshotMemberIds,
+                allowChange = finalPayload.allowChange,
+                allowSuggestOptions = finalPayload.allowSuggest,
+                autoPin = finalPayload.autoPin,
+                verifiedOnly = finalPayload.verifiedOnly,
+                redactPreview = finalPayload.redactPreview,
+                shuffleOptions = finalPayload.shuffle,
+                allowNote = finalPayload.allowNote,
+                createdAtMs = now,
+                updatedAtMs = now
+            )
+            demoPollsById[record.pollId] = record
+            demoPollOptionsById[record.pollId] = finalPayload.options.mapIndexed { i, opt ->
+                PollOptionRecord(
+                    pollId = record.pollId,
+                    optionId = opt.id,
+                    optionIndex = i,
+                    label = opt.label,
+                    addedByAccountId = "self",
+                    createdAtMs = now
+                )
+            }.toMutableList()
+            demoPollVotesById.getOrPut(record.pollId) { LinkedHashMap() }
+
+            _uiState.update { cur ->
+                val updatedMsgs = (if (finalPayload.autoPin) cur.messages.map { it.copy(isPinned = false) } else cur.messages) + demoMsg
+                demoThreads[convId] = updatedMsgs
+                cur.copy(
+                    messages = updatedMsgs,
+                    pinnedMessage = if (finalPayload.autoPin) demoMsg else cur.pinnedMessage,
+                    createPollState = CreatePollUiState()
+                )
+            }
+            refreshDemoPolls(convId)
+            Toast.makeText(context, "Encrypted poll sent", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        _uiState.update {
+            it.copy(createPollState = cp.copy(isCreating = true))
+        }
+        viewModelScope.launch {
+            val targetPeerId = state.peerId.ifBlank { convId }
+            val res = pollRepository.applySettingsAndSendPoll(
+                context = context,
+                conversationId = convId,
+                peerAccountId = targetPeerId,
+                stagedPayload = staged,
+                updatedDraft = cp.draft
+            )
+            res.onSuccess { chatMsg ->
+                _uiState.update { cur ->
+                    val alreadyPresent = cur.messages.any { it.id == chatMsg.id }
+                    val baseList = if (chatMsg.isPinned) {
+                        cur.messages.map { it.copy(isPinned = false) }
+                    } else {
+                        cur.messages
+                    }
+                    val updatedMsgs = if (alreadyPresent) baseList else baseList + chatMsg
+                    cur.copy(
+                        messages = updatedMsgs,
+                        pinnedMessage = if (chatMsg.isPinned) chatMsg else cur.pinnedMessage,
+                        createPollState = CreatePollUiState()
+                    )
+                }
+                refreshPollsForConversation(context, convId, state.peerName)
+                Toast.makeText(context, "Encrypted poll sent", Toast.LENGTH_SHORT).show()
+            }.onFailure { err ->
+                val reason = err.message?.takeIf { it.isNotBlank() } ?: "Failed to send poll"
+                _uiState.update { cur ->
+                    cur.copy(createPollState = cur.createPollState.copy(isCreating = false, validationError = reason))
+                }
+                Toast.makeText(context, reason, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    fun togglePollVoteOption(context: Context, pollId: String, optionId: String) {
+        val state = _uiState.value
+        val summary = state.pollSummariesByMessageId.values.firstOrNull { it.poll.pollId == pollId } ?: return
+        val poll = summary.poll
+        if (poll.isClosed) {
+            Toast.makeText(context, "Poll is closed and locked", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (summary.eligibilityReason.isNotBlank()) {
+            Toast.makeText(context, summary.eligibilityReason, Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (!poll.allowChange && summary.hasViewerVoted) {
+            Toast.makeText(context, "Final vote mode: your vote is locked", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val currentPicks = summary.options
+            .filter { it.isSelected }
+            .let { selected ->
+                if (poll.mode == PollMode.RANKED) {
+                    selected.sortedBy { it.selectedRank }.map { it.optionId }
+                } else {
+                    selected.map { it.optionId }
+                }
+            }
+
+        val nextPicks: List<String> = when {
+            poll.mode == PollMode.PULSE || (poll.mode == PollMode.CHOICE && poll.choiceCap == 1) -> {
+                if (currentPicks.firstOrNull() == optionId) emptyList() else listOf(optionId)
+            }
+            poll.mode == PollMode.RANKED -> {
+                val next = currentPicks.toMutableList()
+                val idx = next.indexOf(optionId)
+                if (idx >= 0) {
+                    next.removeAt(idx)
+                } else {
+                    val rankCap = minOf(3, summary.options.size)
+                    if (next.size >= rankCap) {
+                        Toast.makeText(context, "Top $rankCap ranked slots full — tap a pick to remove", Toast.LENGTH_SHORT).show()
+                        return
+                    }
+                    next.add(optionId)
+                }
+                next
+            }
+            else -> {
+                val next = currentPicks.toMutableList()
+                val idx = next.indexOf(optionId)
+                if (idx >= 0) {
+                    next.removeAt(idx)
+                } else {
+                    if (poll.choiceCap > 0 && next.size >= poll.choiceCap) {
+                        Toast.makeText(context, "Max ${poll.choiceCap} picks allowed", Toast.LENGTH_SHORT).show()
+                        return
+                    }
+                    next.add(optionId)
+                }
+                next
+            }
+        }
+
+        val convId = currentChat?.id ?: state.peerId
+        if (isUiTestMode(context)) {
+            val rec = demoPollsById[pollId] ?: return
+            val votesMap = demoPollVotesById.getOrPut(pollId) { LinkedHashMap() }
+            val existing = votesMap["self"]
+            votesMap["self"] = PollVoteRecord(
+                pollId = pollId,
+                voterAccountId = "self",
+                selectedOptionIds = nextPicks,
+                note = existing?.note.orEmpty(),
+                voteSeq = (existing?.voteSeq ?: 0L) + 1L,
+                updatedAtMs = System.currentTimeMillis()
+            )
+            if (rec.closeRule == PollCloseRule.QUORUM_CUSTOM && rec.quorumTarget > 0) {
+                val count = votesMap.values.count { it.selectedOptionIds.isNotEmpty() }
+                if (count >= rec.quorumTarget) {
+                    demoPollsById[pollId] = rec.copy(isClosed = true, closedAtMs = System.currentTimeMillis())
+                    Toast.makeText(context, "Quorum reached — Poll decided!", Toast.LENGTH_SHORT).show()
+                }
+            }
+            refreshDemoPolls(convId)
+            return
+        }
+
+        viewModelScope.launch {
+            val targetPeerId = state.peerId.ifBlank { convId }
+            when (val res = pollRepository.castOrUpdateVote(context, convId, targetPeerId, pollId, nextPicks)) {
+                is PollActionOutcome.Success -> {
+                    if (res.message.isNotBlank()) {
+                        Toast.makeText(context, res.message, Toast.LENGTH_SHORT).show()
+                    }
+                    refreshPollsForConversation(context, convId, state.peerName)
+                }
+                is PollActionOutcome.Rejected -> {
+                    Toast.makeText(context, res.reason, Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    fun openViewVotesSheet(pollId: String) {
+        _uiState.update { it.copy(activeViewVotesPollId = pollId) }
+    }
+
+    fun dismissViewVotesSheet() {
+        _uiState.update { it.copy(activeViewVotesPollId = null) }
+    }
+
+    fun openVoteNoteSheet(pollId: String) {
+        _uiState.update { it.copy(activeVoteNotePollId = pollId) }
+    }
+
+    fun dismissVoteNoteSheet() {
+        _uiState.update { it.copy(activeVoteNotePollId = null) }
+    }
+
+    fun savePollVoteNote(context: Context, pollId: String, note: String) {
+        val state = _uiState.value
+        val summary = state.pollSummariesByMessageId.values.firstOrNull { it.poll.pollId == pollId } ?: run {
+            dismissVoteNoteSheet()
+            return
+        }
+        val currentPicks = summary.options
+            .filter { it.isSelected }
+            .let { sel -> if (summary.poll.mode == PollMode.RANKED) sel.sortedBy { it.selectedRank } else sel }
+            .map { it.optionId }
+        val cleanNote = note.trim().take(PollLimits.MAX_NOTE_LEN)
+        if (currentPicks.isEmpty()) {
+            dismissVoteNoteSheet()
+            Toast.makeText(context, "Select an option before adding a note", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val convId = currentChat?.id ?: state.peerId
+        val targetPeerId = state.peerId.ifBlank { convId }
+        dismissVoteNoteSheet()
+
+        if (isUiTestMode(context)) {
+            val votesMap = demoPollVotesById.getOrPut(pollId) { LinkedHashMap() }
+            val existing = votesMap["self"]
+            votesMap["self"] = PollVoteRecord(
+                pollId = pollId,
+                voterAccountId = "self",
+                selectedOptionIds = existing?.selectedOptionIds ?: currentPicks,
+                note = cleanNote,
+                voteSeq = (existing?.voteSeq ?: 0L) + 1L,
+                updatedAtMs = System.currentTimeMillis()
+            )
+            refreshDemoPolls(convId)
+            Toast.makeText(context, "Vote note saved", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        viewModelScope.launch {
+            when (val res = pollRepository.castOrUpdateVote(context, convId, targetPeerId, pollId, currentPicks, noteOverride = cleanNote)) {
+                is PollActionOutcome.Success -> {
+                    refreshPollsForConversation(context, convId, state.peerName)
+                    Toast.makeText(context, "Vote note saved", Toast.LENGTH_SHORT).show()
+                }
+                is PollActionOutcome.Rejected -> {
+                    Toast.makeText(context, res.reason, Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    fun openSuggestPollOptionSheet(pollId: String) {
+        _uiState.update { it.copy(activeSuggestOptionPollId = pollId) }
+    }
+
+    fun dismissSuggestPollOptionSheet() {
+        _uiState.update { it.copy(activeSuggestOptionPollId = null) }
+    }
+
+    fun submitSuggestedPollOption(context: Context, pollId: String, label: String) {
+        val clean = label.trim().take(PollLimits.MAX_OPTION_LEN)
+        if (clean.isEmpty()) {
+            Toast.makeText(context, "Enter an option first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val state = _uiState.value
+        val convId = currentChat?.id ?: state.peerId
+        dismissSuggestPollOptionSheet()
+
+        if (isUiTestMode(context)) {
+            val poll = demoPollsById[pollId] ?: return
+            if (poll.isClosed || !poll.allowSuggestOptions || poll.mode == PollMode.PULSE) {
+                Toast.makeText(context, "Suggestions are closed for this poll", Toast.LENGTH_SHORT).show()
+                return
+            }
+            val list = demoPollOptionsById[pollId] ?: return
+            if (list.size >= PollLimits.MAX_OPTIONS) {
+                Toast.makeText(context, "Maximum 12 options reached", Toast.LENGTH_SHORT).show()
+                return
+            }
+            val isCreator = poll.creatorAccountId == "self"
+            if (!isCreator && list.any { it.addedByAccountId == "self" }) {
+                Toast.makeText(context, "You already added an option", Toast.LENGTH_SHORT).show()
+                return
+            }
+            list.add(
+                PollOptionRecord(
+                    pollId = pollId,
+                    optionId = "sug_${UUID.randomUUID().toString().take(8)}",
+                    optionIndex = list.size,
+                    label = clean,
+                    addedByAccountId = "self"
+                )
+            )
+            refreshDemoPolls(convId)
+            Toast.makeText(context, "Option added to poll", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        viewModelScope.launch {
+            val targetPeerId = state.peerId.ifBlank { convId }
+            when (val res = pollRepository.suggestOption(context, convId, targetPeerId, pollId, clean)) {
+                is PollActionOutcome.Success -> {
+                    refreshPollsForConversation(context, convId, state.peerName)
+                    Toast.makeText(context, res.message, Toast.LENGTH_SHORT).show()
+                }
+                is PollActionOutcome.Rejected -> {
+                    Toast.makeText(context, res.reason, Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    fun closePollNow(context: Context, pollId: String) {
+        val state = _uiState.value
+        val convId = currentChat?.id ?: state.peerId
+        if (isUiTestMode(context)) {
+            val existing = demoPollsById[pollId] ?: return
+            demoPollsById[pollId] = existing.copy(
+                isClosed = true,
+                closedByAccountId = "self",
+                closedAtMs = System.currentTimeMillis()
+            )
+            refreshDemoPolls(convId)
+            Toast.makeText(context, "Poll locked · Winner finalized", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        viewModelScope.launch {
+            val targetPeerId = state.peerId.ifBlank { convId }
+            when (val res = pollRepository.closePollNow(context, convId, targetPeerId, pollId)) {
+                is PollActionOutcome.Success -> {
+                    refreshPollsForConversation(context, convId, state.peerName)
+                    Toast.makeText(context, res.message, Toast.LENGTH_SHORT).show()
+                }
+                is PollActionOutcome.Rejected -> {
+                    Toast.makeText(context, res.reason, Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    fun pinWinningPollDecision(context: Context, summary: PollUiSummary) {
+        val targetMsg = _uiState.value.messages.firstOrNull { it.id == summary.poll.messageId } ?: return
+        if (!targetMsg.isPinned) {
+            togglePin(context, targetMsg)
+        }
+        dismissViewVotesSheet()
+        Toast.makeText(context, "Pinned poll decision", Toast.LENGTH_SHORT).show()
+    }
+
+    fun scheduleReminderForPollWinner(context: Context, summary: PollUiSummary) {
+        val targetMsg = _uiState.value.messages.firstOrNull { it.id == summary.poll.messageId } ?: return
+        dismissViewVotesSheet()
+        openReminderForMessage(context, targetMsg)
+    }
+
+    private fun resolveLocalViewerRole(context: Context, state: ChatUiState): String {
+        if (!state.isGroup) return "OWNER"
+        val myId = SessionManager.getInstance(context).getAccountId()?.trim().orEmpty()
+        val myMember = state.groupMembers.firstOrNull {
+            (myId.isNotBlank() && it.id.equals(myId, ignoreCase = true)) || it.id == "self"
+        }
+        return myMember?.role?.name ?: "MEMBER"
+    }
+
+    private fun buildDemoWirePayload(draft: CreatePollDraft, creatorRole: String): PollWirePayload {
+        val now = System.currentTimeMillis()
+        val options = if (draft.mode == PollMode.PULSE) {
+            PollWireCodec.pulseDefaultOptions("self")
+        } else {
+            draft.options.map { it.trim().take(PollLimits.MAX_OPTION_LEN) }
+                .filter { it.isNotEmpty() }
+                .take(PollLimits.MAX_OPTIONS)
+                .mapIndexed { idx, label ->
+                    PollOptionWirePayload(id = "opt_${idx + 1}_${UUID.randomUUID().toString().take(6)}", label = label, addedBy = "self")
+                }
+        }
+        return PollWirePayload(
+            pollId = UUID.randomUUID().toString(),
+            creatorAccountId = "self",
+            creatorRole = creatorRole,
+            mode = draft.mode.wireValue,
+            choiceCap = when (draft.mode) {
+                PollMode.PULSE -> 1
+                PollMode.RANKED -> minOf(3, options.size)
+                PollMode.CHOICE -> draft.choiceCap.coerceIn(0, options.size)
+            },
+            question = draft.question.trim().take(PollLimits.MAX_QUESTION_LEN),
+            visibility = draft.visibilityRule.wireValue,
+            shield = draft.shieldMode.wireValue,
+            closeRule = draft.closeRule.wireValue,
+            closeAtMs = PollPolicyEngine.computeAutoCloseAtMs(draft.closeRule, now, draft.customCloseAtMs),
+            quorumTarget = if (draft.closeRule == PollCloseRule.QUORUM_CUSTOM) draft.customQuorumTarget else 0,
+            eligibility = draft.eligibility.wireValue,
+            allowChange = draft.allowChange,
+            allowSuggest = draft.allowSuggestOptions && draft.mode != PollMode.PULSE,
+            autoPin = draft.autoPin,
+            verifiedOnly = draft.verifiedOnly,
+            redactPreview = draft.redactPreview,
+            shuffle = draft.shuffleOptions,
+            allowNote = draft.allowNote,
+            createdAtMs = now,
+            options = options
+        )
+    }
+
+    private fun applyDraftSettingsToPayload(
+        staged: PollWirePayload,
+        draft: CreatePollDraft,
+        creatorAccountId: String,
+        creatorRole: String,
+        isGroup: Boolean,
+        nowMs: Long
+    ): PollWirePayload {
+        val vis = PollPolicyEngine.sanitizeVisibilityForRole(draft.visibilityRule, creatorRole, isGroup)
+        val pollMode = PollMode.fromWire(staged.mode)
+        return staged.copy(
+            creatorAccountId = creatorAccountId,
+            creatorRole = creatorRole,
+            choiceCap = when (pollMode) {
+                PollMode.PULSE -> 1
+                PollMode.RANKED -> minOf(3, staged.options.size)
+                PollMode.CHOICE -> draft.choiceCap.coerceIn(0, staged.options.size)
+            },
+            visibility = vis.wireValue,
+            shield = draft.shieldMode.wireValue,
+            closeRule = draft.closeRule.wireValue,
+            closeAtMs = PollPolicyEngine.computeAutoCloseAtMs(draft.closeRule, nowMs, draft.customCloseAtMs),
+            quorumTarget = if (draft.closeRule == PollCloseRule.QUORUM_CUSTOM) draft.customQuorumTarget.coerceIn(2, 500) else 0,
+            eligibility = draft.eligibility.wireValue,
+            allowChange = draft.allowChange,
+            allowSuggest = draft.allowSuggestOptions && pollMode != PollMode.PULSE,
+            autoPin = draft.autoPin,
+            verifiedOnly = draft.verifiedOnly,
+            redactPreview = draft.redactPreview,
+            shuffle = draft.shuffleOptions,
+            allowNote = draft.allowNote,
+            createdAtMs = nowMs
+        )
+    }
+
+    private fun refreshDemoPolls(conversationId: String) {
+        val state = _uiState.value
+        val now = System.currentTimeMillis()
+        val memberRecords = state.groupMembers.map {
+            app.platform.client.core.database.dao.GroupMemberRecord(
+                groupId = conversationId,
+                accountId = it.id,
+                displayName = it.name,
+                username = it.username,
+                role = it.role.name,
+                initials = it.initials
+            )
+        }
+        val map = LinkedHashMap<String, app.platform.client.core.database.polls.PollUiSummary>()
+        demoPollsById.values.filter { it.conversationId == conversationId }.forEach { rec ->
+            val opts = demoPollOptionsById[rec.pollId].orEmpty()
+            val votes = demoPollVotesById[rec.pollId]?.values?.toList().orEmpty()
+            map[rec.messageId] = PollPolicyEngine.buildUiSummary(
+                poll = rec,
+                options = opts,
+                votes = votes,
+                viewerAccountId = "self",
+                members = memberRecords,
+                isGroup = state.isGroup,
+                peerDisplayName = state.peerName,
+                blockedAccountIds = state.blockedGroupIdentifiers,
+                nowMs = now
+            )
+        }
+        _uiState.update { cur ->
+            cur.copy(
+                pollSummariesByMessageId = map,
+                pinnedPollSummary = selectPinnedPollSummary(map, cur.pinnedMessage)
+            )
+        }
+    }
+
+    private suspend fun refreshPollsForConversation(
+        context: Context,
+        conversationId: String,
+        peerName: String
+    ) {
+        if (conversationId.isBlank()) return
+        val summaries = pollRepository.loadSummariesForConversation(
+            context = context,
+            conversationId = conversationId,
+            peerDisplayName = peerName
+        )
+        _uiState.update { state ->
+            state.copy(
+                pollSummariesByMessageId = summaries,
+                pinnedPollSummary = selectPinnedPollSummary(summaries, state.pinnedMessage)
+            )
+        }
+        scheduleNextPollExpiryTick(context, conversationId, peerName, summaries.values)
+    }
+
+    private fun selectPinnedPollSummary(
+        summaries: Map<String, app.platform.client.core.database.polls.PollUiSummary>,
+        pinnedMessage: ChatMessage?
+    ): app.platform.client.core.database.polls.PollUiSummary? {
+        return pinnedMessage?.let { summaries[it.id] }
+    }
+
+    private fun scheduleNextPollExpiryTick(
+        context: Context,
+        conversationId: String,
+        peerName: String,
+        summaries: Collection<app.platform.client.core.database.polls.PollUiSummary>
+    ) {
+        pollExpiryTimerJob?.cancel()
+        val now = System.currentTimeMillis()
+        val earliestCloseAt = summaries
+            .map { it.poll }
+            .filter { !it.isClosed && it.closeAtMs > now }
+            .minOfOrNull { it.closeAtMs }
+            ?: return
+        val delayMs = (earliestCloseAt - now + 250L).coerceIn(1_000L, 3_600_000L)
+        pollExpiryTimerJob = viewModelScope.launch {
+            delay(delayMs)
+            refreshPollsForConversation(context, conversationId, peerName)
+        }
     }
 }
 

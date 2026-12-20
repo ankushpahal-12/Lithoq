@@ -41,8 +41,10 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.platform.client.core.audio.WaveformCodec
+import app.platform.client.core.database.polls.PollWireCodec
 import app.platform.client.core.network.api.MediaTransferProgress
 import app.platform.client.core.network.api.SovereignChunkCrypto
+import app.platform.client.core.text.LithoqRichTextCodec
 import app.platform.client.core.network.api.TransferDirection
 import app.platform.client.core.network.api.TransferStatus
 import app.platform.client.core.security.privacy.SovereignFileSanitizer
@@ -739,9 +741,10 @@ fun QuotedReplySnippetInBubble(
                 val formattedBody = when {
                     SovereignChunkCrypto.isBurnedViewOnceText(replyText) -> "Opened view-once media"
                     SovereignChunkCrypto.isViewOnceSealed(replyText) -> "① View-once media"
+                    PollWireCodec.isPollMessage(replyText) -> PollWireCodec.plainSummary(replyText)
                     replyText.startsWith("[MEDIA:audio/") -> "🎤 Voice note"
                     replyText.startsWith("[MEDIA:") -> "📎 Media attachment"
-                    else -> replyText
+                    else -> LithoqRichTextCodec.plainText(replyText)
                 }
                 Text(
                     text = if (isBlockedTarget && !isPeeked) {

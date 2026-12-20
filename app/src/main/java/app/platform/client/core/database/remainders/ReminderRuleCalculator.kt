@@ -1,6 +1,7 @@
 package app.platform.client.core.database.remainders
 
 import app.platform.client.core.database.dao.MessageReminderRecord
+import app.platform.client.core.database.polls.PollWireCodec
 import java.time.DayOfWeek
 import java.time.Instant
 import java.time.LocalDate
@@ -321,7 +322,9 @@ object ReminderRuleCalculator {
         val trimmed = messageText.trim()
         if (trimmed.isEmpty() || trimmed.length > 500) return null
         if (trimmed.startsWith("[MEDIA:", ignoreCase = true) ||
-            trimmed.startsWith("[VIEW_ONCE", ignoreCase = true)
+            trimmed.startsWith("[VIEW_ONCE", ignoreCase = true) ||
+            PollWireCodec.isPollMessage(trimmed) ||
+            PollWireCodec.isPollControlPacket(trimmed)
         ) {
             return null
         }

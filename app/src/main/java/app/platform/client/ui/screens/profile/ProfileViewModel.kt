@@ -214,8 +214,8 @@ class ProfileViewModel(
     // PIN-Verified Mobile Number Migration & Auto SIM-Bind Flow
     // -------------------------------------------------------------------------
 
-    fun openContactMigrationSheet(context: Context? = null) {
-        if (context != null && !_uiState.value.isDemoMode) {
+    fun openContactMigrationSheet(context: Context) {
+        if (!_uiState.value.isDemoMode) {
             HardwareBiometricUnlocker.verifySensitiveAction(
                 context = context,
                 title = "Change Mobile Number",

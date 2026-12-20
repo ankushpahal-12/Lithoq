@@ -4,6 +4,10 @@ import android.net.Uri
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.Color
 import app.platform.client.core.database.dao.GroupPolicyRecord
+import app.platform.client.core.database.polls.CreatePollDraft
+import app.platform.client.core.database.polls.PollUiSummary
+import app.platform.client.core.database.polls.PollWirePayload
+import app.platform.client.core.text.LithoqTextSpan
 import app.platform.client.core.network.api.MediaTransferProgress
 import app.platform.client.core.notifications.BlockedGroupMessageMode
 import app.platform.client.ui.screens.chat.components.ContactEntry
@@ -84,6 +88,7 @@ data class ChatUiState(
     val statusSubtitle: String = "End-to-end encrypted",
     val messages: List<ChatMessage> = emptyList(),
     val inputText: String = "",
+    val inputFormatSpans: List<LithoqTextSpan> = emptyList(),
     val isAttachmentSheetOpen: Boolean = false,
     val isViewOnceUploadEnabled: Boolean = false,
     val isStrictFlattenPdfEnabled: Boolean = false,
@@ -150,7 +155,28 @@ data class ChatUiState(
     val nextScheduledSendLabel: String? = null,
     val scheduleSheetTarget: ScheduleMessageSheetTarget? = null,
     val isSavedScheduledOpen: Boolean = false,
-    val demoSavedScheduledItems: List<SavedScheduledUiItem> = emptyList()
+    val demoSavedScheduledItems: List<SavedScheduledUiItem> = emptyList(),
+    val pollSummariesByMessageId: Map<String, PollUiSummary> = emptyMap(),
+    val pinnedPollSummary: PollUiSummary? = null,
+    val createPollState: CreatePollUiState = CreatePollUiState(),
+    val activeViewVotesPollId: String? = null,
+    val activeVoteNotePollId: String? = null,
+    val activeSuggestOptionPollId: String? = null
+)
+
+enum class CreatePollStep {
+    MODE, COMPOSE, CREATED, SETTINGS
+}
+
+@Immutable
+data class CreatePollUiState(
+    val isOpen: Boolean = false,
+    val step: CreatePollStep = CreatePollStep.MODE,
+    val draft: CreatePollDraft = CreatePollDraft(),
+    val isCreating: Boolean = false,
+    val stagedPayload: PollWirePayload? = null,
+    val creatorRole: String = "MEMBER",
+    val validationError: String? = null
 )
 
 /**

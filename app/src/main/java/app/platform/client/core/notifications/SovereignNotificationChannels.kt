@@ -19,7 +19,9 @@ import androidx.core.app.Person
 import androidx.core.app.RemoteInput
 import androidx.core.content.ContextCompat
 import app.platform.client.MainActivity
+import app.platform.client.core.database.polls.PollWireCodec
 import app.platform.client.core.security.suicide.DuressSecurityManager
+import app.platform.client.core.text.LithoqRichTextCodec
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -117,6 +119,9 @@ object SovereignNotificationChannels {
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
             ?: return
 
+        val appLockOnChannels = runCatching { DuressSecurityManager.isAppLockEnabled(context) }
+            .getOrDefault(false)
+
         val messageWakeupChannel = NotificationChannel(
             CHANNEL_MESSAGES_WAKEUP,
             "Encrypted Message Wakeups",
@@ -124,6 +129,7 @@ object SovereignNotificationChannels {
         ).apply {
             description = "Zero-knowledge wakeup cues when new encrypted envelopes arrive."
             setShowBadge(true)
+            lockscreenVisibility = Notification.VISIBILITY_PRIVATE
         }
 
         val chatMessagesChannel = NotificationChannel(
@@ -134,6 +140,7 @@ object SovereignNotificationChannels {
             description = "Interactive chat notifications with inline Reply and Mark as Read."
             enableVibration(true)
             setShowBadge(true)
+            lockscreenVisibility = Notification.VISIBILITY_PRIVATE
         }
 
         val securityAlertsChannel = NotificationChannel(
@@ -144,6 +151,7 @@ object SovereignNotificationChannels {
             description = "High-priority notifications for session revocations and security notices."
             enableVibration(true)
             setShowBadge(true)
+            lockscreenVisibility = Notification.VISIBILITY_PRIVATE
         }
 
         val silentSyncChannel = NotificationChannel(
@@ -153,6 +161,7 @@ object SovereignNotificationChannels {
         ).apply {
             description = "Quiet operational indicators for prekey replenishment and sync."
             setShowBadge(false)
+            lockscreenVisibility = Notification.VISIBILITY_PRIVATE
         }
 
         val incomingCallRingtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
@@ -169,7 +178,11 @@ object SovereignNotificationChannels {
             description = "Full-screen ringing notifications for incoming encrypted voice and video calls."
             enableVibration(true)
             setShowBadge(false)
-            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            lockscreenVisibility = if (appLockOnChannels) {
+                Notification.VISIBILITY_PRIVATE
+            } else {
+                Notification.VISIBILITY_PUBLIC
+            }
             setSound(incomingCallRingtoneUri, ringtoneAudioAttributes)
         }
 
@@ -252,24 +265,67 @@ object SovereignNotificationChannels {
         )
     }
 
+    data class CallNotificationCopy(
+        val displayTitle: String,
+        val statusText: String,
+        val visibility: Int,
+        val blindCaller: Boolean
+    )
+
+    fun resolveCallNotificationCopy(
+        appLockEnabled: Boolean,
+        blindWakeupPreviewOnly: Boolean,
+        hideMessageContent: Boolean,
+        isIncomingRinging: Boolean,
+        isOutgoingRinging: Boolean,
+        isVideo: Boolean,
+        peerDisplayName: String
+    ): CallNotificationCopy {
+        val blindCaller = appLockEnabled || blindWakeupPreviewOnly || hideMessageContent
+        val displayTitle = if (blindCaller) {
+            "Lithoq"
+        } else {
+            peerDisplayName.ifBlank { "Lithoq Call" }
+        }
+        val mediaNoun = if (isVideo) "video call" else "call"
+        val statusText = when {
+            isIncomingRinging ->
+                if (blindCaller) "Incoming $mediaNoun • End-to-end encrypted" else "Incoming $mediaNoun"
+            isOutgoingRinging ->
+                if (blindCaller) "Calling… • End-to-end encrypted" else "Ringing… • End-to-end encrypted"
+            else -> "End-to-end encrypted • Tap to return to $mediaNoun"
+        }
+        val visibility = if (isIncomingRinging && !blindCaller) {
+            NotificationCompat.VISIBILITY_PUBLIC
+        } else {
+            NotificationCompat.VISIBILITY_PRIVATE
+        }
+        return CallNotificationCopy(
+            displayTitle = displayTitle,
+            statusText = statusText,
+            visibility = visibility,
+            blindCaller = blindCaller
+        )
+    }
+
     fun buildCallNotification(context: Context, spec: CallNotificationUiSpec): Notification {
         val appContext = context.applicationContext
         ensureChannels(appContext)
 
         val prefs = NotificationPreferencesManager.getPreferences(appContext)
-        val blindCaller = prefs.blindWakeupPreviewOnly || prefs.hideMessageContent
-        val displayTitle = if (blindCaller) {
-            "Lithoq"
-        } else {
-            spec.peerDisplayName.ifBlank { "Lithoq Call" }
-        }
-        val mediaNoun = if (spec.isVideo) "video call" else "call"
-        val statusText = when {
-            spec.isIncomingRinging ->
-                if (blindCaller) "Incoming $mediaNoun • End-to-end encrypted" else "Incoming $mediaNoun"
-            spec.isOutgoingRinging -> "Ringing… • End-to-end encrypted"
-            else -> "End-to-end encrypted • Tap to return to $mediaNoun"
-        }
+        val appLockEnabled = runCatching { DuressSecurityManager.isAppLockEnabled(appContext) }
+            .getOrDefault(false)
+        val copy = resolveCallNotificationCopy(
+            appLockEnabled = appLockEnabled,
+            blindWakeupPreviewOnly = prefs.blindWakeupPreviewOnly,
+            hideMessageContent = prefs.hideMessageContent,
+            isIncomingRinging = spec.isIncomingRinging,
+            isOutgoingRinging = spec.isOutgoingRinging,
+            isVideo = spec.isVideo,
+            peerDisplayName = spec.peerDisplayName
+        )
+        val displayTitle = copy.displayTitle
+        val statusText = copy.statusText
 
         val callerPerson = Person.Builder()
             .setName(displayTitle)
@@ -322,6 +378,16 @@ object SovereignNotificationChannels {
             NotificationCompat.CallStyle.forOngoingCall(callerPerson, hangupPendingIntent)
         }.setIsVideo(spec.isVideo)
 
+        val publicCallRedacted = NotificationCompat.Builder(appContext, channelId)
+            .setSmallIcon(smallIcon)
+            .setContentTitle("Lithoq")
+            .setContentText(
+                if (spec.isIncomingRinging) "Incoming encrypted call" else "Encrypted call in progress"
+            )
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .build()
+
         val builder = NotificationCompat.Builder(appContext, channelId)
             .setSmallIcon(smallIcon)
             .setContentTitle(displayTitle)
@@ -333,16 +399,13 @@ object SovereignNotificationChannels {
             .setOnlyAlertOnce(!spec.isIncomingRinging)
             .setAutoCancel(false)
             .setContentIntent(returnPendingIntent)
-            .setVisibility(
-                if (spec.isIncomingRinging && !blindCaller) {
-                    NotificationCompat.VISIBILITY_PUBLIC
-                } else {
-                    NotificationCompat.VISIBILITY_PRIVATE
-                }
-            )
+            .setVisibility(copy.visibility)
             .setPriority(
                 if (spec.isIncomingRinging) NotificationCompat.PRIORITY_MAX else NotificationCompat.PRIORITY_LOW
             )
+        if (copy.visibility == NotificationCompat.VISIBILITY_PRIVATE) {
+            builder.setPublicVersion(publicCallRedacted)
+        }
 
         if (spec.isIncomingRinging && spec.fullScreenIntent != null) {
             builder.setFullScreenIntent(spec.fullScreenIntent, true)
@@ -581,9 +644,12 @@ object SovereignNotificationChannels {
                 "Opened attachment"
             app.platform.client.core.network.api.SovereignChunkCrypto.isViewOnceSealed(messageText) ->
                 "View-once attachment"
+            PollWireCodec.isPollMessage(messageText) ->
+                PollWireCodec.plainSummary(messageText, forceConfidential = hidePreview)
+            PollWireCodec.isPollControlPacket(messageText) -> "Poll update"
             messageText.startsWith("[MEDIA:audio/", ignoreCase = true) -> "Voice note"
             messageText.startsWith("[MEDIA:", ignoreCase = true) -> "Attachment"
-            else -> messageText.ifBlank { "New message" }
+            else -> LithoqRichTextCodec.plainText(messageText).ifBlank { "New message" }
         }
 
         val resolvedConvTitle = when {
@@ -1087,7 +1153,7 @@ object SovereignNotificationChannels {
         }
 
         val cleanPeer = peerTitle.trim().ifBlank { "Chat" }
-        val cleanSnippet = messageSnippet.trim().replace('\n', ' ').take(120)
+        val cleanSnippet = LithoqRichTextCodec.plainText(messageSnippet).trim().replace('\n', ' ').take(120)
         return when (event) {
             ScheduledNotificationEvent.SENT -> {
                 if (globalHideContent || cleanSnippet.isEmpty()) {

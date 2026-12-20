@@ -627,6 +627,13 @@ class RegistrationRepository(
                     Log.w("RegistrationRepository", "Deferred PQ backup key enclave seal: ${e.message}")
                 }
             }
+            runCatching {
+                HardwareSplitShareCustodyManager.sealRecoveryEntropyFromMnemonic(
+                    context = context,
+                    accountId = session.accountId,
+                    mnemonicWords = mnemonicWords
+                )
+            }
 
             // Save Long-term Identity Keys
             val identityDao = IdentityKeyDao(db)
@@ -700,6 +707,7 @@ class RegistrationRepository(
             sessionManager.saveSession(session)
             SimBindingManager.pinCurrentSimLocally(context, session.accountId, simSnapshot)
             PushNotificationCoordinator.onSessionEstablished(context)
+            runCatching { AccountRepository().enrollQuickReauthIfEligible(context) }
 
             // 9b. Sign & publish ML-DSA-44 Device Continuity Proof (persisted locally for automatic background retry if offline)
             try {
