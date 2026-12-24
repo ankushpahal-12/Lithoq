@@ -28,9 +28,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -63,7 +61,6 @@ fun ProfileScreen(
     onOpenScanQr: () -> Unit = {}
 ) {
     val context = LocalContext.current
-    val clipboardManager = LocalClipboardManager.current
     val uiState by viewModel.uiState.collectAsState()
 
     val avatarPickerLauncher = rememberLauncherForActivityResult(
@@ -311,10 +308,13 @@ fun ProfileScreen(
                         iconTint = primaryTeal,
                         textColor = textPrimary,
                         onClick = {
-                            if (uiState.accountId.isNotBlank()) {
-                                clipboardManager.setText(AnnotatedString(uiState.accountId))
-                                Toast.makeText(context, "Account ID copied", Toast.LENGTH_SHORT).show()
-                            }
+                            app.platform.client.core.security.privacy.SovereignClipboardManager
+                                .copySensitiveText(
+                                    context = context,
+                                    label = "Lithoq Account ID",
+                                    text = uiState.accountId,
+                                    toastMessage = "Account ID copied"
+                                )
                         }
                     )
                     SelfProfileQuickAction(
@@ -358,10 +358,13 @@ fun ProfileScreen(
                     horizontalPadding = metrics.screenPaddingH,
                     showChevron = false,
                     onClick = {
-                        if (uiState.username.isNotBlank()) {
-                            clipboardManager.setText(AnnotatedString(uiState.username))
-                            Toast.makeText(context, "Username copied", Toast.LENGTH_SHORT).show()
-                        }
+                        app.platform.client.core.security.privacy.SovereignClipboardManager
+                            .copySensitiveText(
+                                context = context,
+                                label = "Lithoq Username",
+                                text = uiState.username,
+                                toastMessage = "Username copied"
+                            )
                     }
                 )
 
@@ -374,10 +377,13 @@ fun ProfileScreen(
                     isMonospaceTitle = true,
                     trailingIcon = Icons.Default.ContentCopy,
                     onClick = {
-                        if (uiState.accountId.isNotBlank()) {
-                            clipboardManager.setText(AnnotatedString(uiState.accountId))
-                            Toast.makeText(context, "Account ID copied", Toast.LENGTH_SHORT).show()
-                        }
+                        app.platform.client.core.security.privacy.SovereignClipboardManager
+                            .copySensitiveText(
+                                context = context,
+                                label = "Lithoq Account ID",
+                                text = uiState.accountId,
+                                toastMessage = "Account ID copied"
+                            )
                     }
                 )
 
@@ -812,6 +818,7 @@ fun ProfileScreen(
                 )
             }
         ) {
+            app.platform.client.ui.screens.settings.components.SecureModalWindowEffect()
             BackHandler(enabled = isIsolatedGate) {}
             val sheetMetrics = LithoqMetrics
             Column(
@@ -1421,8 +1428,13 @@ fun ProfileScreen(
                     if (qrToken != null) {
                         IconButton(
                             onClick = {
-                                clipboardManager.setText(AnnotatedString(qrPayload))
-                                Toast.makeText(context, "QR invite copied", Toast.LENGTH_SHORT).show()
+                                app.platform.client.core.security.privacy.SovereignClipboardManager
+                                    .copySensitiveText(
+                                        context = context,
+                                        label = "Lithoq QR Invite",
+                                        text = qrPayload,
+                                        toastMessage = "QR invite copied"
+                                    )
                             },
                             modifier = Modifier.size(30.dp)
                         ) {

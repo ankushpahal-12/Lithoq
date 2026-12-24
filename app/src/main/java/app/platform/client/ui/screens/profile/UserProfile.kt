@@ -46,10 +46,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -171,7 +169,6 @@ fun UserProfileScreen(
     onJumpToChatMessage: ((conversationId: String, messageId: String, displayName: String, username: String) -> Unit)? = null
 ) {
     val context = LocalContext.current
-    val clipboardManager = LocalClipboardManager.current
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
     val metrics = LithoqMetrics
@@ -563,8 +560,13 @@ fun UserProfileScreen(
                 IconButton(
                     onClick = {
                         val shareValue = "${profile.displayName} ($handleLabel) • ${profile.peerId}"
-                        clipboardManager.setText(AnnotatedString(shareValue))
-                        Toast.makeText(context, "Contact ID copied", Toast.LENGTH_SHORT).show()
+                        app.platform.client.core.security.privacy.SovereignClipboardManager
+                            .copySensitiveText(
+                                context = context,
+                                label = "Lithoq Contact ID",
+                                text = shareValue,
+                                toastMessage = "Contact ID copied"
+                            )
                     }
                 ) {
                     Icon(
@@ -589,6 +591,7 @@ fun UserProfileScreen(
                         onDismissRequest = { isOverflowMenuOpen = false },
                         modifier = Modifier.background(Color.White)
                     ) {
+                        app.platform.client.ui.screens.settings.components.TrackPopupWindowFocusEffect()
                         DropdownMenuItem(
                             text = { Text("Copy @username", color = textPrimary, fontSize = 14.sp) },
                             leadingIcon = {
@@ -601,8 +604,13 @@ fun UserProfileScreen(
                             },
                             onClick = {
                                 isOverflowMenuOpen = false
-                                clipboardManager.setText(AnnotatedString(handleLabel))
-                                Toast.makeText(context, "$handleLabel copied", Toast.LENGTH_SHORT).show()
+                                app.platform.client.core.security.privacy.SovereignClipboardManager
+                                    .copySensitiveText(
+                                        context = context,
+                                        label = "Lithoq Handle",
+                                        text = handleLabel,
+                                        toastMessage = "$handleLabel copied"
+                                    )
                             }
                         )
                         DropdownMenuItem(
@@ -925,8 +933,13 @@ fun UserProfileScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clickable {
-                        clipboardManager.setText(AnnotatedString(profile.peerId))
-                        Toast.makeText(context, "Account ID copied", Toast.LENGTH_SHORT).show()
+                        app.platform.client.core.security.privacy.SovereignClipboardManager
+                            .copySensitiveText(
+                                context = context,
+                                label = "Lithoq Peer Account ID",
+                                text = profile.peerId,
+                                toastMessage = "Account ID copied"
+                            )
                     }
                     .padding(horizontal = metrics.screenPaddingH, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically

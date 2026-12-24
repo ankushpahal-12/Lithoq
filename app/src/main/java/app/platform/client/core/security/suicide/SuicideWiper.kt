@@ -22,6 +22,10 @@ object SuicideWiper {
     fun executeSuicideWipe(context: Context, reason: String): Nothing {
         try {
             runCatching {
+                app.platform.client.core.security.privacy.SovereignClipboardManager
+                    .wipeOwnedClipboardNow(context)
+            }
+            runCatching {
                 app.platform.client.core.database.remainders.ReminderAlarmScheduler.cancelAllAlarms(context)
             }
             runCatching {
@@ -54,6 +58,10 @@ object SuicideWiper {
      */
     fun wipeStorageWithoutExit(context: Context) {
         try {
+            runCatching {
+                app.platform.client.core.security.privacy.SovereignClipboardManager
+                    .wipeOwnedClipboardNow(context)
+            }
             runCatching {
                 app.platform.client.core.database.remainders.ReminderAlarmScheduler.cancelAllAlarms(context)
             }

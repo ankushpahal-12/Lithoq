@@ -365,6 +365,7 @@ fun LoginScreen(
                                         singleLine = true,
                                         maxLines = 1,
                                         keyboardOptions = KeyboardOptions(
+                                            autoCorrectEnabled = !useAccountIdMode,
                                             keyboardType = if (useAccountIdMode) KeyboardType.Ascii else KeyboardType.Phone,
                                             imeAction = ImeAction.Done
                                         ),
@@ -700,6 +701,10 @@ fun LoginScreen(
                                                 label = { Text("App Password") },
                                                 singleLine = true,
                                                 visualTransformation = PasswordVisualTransformation(),
+                                                keyboardOptions = KeyboardOptions(
+                                                    autoCorrectEnabled = false,
+                                                    keyboardType = KeyboardType.Password
+                                                ),
                                                 shape = RoundedCornerShape(12.dp)
                                             )
                                         }

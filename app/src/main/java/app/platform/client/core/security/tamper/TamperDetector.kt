@@ -58,6 +58,7 @@ object TamperDetector {
     private val PROTECTED_SECURITY_CLASSES: Array<Class<*>> = arrayOf(
         TamperDetector::class.java,
         KernelProcInspector::class.java,
+        InstallSourceProvenanceGuard::class.java,
         DeviceEnvironmentGuard::class.java,
         SignedManifestVerifier::class.java,
         SovereignCertificatePinner::class.java,
@@ -180,6 +181,7 @@ object TamperDetector {
         assertPristineEnvironment()
         if (context != null) {
             verifyApkSigningCertificate(context)
+            InstallSourceProvenanceGuard.assertTrustedBinaryPackaging(context)
         }
     }
 

@@ -598,6 +598,7 @@ fun SavedScheduledMessagesScreen(
                 containerColor = Color.White,
                 shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
             ) {
+                app.platform.client.ui.screens.settings.components.SecureModalWindowEffect()
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()

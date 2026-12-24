@@ -14,9 +14,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -36,7 +34,6 @@ fun CorrelatedFaultBottomSheet(
 ) {
     val active = fault ?: return
     val context = LocalContext.current
-    val clipboardManager = LocalClipboardManager.current
 
     val primaryTeal = Color(0xFF1E758C)
     val textPrimary = Color(0xFF0F172A)
@@ -120,8 +117,15 @@ fun CorrelatedFaultBottomSheet(
             OutlinedButton(
                 onClick = {
                     val report = GlobalFaultHandler.buildCopyableDiagnosticReport(active)
-                    clipboardManager.setText(AnnotatedString(report))
-                    Toast.makeText(context, "Copied fault report (${active.faultId})", Toast.LENGTH_SHORT).show()
+                    app.platform.client.core.security.privacy.SovereignClipboardManager
+                        .copySensitiveText(
+                            context = context,
+                            label = "Lithoq Fault Report",
+                            text = report,
+                            toastMessage = "Copied fault report (${active.faultId})",
+                            autoWipeDelayMs = app.platform.client.core.security.privacy
+                                .ClipboardPrivacyPolicy.DIAGNOSTICS_WIPE_DELAY_MS
+                        )
                 },
                 modifier = Modifier.weight(1f).height(46.dp),
                 shape = RoundedCornerShape(12.dp),
@@ -160,7 +164,6 @@ fun FaultDiagnosticsBottomSheet(
     onClearAll: () -> Unit
 ) {
     val context = LocalContext.current
-    val clipboardManager = LocalClipboardManager.current
 
     val primaryTeal = Color(0xFF1E758C)
     val textPrimary = Color(0xFF0F172A)
@@ -296,10 +299,16 @@ fun FaultDiagnosticsBottomSheet(
                         )
                         TextButton(
                             onClick = {
-                                clipboardManager.setText(
-                                    AnnotatedString(GlobalFaultHandler.buildCopyableDiagnosticReport(item))
-                                )
-                                Toast.makeText(context, "Copied ${item.faultId}", Toast.LENGTH_SHORT).show()
+                                val report = GlobalFaultHandler.buildCopyableDiagnosticReport(item)
+                                app.platform.client.core.security.privacy.SovereignClipboardManager
+                                    .copySensitiveText(
+                                        context = context,
+                                        label = "Lithoq Fault Report",
+                                        text = report,
+                                        toastMessage = "Copied ${item.faultId}",
+                                        autoWipeDelayMs = app.platform.client.core.security.privacy
+                                            .ClipboardPrivacyPolicy.DIAGNOSTICS_WIPE_DELAY_MS
+                                    )
                             },
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                         ) {

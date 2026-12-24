@@ -17,7 +17,9 @@ data class FailClosedBuildReport(
     val antiTamperActive: Boolean,
     val playIntegrityConfigured: Boolean,
     val violations: List<String>,
-    val anonymousFileTransportActive: Boolean = true
+    val anonymousFileTransportActive: Boolean = true,
+    val installerProvenanceTrusted: Boolean = true,
+    val nativeLibsPageMapped: Boolean = true
 )
 
 /**
@@ -65,6 +67,15 @@ object BuildFailClosedGuard {
         } catch (_: Throwable) {
             false
         }
+        val provenanceReport = runCatching {
+            app.platform.client.core.security.tamper.InstallSourceProvenanceGuard.evaluate(context)
+        }.getOrNull()
+        val nativeLibsPageMapped = provenanceReport?.isNativeLibsPageMapped ?: true
+        val installerProvenanceTrusted = provenanceReport?.isTrustedStoreInstall ?: false
+        val strictStoreRequired = runCatching {
+            app.platform.client.core.security.tamper.InstallSourceProvenanceGuard
+                .isStrictStoreProvenanceRequired(context)
+        }.getOrDefault(false)
 
         if (!isDebug) {
             if (!idHttps) violations.add("Identity URL must use https:// in release builds ($identityBaseUrl)")
@@ -102,6 +113,18 @@ object BuildFailClosedGuard {
             if (cfg.requireAnonymousFileTransport && !CensorshipResilientTransportManager.isAnonymousFileTransportActive(cfg)) {
                 violations.add("Anonymous file transport (Sphinx onion tunnel or Tor/Obfs4 SOCKS5) is required")
             }
+            if (!nativeLibsPageMapped) {
+                violations.add(
+                    provenanceReport?.warningSummary
+                        ?: "Native libraries must remain directly page-mapped (extractNativeLibs=\"false\") in release builds"
+                )
+            }
+            if (strictStoreRequired && !installerProvenanceTrusted) {
+                violations.add(
+                    provenanceReport?.warningSummary
+                        ?: "Release build requires installation via verified store provenance"
+                )
+            }
         }
 
         return FailClosedBuildReport(
@@ -112,7 +135,9 @@ object BuildFailClosedGuard {
             antiTamperActive = tamperClean && !TamperDetector.isDebugBypassEnabled,
             playIntegrityConfigured = playIntegrityConfigured,
             violations = violations,
-            anonymousFileTransportActive = CensorshipResilientTransportManager.isAnonymousFileTransportActive(cfg)
+            anonymousFileTransportActive = CensorshipResilientTransportManager.isAnonymousFileTransportActive(cfg),
+            installerProvenanceTrusted = installerProvenanceTrusted,
+            nativeLibsPageMapped = nativeLibsPageMapped
         )
     }
 

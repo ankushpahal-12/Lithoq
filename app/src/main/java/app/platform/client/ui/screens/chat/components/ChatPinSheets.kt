@@ -748,7 +748,11 @@ fun QrInviteResolverBottomSheet(
                             value = codeInput,
                             onValueChange = { codeInput = it.take(72) },
                             singleLine = true,
-                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                            keyboardOptions = KeyboardOptions(
+                                autoCorrectEnabled = false,
+                                keyboardType = KeyboardType.Ascii,
+                                imeAction = ImeAction.Done
+                            ),
                             keyboardActions = KeyboardActions(
                                 onDone = {
                                     if (codeInput.trim().length >= 8 && !isResolving) {

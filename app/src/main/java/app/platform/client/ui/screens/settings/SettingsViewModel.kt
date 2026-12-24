@@ -27,6 +27,7 @@ import app.platform.client.core.notifications.NotificationPreferencesManager
 import app.platform.client.core.notifications.PushNotificationCoordinator
 import app.platform.client.core.notifications.SovereignNotificationChannels
 import app.platform.client.core.notifications.SseNotificationStreamClient
+import app.platform.client.core.security.privacy.AccessibilitySpywareGuard
 import app.platform.client.core.security.privacy.DeviceEnvironmentGuard
 import app.platform.client.core.security.privacy.DisplayPrivacyShield
 import app.platform.client.core.security.sim.SimBindingManager
@@ -257,6 +258,20 @@ class SettingsViewModel(
         if (externalDisplay) {
             warnings.add("External or virtual display detected")
         }
+        try {
+            val accReport = AccessibilitySpywareGuard.evaluate(context)
+            accReport.warningSummary?.let { warnings.add(it) }
+        } catch (_: Throwable) {}
+        try {
+            val provenanceReport = app.platform.client.core.security.tamper.InstallSourceProvenanceGuard
+                .evaluate(context)
+            if (!provenanceReport.isNativeLibsPageMapped ||
+                provenanceReport.status == app.platform.client.core.security.tamper.ProvenanceStatus.SPOOFED_INSTALLER ||
+                (!NetworkEnvironmentConfig.isDebugBuild && !provenanceReport.isTrustedStoreInstall)
+            ) {
+                provenanceReport.warningSummary?.let { warnings.add(it) }
+            }
+        } catch (_: Throwable) {}
         return AuditSnapshot(
             buildReport = buildReport,
             transportLevel = transportLevel,

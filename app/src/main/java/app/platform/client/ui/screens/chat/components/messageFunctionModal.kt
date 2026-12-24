@@ -25,6 +25,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.platform.client.ui.screens.chat.ChatMessage
+import app.platform.client.ui.screens.settings.components.SecureModalWindowEffect
 import app.platform.client.ui.screens.settings.components.SettingsBottomSheet
 import app.platform.client.ui.theme.LithoqMetrics
 import app.platform.client.ui.theme.responsiveMaxWidth
@@ -73,6 +74,7 @@ fun MessageFunctionModal(
             )
         }
     ) {
+        SecureModalWindowEffect()
         val metrics = LithoqMetrics
         Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
         Column(

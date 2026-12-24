@@ -111,8 +111,41 @@ class MainActivity : FragmentActivity() {
     private var pendingDeepLinkUri by mutableStateOf<android.net.Uri?>(null)
     private var pendingNotificationChatId by mutableStateOf<String?>(null)
     private var pendingFocusMessageId by mutableStateOf<String?>(null)
+    private var activityHasWindowFocus by mutableStateOf(true)
+    private var activityInMultiWindowMode by mutableStateOf(false)
+    private var activityInPictureInPictureMode by mutableStateOf(false)
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        activityHasWindowFocus = hasFocus
+        app.platform.client.core.security.privacy.WindowFocusPrivacyGuard.onWindowFocusChanged(window, hasFocus)
+        if (hasFocus) {
+            app.platform.client.core.security.privacy.SovereignClipboardManager
+                .flushExpiredClipboardIfFocused(applicationContext)
+        }
+    }
+
+    override fun onMultiWindowModeChanged(
+        isInMultiWindowMode: Boolean,
+        newConfig: android.content.res.Configuration
+    ) {
+        super.onMultiWindowModeChanged(isInMultiWindowMode, newConfig)
+        activityInMultiWindowMode = isInMultiWindowMode
+        activityInPictureInPictureMode = this.isInPictureInPictureMode
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: android.content.res.Configuration
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        activityInPictureInPictureMode = isInPictureInPictureMode
+        activityInMultiWindowMode = this.isInMultiWindowMode
+    }
 
     override fun onDestroy() {
+        app.platform.client.core.security.privacy.DisplayPrivacyShield.setPrivacyCurtainEngaged(false)
+        app.platform.client.core.security.privacy.UsbSecurityMonitor.stopMonitoring(applicationContext, hostToken = this)
         SimBindingManager.stopMonitoring(applicationContext)
         super.onDestroy()
     }
@@ -161,8 +194,14 @@ class MainActivity : FragmentActivity() {
         // Initialize Silicon Display, Network & Memory Defenses
         DisplayPrivacyShield.initialize(application)
         DisplayPrivacyShield.secureWindow(this)
+        activityInMultiWindowMode = this.isInMultiWindowMode
+        activityInPictureInPictureMode = this.isInPictureInPictureMode
         NetworkModule.initialize(application)
         SimBindingManager.startMonitoring(applicationContext)
+        app.platform.client.core.security.privacy.UsbSecurityMonitor.startMonitoring(
+            context = applicationContext,
+            hostToken = this
+        )
         try {
             EncryptedDatabaseManager.initialize(application)
         } catch (_: Exception) {}
@@ -426,7 +465,11 @@ class MainActivity : FragmentActivity() {
                         val observer = LifecycleEventObserver { _, event ->
                             when (event) {
                                 Lifecycle.Event.ON_RESUME -> {
+                                    activityHasWindowFocus = this@MainActivity.hasWindowFocus()
+                                    activityInMultiWindowMode = this@MainActivity.isInMultiWindowMode
+                                    activityInPictureInPictureMode = this@MainActivity.isInPictureInPictureMode
                                     NetworkModule.getNetworkMonitor(this@MainActivity).recheckNow()
+                                    app.platform.client.core.security.privacy.UsbSecurityMonitor.refreshNow(this@MainActivity)
                                     ChatFileHelper.purgeTransientExternalExports(this@MainActivity)
                                     val appLockOn = DuressSecurityManager.isAppLockEnabled(this@MainActivity)
                                     if (currentDestination == AppDestination.MAIN && appLockOn) {
@@ -619,6 +662,7 @@ class MainActivity : FragmentActivity() {
                                 SoftLockReason.APP_LOCK -> {
                                     PinUnlockOverlay(
                                         onUnlocked = { duressTriggered ->
+                                            app.platform.client.core.security.privacy.UsbSecurityMonitor.dismissUsbLockBanner()
                                             DuressSecurityManager.clearAppBackgroundedTimestamp(this@MainActivity)
                                             isAppUnlocked = true
                                             if (duressTriggered) {
@@ -626,6 +670,7 @@ class MainActivity : FragmentActivity() {
                                             }
                                         },
                                         onForgotPinSignOutComplete = {
+                                            app.platform.client.core.security.privacy.UsbSecurityMonitor.dismissUsbLockBanner()
                                             pendingNotificationChatId = null
                                             pendingFocusMessageId = null
                                             pendingDeepLinkUri = null
@@ -999,6 +1044,126 @@ class MainActivity : FragmentActivity() {
                             }
                         }
                     }
+
+                    // Live USB Data Bridge / Juice-Jacking Shield (ACTION_USB_STATE)
+                    val liveUsbSnapshot by app.platform.client.core.security.privacy.UsbSecurityMonitor
+                        .snapshot.collectAsState()
+                    var previousUsbDataActive by remember {
+                        mutableStateOf(liveUsbSnapshot.isActiveDataBridge)
+                    }
+                    var usbPlugAlertMessage by remember { mutableStateOf<String?>(null) }
+                    LaunchedEffect(
+                        liveUsbSnapshot,
+                        currentDestination,
+                        softLockReason,
+                        activeSimLock,
+                        appLockEnabledNow,
+                        isAppUnlocked
+                    ) {
+                        if (currentDestination != AppDestination.MAIN) {
+                            usbPlugAlertMessage = null
+                            app.platform.client.core.security.privacy.UsbSecurityMonitor.dismissUsbLockBanner()
+                        }
+                        val action = app.platform.client.core.security.privacy.UsbBridgePolicy
+                            .shouldLockOrAlertOnTransition(
+                                previousActive = previousUsbDataActive,
+                                currentActive = liveUsbSnapshot.isActiveDataBridge,
+                                appLockEnabled = appLockEnabledNow,
+                                isUnlockedMainSession = currentDestination == AppDestination.MAIN &&
+                                    softLockReason == null &&
+                                    activeSimLock == null &&
+                                    isAppUnlocked,
+                                isDebugBypassActive = app.platform.client.core.security.privacy
+                                    .DeviceEnvironmentGuard.isDebugBypassEnabled
+                            )
+                        when (action) {
+                            app.platform.client.core.security.privacy.UsbTransitionAction.AUTO_LOCK_AND_ALERT -> {
+                                usbPlugAlertMessage = null
+                                DuressSecurityManager.recordAppBackgrounded(this@MainActivity)
+                                isAppUnlocked = false
+                                app.platform.client.core.security.privacy.UsbSecurityMonitor
+                                    .markUsbAutoLockTriggered(liveUsbSnapshot.activeModeLabel)
+                            }
+                            app.platform.client.core.security.privacy.UsbTransitionAction.ALERT_ONLY -> {
+                                usbPlugAlertMessage =
+                                    "Active ${liveUsbSnapshot.activeModeLabel} connection detected while unlocked. " +
+                                        "Disconnect untrusted cables or enable App Lock in Settings to auto-lock immediately."
+                            }
+                            app.platform.client.core.security.privacy.UsbTransitionAction.NONE -> Unit
+                        }
+                        if (!liveUsbSnapshot.isActiveDataBridge) {
+                            usbPlugAlertMessage = null
+                        }
+                        previousUsbDataActive = liveUsbSnapshot.isActiveDataBridge
+                    }
+
+                    SettingsBottomSheet(
+                        isOpen = usbPlugAlertMessage != null && softLockReason == null && activeSimLock == null,
+                        onDismiss = { usbPlugAlertMessage = null },
+                        title = "USB Data Connection Detected",
+                        subtitle = "Hardware Juice-Jacking Shield",
+                        icon = Icons.Default.Security,
+                        iconTint = Color(0xFFD97706),
+                        iconBgColor = Color(0xFFFFFBEB)
+                    ) {
+                        Text(
+                            text = usbPlugAlertMessage.orEmpty(),
+                            color = Color(0xFF475569),
+                            fontSize = 13.sp,
+                            lineHeight = 19.sp
+                        )
+                        Button(
+                            onClick = { usbPlugAlertMessage = null },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = LithoqMetrics.buttonMinHeight),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1E758C))
+                        ) {
+                            Text("Understood", color = Color.White, fontWeight = FontWeight.Bold)
+                        }
+                    }
+
+                    val hasAnyInternalAppFocus by app.platform.client.core.security.privacy.WindowFocusPrivacyGuard
+                        .hasAnyFocusedAppWindow.collectAsState()
+                    val isSensitiveUiActive = currentDestination == AppDestination.MAIN &&
+                        softLockReason == null &&
+                        activeSimLock == null
+                    val targetCurtainReason = app.platform.client.core.security.privacy.WindowFocusPrivacyPolicy
+                        .evaluateCurtainReason(
+                            hasActivityWindowFocus = activityHasWindowFocus,
+                            hasInternalOverlayFocus = hasAnyInternalAppFocus,
+                            isInMultiWindowMode = activityInMultiWindowMode,
+                            isInPictureInPictureMode = activityInPictureInPictureMode,
+                            isSensitiveUiActive = isSensitiveUiActive
+                        )
+                    var debouncedFocusLossCurtain by remember { mutableStateOf(false) }
+                    LaunchedEffect(targetCurtainReason) {
+                        if (targetCurtainReason == app.platform.client.core.security.privacy.PrivacyCurtainReason.WINDOW_FOCUS_LOST) {
+                            kotlinx.coroutines.delay(
+                                app.platform.client.core.security.privacy.WindowFocusPrivacyPolicy.FOCUS_LOSS_DEBOUNCE_MS
+                            )
+                            debouncedFocusLossCurtain = true
+                        } else {
+                            debouncedFocusLossCurtain = false
+                        }
+                    }
+                    val effectiveCurtainReason = app.platform.client.core.security.privacy.WindowFocusPrivacyPolicy
+                        .resolveEffectiveCurtainReason(
+                            targetReason = targetCurtainReason,
+                            isFocusLossDebounceElapsed = debouncedFocusLossCurtain
+                        )
+                    LaunchedEffect(effectiveCurtainReason) {
+                        DisplayPrivacyShield.setPrivacyCurtainEngaged(
+                            effectiveCurtainReason != app.platform.client.core.security.privacy.PrivacyCurtainReason.NONE
+                        )
+                    }
+                    DisposableEffect(Unit) {
+                        onDispose { DisplayPrivacyShield.setPrivacyCurtainEngaged(false) }
+                    }
+                    app.platform.client.ui.screens.components.LithoqPrivacyCurtainOverlay(
+                        reason = effectiveCurtainReason
+                    )
                 }
             }
         }

@@ -93,6 +93,7 @@ fun ViewVotesBottomSheet(
             )
         }
     ) {
+        app.platform.client.ui.screens.settings.components.SecureModalWindowEffect()
         Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
             Column(
                 modifier = Modifier
@@ -373,6 +374,7 @@ fun VoteNoteBottomSheet(
         containerColor = Color.White,
         shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp)
     ) {
+        app.platform.client.ui.screens.settings.components.SecureModalWindowEffect()
         Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
             Column(
                 modifier = Modifier
@@ -456,6 +458,7 @@ fun SuggestOptionBottomSheet(
         containerColor = Color.White,
         shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp)
     ) {
+        app.platform.client.ui.screens.settings.components.SecureModalWindowEffect()
         Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
             Column(
                 modifier = Modifier

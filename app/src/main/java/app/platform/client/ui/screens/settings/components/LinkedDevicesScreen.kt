@@ -31,9 +31,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -47,6 +45,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import app.platform.client.core.network.api.ActiveSessionResponse
+import app.platform.client.ui.screens.settings.components.SecureModalWindowEffect
 import app.platform.client.ui.screens.settings.components.SovereignPinConfirmationField
 import app.platform.client.ui.theme.LithoqMetrics
 import app.platform.client.ui.theme.LithoqMotion
@@ -70,7 +69,6 @@ fun LinkedDevicesScreen(
     viewModel: LinkedDevicesViewModel = viewModel()
 ) {
     val context = LocalContext.current
-    val clipboardManager = LocalClipboardManager.current
     val uiState by viewModel.uiState.collectAsState()
 
     val surfaceMuted = Color(0xFFF4F7F9)
@@ -503,6 +501,7 @@ fun LinkedDevicesScreen(
                 )
             }
         ) {
+            SecureModalWindowEffect()
             Column(
                 modifier = Modifier
                     .align(Alignment.CenterHorizontally)
@@ -652,6 +651,7 @@ fun LinkedDevicesScreen(
                 )
             }
         ) {
+            SecureModalWindowEffect()
             Column(
                 modifier = Modifier
                     .align(Alignment.CenterHorizontally)
@@ -685,8 +685,13 @@ fun LinkedDevicesScreen(
                                 crimsonBg = crimsonBg,
                                 onDismiss = { viewModel.dismissSheet() },
                                 onCopySessionId = {
-                                    clipboardManager.setText(AnnotatedString(session.sessionId))
-                                    Toast.makeText(context, "Session ID copied", Toast.LENGTH_SHORT).show()
+                                    app.platform.client.core.security.privacy.SovereignClipboardManager
+                                        .copySensitiveText(
+                                            context = context,
+                                            label = "Lithoq Session ID",
+                                            text = session.sessionId,
+                                            toastMessage = "Session ID copied"
+                                        )
                                 },
                                 onRequestRevoke = { viewModel.navigateSheetStep(DeviceSheetStep.CONFIRM_REVOKE) },
                                 onRequestWipe = { viewModel.navigateSheetStep(DeviceSheetStep.CONFIRM_WIPE) }

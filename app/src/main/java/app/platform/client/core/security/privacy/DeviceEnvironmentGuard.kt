@@ -1,8 +1,6 @@
 package app.platform.client.core.security.privacy
 
 import android.content.Context
-import android.content.Intent
-import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
@@ -117,23 +115,11 @@ object DeviceEnvironmentGuard {
     }
 
     /**
-     * Detects whether an active USB cable with data lines is plugged into a host PC.
+     * Detects whether an active USB cable with host data channels (ADB/MTP/PTP/RNDIS/configured)
+     * is plugged into a host PC or forensic bridge (ignoring pure charging cables).
      */
     fun isUsbDataConnected(context: Context): Boolean {
-        return try {
-            val intent = context.registerReceiver(
-                null,
-                IntentFilter("android.hardware.usb.action.USB_STATE")
-            ) ?: return false
-
-            val isConnected = intent.getBooleanExtra("connected", false)
-            val isConfigured = intent.getBooleanExtra("configured", false)
-            val isAdb = intent.getBooleanExtra("adb", false)
-
-            isConnected && (isConfigured || isAdb)
-        } catch (e: Exception) {
-            false
-        }
+        return UsbSecurityMonitor.queryCurrentSnapshot(context).isActiveDataBridge
     }
 
     /**

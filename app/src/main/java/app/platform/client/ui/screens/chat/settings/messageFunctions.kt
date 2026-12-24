@@ -1,10 +1,9 @@
 package app.platform.client.ui.screens.chat.settings
 
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.widget.Toast
+import app.platform.client.core.security.privacy.SovereignClipboardManager
 import app.platform.client.repository.MessageRepository
 import app.platform.client.ui.screens.chat.ChatMessage
 import kotlinx.coroutines.Dispatchers
@@ -31,17 +30,15 @@ enum class MessageActionType {
 object MessageFunctions {
 
     /**
-     * Copies message text directly to the system clipboard and notifies the user.
+     * Copies message text securely with `EXTRA_IS_SENSITIVE` and 45s auto-wipe, then notifies the user.
      */
     fun copyMessageText(context: Context, text: String, showToast: Boolean = true) {
-        try {
-            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-            val clip = ClipData.newPlainText("Lithoq Message", text)
-            clipboard?.setPrimaryClip(clip)
-            if (showToast) {
-                Toast.makeText(context, "Copied to clipboard", Toast.LENGTH_SHORT).show()
-            }
-        } catch (_: Exception) {}
+        SovereignClipboardManager.copySensitiveText(
+            context = context,
+            label = "Lithoq Message",
+            text = text,
+            toastMessage = if (showToast) "Copied to clipboard" else null
+        )
     }
 
     /**

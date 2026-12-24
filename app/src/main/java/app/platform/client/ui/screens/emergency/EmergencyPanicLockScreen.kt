@@ -260,6 +260,7 @@ fun EmergencyPanicLockScreen(
                             singleLine = true,
                             maxLines = 1,
                             keyboardOptions = KeyboardOptions(
+                                autoCorrectEnabled = !uiState.isAccountIdMode,
                                 keyboardType = if (uiState.isAccountIdMode) KeyboardType.Ascii else KeyboardType.Phone,
                                 imeAction = ImeAction.Next
                             )

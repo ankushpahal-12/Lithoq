@@ -1208,6 +1208,7 @@ private fun PollSettingsStepView(
                             )
                             dlg.datePicker.minDate = System.currentTimeMillis() - 60_000L
                             dlg.show()
+                            app.platform.client.core.security.privacy.DisplayPrivacyShield.secureDialog(dlg)
                         },
                         shape = RoundedCornerShape(11.dp),
                         border = BorderStroke(1.dp, PollBorder),
@@ -1240,7 +1241,10 @@ private fun PollSettingsStepView(
                                 zdt.hour,
                                 zdt.minute,
                                 false
-                            ).show()
+                            ).also {
+                                it.show()
+                                app.platform.client.core.security.privacy.DisplayPrivacyShield.secureDialog(it)
+                            }
                         },
                         shape = RoundedCornerShape(11.dp),
                         border = BorderStroke(1.dp, PollBorder),

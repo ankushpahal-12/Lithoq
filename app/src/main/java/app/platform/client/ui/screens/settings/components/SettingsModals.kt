@@ -1,11 +1,6 @@
 package app.platform.client.ui.screens.settings.components
 
-import android.content.ClipData
-import android.content.ClipDescription
-import android.content.ClipboardManager
 import android.content.Context
-import android.os.Build
-import android.os.PersistableBundle
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -21,7 +16,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -307,7 +301,6 @@ fun BackupVaultBottomSheet(
     val crimsonRed = Color(0xFFDC2626)
     val crimsonBg = Color(0xFFFEF2F2)
 
-    val clipboardManager = LocalClipboardManager.current
     val vaultStatus = uiState.backupVaultStatus
     val isShredded = vaultStatus?.shredded == true
     val isArmed = vaultStatus?.configured == true && !isShredded
@@ -379,9 +372,9 @@ fun BackupVaultBottomSheet(
             )
             TextButton(
                 onClick = {
-                    clipboardManager.getText()?.text?.let { raw ->
-                        viewModel.onVaultMnemonicChanged(raw)
-                    }
+                    app.platform.client.core.security.privacy.SovereignClipboardManager
+                        .readPlainText(context)
+                        ?.let { raw -> viewModel.onVaultMnemonicChanged(raw) }
                 },
                 enabled = !isBusy,
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
@@ -405,6 +398,10 @@ fun BackupVaultBottomSheet(
             minLines = 3,
             maxLines = 4,
             enabled = !isBusy,
+            keyboardOptions = KeyboardOptions(
+                autoCorrectEnabled = false,
+                keyboardType = KeyboardType.Ascii
+            ),
             shape = RoundedCornerShape(12.dp)
         )
 
@@ -1180,31 +1177,15 @@ fun RecoveryPhraseExportBottomSheet(
             OutlinedButton(
                 onClick = {
                     val joined = uiState.exportedRecoveryWords.joinToString(" ")
-                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                    if (cm != null) {
-                        val clip = ClipData.newPlainText("Lithoq Recovery Phrase", joined)
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                            clip.description.extras = PersistableBundle().apply {
-                                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
-                            }
-                        }
-                        cm.setPrimaryClip(clip)
-                        android.widget.Toast.makeText(
-                            context,
-                            "24 words copied privately (auto-clears in 30s).",
-                            android.widget.Toast.LENGTH_SHORT
-                        ).show()
-                        scope.launch {
-                            delay(30_000L)
-                            runCatching {
-                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                                    cm.clearPrimaryClip()
-                                } else {
-                                    cm.setPrimaryClip(ClipData.newPlainText("", ""))
-                                }
-                            }
-                        }
-                    }
+                    app.platform.client.core.security.privacy.SovereignClipboardManager
+                        .copySensitiveText(
+                            context = context,
+                            label = "Lithoq Recovery Phrase",
+                            text = joined,
+                            toastMessage = "24 words copied privately",
+                            autoWipeDelayMs = app.platform.client.core.security.privacy
+                                .ClipboardPrivacyPolicy.RECOVERY_SECRET_WIPE_DELAY_MS
+                        )
                 },
                 modifier = Modifier.fillMaxWidth().heightIn(min = LithoqMetrics.smallButtonMinHeight),
                 shape = RoundedCornerShape(12.dp),

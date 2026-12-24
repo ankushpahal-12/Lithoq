@@ -270,11 +270,40 @@ fun rememberEncryptedGroupCallLauncher(
  */
 class IncomingCallActivity : ComponentActivity() {
 
+    private var activityInMultiWindowMode by mutableStateOf(false)
+    private var activityInPictureInPictureMode by mutableStateOf(false)
+
+    override fun onMultiWindowModeChanged(
+        isInMultiWindowMode: Boolean,
+        newConfig: android.content.res.Configuration
+    ) {
+        super.onMultiWindowModeChanged(isInMultiWindowMode, newConfig)
+        activityInMultiWindowMode = isInMultiWindowMode
+        activityInPictureInPictureMode = this.isInPictureInPictureMode
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: android.content.res.Configuration
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        activityInPictureInPictureMode = isInPictureInPictureMode
+        activityInMultiWindowMode = this.isInMultiWindowMode
+    }
+
+    override fun onResume() {
+        super.onResume()
+        activityInMultiWindowMode = this.isInMultiWindowMode
+        activityInPictureInPictureMode = this.isInPictureInPictureMode
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         configureLockscreenVisibility()
         DisplayPrivacyShield.secureWindow(this)
+        activityInMultiWindowMode = this.isInMultiWindowMode
+        activityInPictureInPictureMode = this.isInPictureInPictureMode
 
         setContent {
             LithoqTheme {
@@ -384,6 +413,12 @@ class IncomingCallActivity : ComponentActivity() {
                         }
                     }
                 )
+
+                if (activityInMultiWindowMode && !activityInPictureInPictureMode) {
+                    app.platform.client.ui.screens.components.LithoqPrivacyCurtainOverlay(
+                        reason = app.platform.client.core.security.privacy.PrivacyCurtainReason.MULTI_WINDOW_SPLIT_SCREEN
+                    )
+                }
             }
         }
     }

@@ -65,6 +65,11 @@ android {
             ?.trim()
             ?.replace("\"", "")
             .orEmpty()
+        val requireTrustedStoreInstall = (project.findProperty("LITHOQ_REQUIRE_TRUSTED_STORE_INSTALL") as? String)
+            ?.trim()
+            ?.replace("\"", "")
+            ?.lowercase()
+            .orEmpty()
         val explicitAppLinkHost = (project.findProperty("LITHOQ_APP_LINK_HOST") as? String)
             ?.trim()
             ?.replace("\"", "")
@@ -111,6 +116,7 @@ android {
         resValue("string", "lithoq_bridge_urls", bridgeUrlsOverride)
         resValue("string", "lithoq_play_cloud_project_number", playCloudProjectNumber)
         resValue("string", "lithoq_apk_signing_cert_sha256", apkSigningCertSha256)
+        resValue("string", "lithoq_require_trusted_store_install", requireTrustedStoreInstall)
     }
 
     buildTypes {
@@ -161,6 +167,9 @@ android {
         resValues = true
     }
     packaging {
+        jniLibs {
+            useLegacyPackaging = false
+        }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
             excludes += "/META-INF/versions/9/OSGI-INF/MANIFEST.MF"

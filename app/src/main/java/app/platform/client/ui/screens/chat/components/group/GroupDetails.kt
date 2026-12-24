@@ -570,6 +570,7 @@ fun GroupDetailsScreen(
                     )
                 }
             ) {
+                app.platform.client.ui.screens.settings.components.SecureModalWindowEffect()
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1003,6 +1004,7 @@ fun GroupInfoModal(
                                 onDismissRequest = { isOverflowMenuOpen = false },
                                 containerColor = Color.White
                             ) {
+                                app.platform.client.ui.screens.settings.components.TrackPopupWindowFocusEffect()
                                 if (canAddMembers) {
                                     DropdownMenuItem(
                                         text = { Text("Add members", color = textPrimary, fontSize = 14.sp) },
@@ -1496,6 +1498,7 @@ fun GroupInfoModal(
                 containerColor = Color.White,
                 shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
             ) {
+                app.platform.client.ui.screens.settings.components.SecureModalWindowEffect()
                 Column(
                     modifier = Modifier
                         .align(Alignment.CenterHorizontally)

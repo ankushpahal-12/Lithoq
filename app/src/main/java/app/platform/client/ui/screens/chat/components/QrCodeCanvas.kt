@@ -904,6 +904,7 @@ fun MainModals(
                 }
             }
         ) {
+            app.platform.client.ui.screens.settings.components.SecureModalWindowEffect()
             val metrics = LithoqMetrics
             Column(
                 modifier = Modifier
@@ -1141,6 +1142,7 @@ fun MainModals(
                 }
             }
         ) {
+            app.platform.client.ui.screens.settings.components.SecureModalWindowEffect()
             val metrics = LithoqMetrics
             Column(
                 modifier = Modifier
@@ -1693,6 +1695,7 @@ fun NetworkLostBottomSheet(
         dragHandle = { BottomSheetDefaults.DragHandle(color = Color(0xFF334155)) },
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
     ) {
+        app.platform.client.ui.screens.settings.components.SecureModalWindowEffect()
         val metrics = app.platform.client.ui.theme.LithoqMetrics
         Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
         Column(

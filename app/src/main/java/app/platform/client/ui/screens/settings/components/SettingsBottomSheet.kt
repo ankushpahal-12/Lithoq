@@ -12,16 +12,73 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogWindowProvider
+import app.platform.client.core.security.privacy.DisplayPrivacyShield
+import app.platform.client.core.security.privacy.WindowFocusPrivacyGuard
+
+/**
+ * Hardens the host Android [android.view.Window] of any Compose `ModalBottomSheet` or `Dialog`
+ * with `FLAG_SECURE`, non-system overlay hiding (API 31+), `filterTouchesWhenObscured`,
+ * obscured-touch window filtering, and window-focus tracking for the privacy curtain.
+ */
+@Composable
+fun SecureModalWindowEffect() {
+    val view = LocalView.current
+    val dialogWindow = androidx.compose.runtime.remember(view) {
+        generateSequence(view) { it.parent as? android.view.View }
+            .firstNotNullOfOrNull { it as? DialogWindowProvider }
+            ?.window
+    }
+    SideEffect {
+        DisplayPrivacyShield.secureModalWindow(dialogWindow)
+        WindowFocusPrivacyGuard.syncWindowFocus(dialogWindow)
+    }
+    androidx.compose.runtime.DisposableEffect(dialogWindow) {
+        onDispose {
+            DisplayPrivacyShield.releaseModalWindow(dialogWindow)
+        }
+    }
+}
+
+/**
+ * Tracks window focus for Compose `DropdownMenu` / `Popup` containers so opening an in-app
+ * overflow menu does not prematurely trigger [WindowFocusPrivacyGuard]'s external-focus curtain.
+ */
+@Composable
+fun TrackPopupWindowFocusEffect() {
+    val view = LocalView.current
+    androidx.compose.runtime.DisposableEffect(view) {
+        WindowFocusPrivacyGuard.onPopupFocusChanged(view, view.hasWindowFocus())
+        val listener = android.view.ViewTreeObserver.OnWindowFocusChangeListener { hasFocus ->
+            WindowFocusPrivacyGuard.onPopupFocusChanged(view, hasFocus)
+        }
+        val initialObserver = view.viewTreeObserver
+        if (initialObserver.isAlive) {
+            initialObserver.addOnWindowFocusChangeListener(listener)
+        }
+        onDispose {
+            val liveObserver = view.viewTreeObserver
+            if (liveObserver.isAlive) {
+                liveObserver.removeOnWindowFocusChangeListener(listener)
+            } else if (initialObserver.isAlive) {
+                initialObserver.removeOnWindowFocusChangeListener(listener)
+            }
+            WindowFocusPrivacyGuard.releasePopup(view)
+        }
+    }
+}
 
 /**
  * Shared sticky edge-to-edge white top header used across Settings and its dedicated sub-screens.
@@ -150,6 +207,7 @@ fun SettingsBottomSheet(
             )
         }
     ) {
+        SecureModalWindowEffect()
         val metrics = app.platform.client.ui.theme.LithoqMetrics
         Column(
             modifier = Modifier

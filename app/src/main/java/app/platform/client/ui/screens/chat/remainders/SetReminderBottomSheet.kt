@@ -247,7 +247,10 @@ fun SetReminderBottomSheet(
                 selectedHour,
                 selectedMinute,
                 is24h
-            ).show()
+            ).also {
+                it.show()
+                app.platform.client.core.security.privacy.DisplayPrivacyShield.secureDialog(it)
+            }
         }
 
         Surface(
@@ -949,6 +952,7 @@ fun SetReminderBottomSheet(
                 }
             }
         ) {
+            app.platform.client.ui.screens.settings.components.SecureModalWindowEffect()
             DatePicker(state = datePickerState)
         }
     }

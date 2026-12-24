@@ -29,6 +29,9 @@ import androidx.compose.ui.unit.sp
 import app.platform.client.core.database.engine.LithoqDatabase
 import app.platform.client.core.database.security.HardwareBiometricUnlocker
 import app.platform.client.core.database.security.UnifiedDatabaseKeyManager
+import app.platform.client.core.security.privacy.AccessibilityAuditReport
+import app.platform.client.core.security.privacy.AccessibilitySpywareGuard
+import app.platform.client.core.security.privacy.UsbSecurityMonitor
 import app.platform.client.core.security.suicide.DuressSecurityManager
 import app.platform.client.repository.AccountRepository
 import app.platform.client.repository.ChatBackupRepository
@@ -77,6 +80,16 @@ fun PinUnlockOverlay(
     var cooldownRemainingMs by remember {
         mutableLongStateOf(DuressSecurityManager.getRemainingLockoutMs(context))
     }
+    var accessibilityAudit by remember(context) {
+        mutableStateOf(AccessibilityAuditReport())
+    }
+    DisposableEffect(context) {
+        val unregister = AccessibilitySpywareGuard.registerListener(context) { report ->
+            accessibilityAudit = report
+        }
+        onDispose { unregister() }
+    }
+    val usbLockBanner by UsbSecurityMonitor.usbLockWarningBanner.collectAsState()
 
     LaunchedEffect(cooldownRemainingMs) {
         if (cooldownRemainingMs > 0L) {
@@ -269,6 +282,63 @@ fun PinUnlockOverlay(
                             color = textSecondary,
                             textAlign = TextAlign.Center
                         )
+
+                        if (usbLockBanner != null) {
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = Color(0xFFFFFBEB),
+                                border = BorderStroke(1.dp, Color(0xFFF59E0B).copy(alpha = 0.45f))
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Warning,
+                                        contentDescription = null,
+                                        tint = Color(0xFFD97706),
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = usbLockBanner.orEmpty(),
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = Color(0xFF92400E)
+                                    )
+                                }
+                            }
+                        }
+
+                        if (accessibilityAudit.hasUntrustedServices) {
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Surface(
+                                onClick = { AccessibilitySpywareGuard.openAccessibilitySettings(context) },
+                                shape = RoundedCornerShape(12.dp),
+                                color = Color(0xFFFFFBEB),
+                                border = BorderStroke(1.dp, Color(0xFFF59E0B).copy(alpha = 0.45f))
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Warning,
+                                        contentDescription = null,
+                                        tint = Color(0xFFD97706),
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = "Screen reader active (${accessibilityAudit.primaryAppLabel}) · Tap to inspect",
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = Color(0xFF92400E)
+                                    )
+                                }
+                            }
+                        }
 
                         Spacer(modifier = Modifier.height(22.dp))
 

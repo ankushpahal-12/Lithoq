@@ -36,6 +36,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.platform.client.ui.screens.settings.components.SecureModalWindowEffect
 
 /**
  * Shared explanation sheet for Confidential chat (opened from chat header badge or settings).
@@ -64,6 +65,7 @@ fun ConfidentialChatInfoSheet(
         containerColor = Color.White,
         shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
     ) {
+        SecureModalWindowEffect()
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -251,6 +253,7 @@ fun TurnOffConfidentialConfirmationSheet(
         containerColor = Color.White,
         shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
     ) {
+        SecureModalWindowEffect()
         Column(
             modifier = Modifier
                 .fillMaxWidth()

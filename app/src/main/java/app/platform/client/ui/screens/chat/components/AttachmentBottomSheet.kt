@@ -76,6 +76,7 @@ fun AttachmentBottomSheet(
             )
         }
     ) {
+        app.platform.client.ui.screens.settings.components.SecureModalWindowEffect()
         val metrics = LithoqMetrics
         Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
             Column(
@@ -325,6 +326,7 @@ fun BatchMediaSendSheet(
             )
         }
     ) {
+        app.platform.client.ui.screens.settings.components.SecureModalWindowEffect()
         Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
             Column(
                 modifier = Modifier

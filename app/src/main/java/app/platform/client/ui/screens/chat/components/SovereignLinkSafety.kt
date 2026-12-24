@@ -1,7 +1,5 @@
 package app.platform.client.ui.screens.chat.components
 
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -30,6 +28,7 @@ import androidx.compose.ui.unit.sp
 import app.platform.client.core.database.polls.PollWireCodec
 import app.platform.client.core.text.LithoqRichTextCodec
 import app.platform.client.core.text.LithoqStyleFlag
+import app.platform.client.ui.screens.settings.components.SecureModalWindowEffect
 import app.platform.client.ui.theme.LithoqMetrics
 import app.platform.client.ui.theme.responsiveMaxWidth
 import java.net.URI
@@ -384,11 +383,14 @@ object SovereignLinkInspector {
     }
 
     fun copyCleanLinkToClipboard(context: Context, cleanUrl: String) {
-        try {
-            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-            clipboard?.setPrimaryClip(ClipData.newPlainText("Clean Link", cleanUrl))
-            Toast.makeText(context, "Copied clean link", Toast.LENGTH_SHORT).show()
-        } catch (_: Throwable) {
+        val copied = app.platform.client.core.security.privacy.SovereignClipboardManager
+            .copySensitiveText(
+                context = context,
+                label = "Clean Link",
+                text = cleanUrl,
+                toastMessage = "Copied clean link"
+            )
+        if (!copied) {
             Toast.makeText(context, "Could not copy link", Toast.LENGTH_SHORT).show()
         }
     }
@@ -561,6 +563,7 @@ fun ExternalLinkWarningSheet(
             )
         }
     ) {
+        SecureModalWindowEffect()
         val metrics = LithoqMetrics
         Column(
             modifier = Modifier

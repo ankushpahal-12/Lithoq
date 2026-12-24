@@ -19,6 +19,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CameraAlt
@@ -38,11 +39,11 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import app.platform.client.ui.screens.settings.components.SecureModalWindowEffect
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -92,12 +93,13 @@ fun SafetyNumberBottomSheet(
             )
         }
     ) {
+        SecureModalWindowEffect()
         var isScanMode by remember(uiState.peerId, isOpen) { mutableStateOf(false) }
         var manualInput by remember(uiState.peerId, isOpen) { mutableStateOf("") }
         var isCopied by remember { mutableStateOf(false) }
         var scanError by remember { mutableStateOf<String?>(null) }
         var scanSuccess by remember { mutableStateOf<String?>(null) }
-        val clipboardManager = LocalClipboardManager.current
+        val context = androidx.compose.ui.platform.LocalContext.current
         val metrics = LithoqMetrics
 
         LaunchedEffect(isCopied) {
@@ -441,7 +443,13 @@ fun SafetyNumberBottomSheet(
                                     .clip(RoundedCornerShape(20.dp))
                                     .background(surfaceMuted)
                                     .clickable(enabled = uiState.safetyNumber.isNotBlank()) {
-                                        clipboardManager.setText(AnnotatedString(uiState.safetyNumber))
+                                        app.platform.client.core.security.privacy.SovereignClipboardManager
+                                            .copySensitiveText(
+                                                context = context,
+                                                label = "Lithoq Safety Number",
+                                                text = uiState.safetyNumber,
+                                                toastMessage = "Safety number copied"
+                                            )
                                         isCopied = true
                                     }
                                     .padding(horizontal = 18.dp, vertical = 14.dp),
@@ -526,7 +534,13 @@ fun SafetyNumberBottomSheet(
                                 Button(
                                     onClick = {
                                         if (uiState.safetyNumber.isNotBlank()) {
-                                            clipboardManager.setText(AnnotatedString(uiState.safetyNumber))
+                                            app.platform.client.core.security.privacy.SovereignClipboardManager
+                                                .copySensitiveText(
+                                                    context = context,
+                                                    label = "Lithoq Safety Number",
+                                                    text = uiState.safetyNumber,
+                                                    toastMessage = "Safety number copied"
+                                                )
                                             isCopied = true
                                         }
                                     },
@@ -702,6 +716,10 @@ fun SafetyNumberBottomSheet(
                                             scanSuccess = null
                                         },
                                         singleLine = true,
+                                        keyboardOptions = KeyboardOptions(
+                                            autoCorrectEnabled = false,
+                                            keyboardType = KeyboardType.Ascii
+                                        ),
                                         cursorBrush = SolidColor(primaryTeal),
                                         textStyle = TextStyle(color = textPrimary, fontSize = 13.5.sp),
                                         modifier = Modifier.fillMaxWidth()

@@ -11,6 +11,7 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.platform.LocalContext
+import app.platform.client.core.security.privacy.IncognitoKeyboardScope
 
 private val DarkColorScheme = darkColorScheme(
     primary =  Purple80,
@@ -46,10 +47,12 @@ fun LithoqTheme(
     val responsiveMetrics = rememberLithoqResponsiveMetrics()
 
     CompositionLocalProvider(LocalLithoqMetrics provides responsiveMetrics) {
-        MaterialTheme(
-            colorScheme = colorScheme,
-            typography = Typography,
-            content = content
-        )
+        IncognitoKeyboardScope {
+            MaterialTheme(
+                colorScheme = colorScheme,
+                typography = Typography,
+                content = content
+            )
+        }
     }
 }

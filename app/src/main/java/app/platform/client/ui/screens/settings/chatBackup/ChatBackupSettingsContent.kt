@@ -312,6 +312,10 @@ fun ChatBackupSettingsContent(
                                     singleLine = true,
                                     enabled = !isBusy,
                                     visualTransformation = PasswordVisualTransformation(),
+                                    keyboardOptions = KeyboardOptions(
+                                        autoCorrectEnabled = false,
+                                        keyboardType = KeyboardType.Password
+                                    ),
                                     shape = RoundedCornerShape(10.dp)
                                 )
                             }
@@ -585,6 +589,7 @@ fun ChatBackupSettingsContent(
                 }
             }
         ) {
+            app.platform.client.ui.screens.settings.components.SecureModalWindowEffect()
             DatePicker(state = datePickerState)
         }
     }

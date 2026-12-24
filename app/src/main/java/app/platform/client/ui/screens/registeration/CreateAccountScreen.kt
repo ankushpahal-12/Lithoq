@@ -1,14 +1,6 @@
 package app.platform.client.ui.screens.registeration
 
-import android.content.ClipData
-import android.content.ClipDescription
-import android.content.ClipboardManager
 import android.content.Context
-import android.os.Build
-import android.os.Handler
-import android.os.Looper
-import android.os.PersistableBundle
-import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -67,46 +59,18 @@ private object RegistrationPalette {
     val DangerRed = Color(0xFFDC2626)
 }
 
-private val clipboardWipeHandler = Handler(Looper.getMainLooper())
-private var pendingClipboardWipeRunnable: Runnable? = null
-
 private fun copySensitiveText(
     context: Context,
     label: String,
     secretText: String,
     toastLabel: String
 ) {
-    if (secretText.isBlank()) return
-    val appContext = context.applicationContext
-    val clipboard = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
-    val sensitiveExtraKey = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        ClipDescription.EXTRA_IS_SENSITIVE
-    } else {
-        "android.content.extra.IS_SENSITIVE"
-    }
-    val clip = ClipData.newPlainText(label, secretText).apply {
-        description.extras = PersistableBundle().apply {
-            putBoolean(sensitiveExtraKey, true)
-        }
-    }
-    clipboard.setPrimaryClip(clip)
-    Toast.makeText(context, "$toastLabel Auto-clears in 45s.", Toast.LENGTH_SHORT).show()
-
-    pendingClipboardWipeRunnable?.let { clipboardWipeHandler.removeCallbacks(it) }
-    val wipeTask = Runnable {
-        runCatching {
-            val currentText = clipboard.primaryClip?.getItemAt(0)?.text?.toString()
-            if (currentText == secretText) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    clipboard.clearPrimaryClip()
-                } else {
-                    clipboard.setPrimaryClip(ClipData.newPlainText("", ""))
-                }
-            }
-        }
-    }
-    pendingClipboardWipeRunnable = wipeTask
-    clipboardWipeHandler.postDelayed(wipeTask, 45_000L)
+    app.platform.client.core.security.privacy.SovereignClipboardManager.copySensitiveText(
+        context = context,
+        label = label,
+        text = secretText,
+        toastMessage = toastLabel
+    )
 }
 
 @Composable

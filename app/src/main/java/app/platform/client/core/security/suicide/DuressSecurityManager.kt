@@ -427,6 +427,10 @@ object DuressSecurityManager {
      */
     fun executeSilentDuressAction(context: Context) {
         try {
+            app.platform.client.core.security.privacy.SovereignClipboardManager
+                .wipeOwnedClipboardNow(context)
+        } catch (_: Throwable) {}
+        try {
             app.platform.client.core.database.remainders.ReminderAlarmScheduler.cancelAllAlarms(context)
         } catch (_: Exception) {}
         try {

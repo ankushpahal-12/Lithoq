@@ -54,6 +54,8 @@ import androidx.compose.ui.viewinterop.AndroidView
 import app.platform.client.core.network.api.MediaTransferProgress
 import app.platform.client.core.network.api.SovereignChunkCrypto
 import app.platform.client.core.network.api.TransferStatus
+import app.platform.client.core.security.privacy.AccessibilityAuditReport
+import app.platform.client.core.security.privacy.AccessibilitySpywareGuard
 import app.platform.client.core.security.privacy.DisplayPrivacyShield
 import app.platform.client.core.security.privacy.SovereignFileSanitizer
 import app.platform.client.core.security.storage.SovereignMediaCache
@@ -183,18 +185,31 @@ fun MediaLightBoxViewer(
                     DisplayPrivacyShield.isExternalOrVirtualDisplayActive(context)
             )
         }
+        var accessibilityAudit by remember(context, guardDisplayCapture) {
+            mutableStateOf(
+                if (guardDisplayCapture) AccessibilitySpywareGuard.evaluate(context) else AccessibilityAuditReport()
+            )
+        }
         DisposableEffect(context, guardDisplayCapture) {
             if (!guardDisplayCapture) {
                 isExternalDisplayActive = false
+                accessibilityAudit = AccessibilityAuditReport()
                 onDispose {}
             } else {
-                val unregister = DisplayPrivacyShield.registerExternalDisplayListener(context) { active ->
+                val unregisterDisplay = DisplayPrivacyShield.registerExternalDisplayListener(context) { active ->
                     isExternalDisplayActive = active
                 }
-                onDispose { unregister() }
+                val unregisterAccessibility = AccessibilitySpywareGuard.registerListener(context) { report ->
+                    accessibilityAudit = report
+                }
+                onDispose {
+                    unregisterDisplay()
+                    unregisterAccessibility()
+                }
             }
         }
-        val isExternalDisplayBlocked = guardDisplayCapture && isExternalDisplayActive
+        val isAccessibilityBlocked = guardDisplayCapture && accessibilityAudit.hasUntrustedServices
+        val isExternalDisplayBlocked = guardDisplayCapture && (isExternalDisplayActive || isAccessibilityBlocked)
 
         val localFile = remember(ticketId, wireFileName, downloadingTicketIds, viewOnceLocalFilePath, isViewOnce) {
             if (isViewOnce) {
@@ -401,16 +416,33 @@ fun MediaLightBoxViewer(
                                 modifier = Modifier.size(56.dp)
                             )
                             Text(
-                                text = "External Display Detected",
+                                text = when {
+                                    isAccessibilityBlocked -> "Screen-Reading Service Detected"
+                                    else -> "External Display Detected"
+                                },
                                 fontSize = 17.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = Color.White
                             )
                             Text(
-                                text = "Disconnect HDMI, Miracast, or screen mirroring before opening view-once media.",
+                                text = when {
+                                    isAccessibilityBlocked ->
+                                        "Disable non-system Accessibility service (${accessibilityAudit.primaryAppLabel}) before opening protected media."
+                                    else ->
+                                        "Disconnect HDMI, Miracast, or screen mirroring before opening view-once media."
+                                },
                                 fontSize = 13.sp,
                                 color = Color(0xFFCBD5E1)
                             )
+                            if (isAccessibilityBlocked) {
+                                Button(
+                                    onClick = { AccessibilitySpywareGuard.openAccessibilitySettings(context) },
+                                    shape = RoundedCornerShape(10.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1E758C))
+                                ) {
+                                    Text("Open Accessibility Settings", color = Color.White, fontSize = 12.5.sp)
+                                }
+                            }
                         }
                     } else if (isPdf && pdfPageBitmap != null) {
                         val pageBmp = pdfPageBitmap!!
@@ -1227,6 +1259,7 @@ fun DisappearingMessagesModal(
             )
         }
     ) {
+        app.platform.client.ui.screens.settings.components.SecureModalWindowEffect()
         val metrics = LithoqMetrics
         Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
         Column(

@@ -84,6 +84,8 @@ import app.platform.client.core.network.api.FileTransferFailureReason
 import app.platform.client.core.network.api.SovereignChunkCrypto
 import app.platform.client.core.notifications.BlockedGroupMessageMode
 import app.platform.client.core.notifications.PushNotificationCoordinator
+import app.platform.client.core.security.privacy.AccessibilityAuditReport
+import app.platform.client.core.security.privacy.AccessibilitySpywareGuard
 import app.platform.client.core.security.privacy.ConfidentialChatPolicy
 import app.platform.client.core.security.privacy.DisplayPrivacyShield
 import app.platform.client.core.session.SessionManager
@@ -743,15 +745,27 @@ fun ChatConversationContent(
                 DisplayPrivacyShield.isExternalOrVirtualDisplayActive(context)
         )
     }
+    var accessibilityAudit by remember(uiState.isConfidential) {
+        mutableStateOf(
+            if (uiState.isConfidential) AccessibilitySpywareGuard.evaluate(context) else AccessibilityAuditReport()
+        )
+    }
     DisposableEffect(context, uiState.isConfidential) {
         if (!uiState.isConfidential) {
             isExternalDisplayActive = false
+            accessibilityAudit = AccessibilityAuditReport()
             onDispose {}
         } else {
-            val unregister = DisplayPrivacyShield.registerExternalDisplayListener(context) { active ->
+            val unregisterDisplay = DisplayPrivacyShield.registerExternalDisplayListener(context) { active ->
                 isExternalDisplayActive = active
             }
-            onDispose { unregister() }
+            val unregisterAccessibility = AccessibilitySpywareGuard.registerListener(context) { report ->
+                accessibilityAudit = report
+            }
+            onDispose {
+                unregisterDisplay()
+                unregisterAccessibility()
+            }
         }
     }
     var messagePendingDelete by remember { mutableStateOf<ChatMessage?>(null) }
@@ -1519,6 +1533,7 @@ fun ChatConversationContent(
                                     offset = DpOffset(x = 0.dp, y = (-8).dp),
                                     modifier = Modifier.background(cardWhite)
                                 ) {
+                                    app.platform.client.ui.screens.settings.components.TrackPopupWindowFocusEffect()
                                     DropdownMenuItem(
                                         text = {
                                             Column {
@@ -2849,7 +2864,8 @@ fun ChatConversationContent(
         onSendPollClick = onSendStagedPoll
     )
 
-    if (uiState.isConfidential && isExternalDisplayActive) {
+    val isConfidentialAccessibilityBlocked = uiState.isConfidential && accessibilityAudit.hasUntrustedServices
+    if (uiState.isConfidential && (isExternalDisplayActive || isConfidentialAccessibilityBlocked)) {
         Surface(
             modifier = Modifier.fillMaxSize(),
             color = Color(0xFF0F172A)
@@ -2885,11 +2901,28 @@ fun ChatConversationContent(
                 )
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = "Disconnect screen casting or external displays to view this chat.",
+                    text = when {
+                        isExternalDisplayActive && isConfidentialAccessibilityBlocked ->
+                            "Disconnect screen casting and disable non-system Accessibility service (${accessibilityAudit.primaryAppLabel}) to view this chat."
+                        isConfidentialAccessibilityBlocked ->
+                            "Disable non-system screen-reading Accessibility service (${accessibilityAudit.primaryAppLabel}) to view this chat."
+                        else ->
+                            "Disconnect screen casting or external displays to view this chat."
+                    },
                     color = Color.White.copy(alpha = 0.72f),
                     fontSize = 13.5.sp,
                     textAlign = TextAlign.Center
                 )
+                if (isConfidentialAccessibilityBlocked) {
+                    Spacer(modifier = Modifier.height(16.dp))
+                    Button(
+                        onClick = { AccessibilitySpywareGuard.openAccessibilitySettings(context) },
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = primaryTeal)
+                    ) {
+                        Text("Open Accessibility Settings", color = Color.White, fontWeight = FontWeight.SemiBold)
+                    }
+                }
             }
         }
     }

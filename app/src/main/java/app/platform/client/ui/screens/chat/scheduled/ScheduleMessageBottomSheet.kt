@@ -289,7 +289,10 @@ fun ScheduleMessageBottomSheet(
                 selectedHour,
                 selectedMinute,
                 is24h
-            ).show()
+            ).also {
+                it.show()
+                app.platform.client.core.security.privacy.DisplayPrivacyShield.secureDialog(it)
+            }
         }
 
         Surface(
@@ -1245,6 +1248,7 @@ fun ScheduleMessageBottomSheet(
                 }
             }
         ) {
+            app.platform.client.ui.screens.settings.components.SecureModalWindowEffect()
             DatePicker(state = state)
         }
     }
@@ -1282,6 +1286,7 @@ fun ScheduleMessageBottomSheet(
                 }
             }
         ) {
+            app.platform.client.ui.screens.settings.components.SecureModalWindowEffect()
             DatePicker(state = state)
         }
     }

@@ -66,6 +66,7 @@ fun ThreeDotOverflowMenu(
                 offset = DpOffset(x = 0.dp, y = 4.dp),
                 modifier = Modifier.background(cardWhite)
             ) {
+                app.platform.client.ui.screens.settings.components.TrackPopupWindowFocusEffect()
                 // 1. Search in conversation
                 DropdownMenuItem(
                     text = {
