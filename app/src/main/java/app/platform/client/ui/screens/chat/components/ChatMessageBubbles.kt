@@ -88,6 +88,10 @@ fun ReceivedMessageBubble(
     onLongPress: (ChatMessage) -> Unit = {},
     onSenderClick: ((ChatMessage) -> Unit)? = null,
     onLinkClick: (ChatMessage, String) -> Unit = { _, _ -> },
+    onMentionClick: ((String, String) -> Unit)? = null,
+    viewerAccountId: String = "",
+    viewerUsername: String = "",
+    viewerGroupRole: String? = null,
     isBlockedSender: Boolean = false,
     isBlockedReplyTarget: Boolean = message.isReplyTargetBlocked,
     isBlockedReplyPeeked: Boolean = false,
@@ -102,6 +106,7 @@ fun ReceivedMessageBubble(
     val dangerChipBg = Color(0xFFFEE2E2)
     val dangerChipText = Color(0xFFB91C1C)
     val dangerSubtext = Color(0xFF991B1B)
+    val highlightMentionAccent = isGroup && !isBlockedSender && message.mentionsMe
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -126,6 +131,7 @@ fun ReceivedMessageBubble(
             border = when {
                 isSearchFocused -> BorderStroke(1.5.dp, Color(0xFFEAB308))
                 isBlockedSender -> BorderStroke(1.dp, dangerBorder)
+                highlightMentionAccent -> BorderStroke(0.9.dp, Color(0xFF7EC8D9))
                 else -> BorderStroke(0.5.dp, Color(0xFFE1EBF0))
             },
             shadowElevation = if (isSearchFocused) 4.dp else 1.dp
@@ -140,10 +146,16 @@ fun ReceivedMessageBubble(
                                 topLeft = Offset.Zero,
                                 size = Size(3.5.dp.toPx(), size.height)
                             )
+                        } else if (highlightMentionAccent) {
+                            drawRect(
+                                color = Color(0xFF1E758C),
+                                topLeft = Offset.Zero,
+                                size = Size(3.dp.toPx(), size.height)
+                            )
                         }
                     }
                     .padding(
-                        start = if (isBlockedSender) 13.dp else 11.dp,
+                        start = if (isBlockedSender || highlightMentionAccent) 13.dp else 11.dp,
                         end = 11.dp,
                         top = 6.dp,
                         bottom = 6.dp
@@ -248,19 +260,33 @@ fun ReceivedMessageBubble(
                         modifier = Modifier.align(Alignment.End)
                     )
                 } else {
-                    val richText = remember(message.text, searchQuery, isSearchFocused) {
+                    val richText = remember(
+                        message.text,
+                        searchQuery,
+                        isSearchFocused,
+                        isGroup,
+                        viewerAccountId,
+                        viewerUsername,
+                        viewerGroupRole
+                    ) {
                         buildBubbleRichText(
                             fullText = message.text,
                             searchQuery = searchQuery,
                             isActiveMatch = isSearchFocused,
-                            linkColor = Color(0xFF1E758C)
+                            linkColor = Color(0xFF1E758C),
+                            viewerAccountId = viewerAccountId,
+                            viewerUsername = viewerUsername,
+                            viewerGroupRole = viewerGroupRole,
+                            isGroup = isGroup
                         )
                     }
                     InlineTimestampMessageText(
                         text = richText.annotated,
                         textColor = textPrimary,
                         linkSpans = richText.linkSpans,
+                        mentionSpans = richText.mentionSpans,
                         onLinkClick = { clickedUrl -> onLinkClick(message, clickedUrl) },
+                        onMentionClick = onMentionClick,
                         onLongPress = { onLongPress(message) },
                         metaContent = {
                             ReceivedMessageMetaRow(
@@ -369,6 +395,11 @@ fun SentMessageBubble(
     onAudioSpeedClick: () -> Unit = {},
     onLongPress: (ChatMessage) -> Unit = {},
     onLinkClick: (ChatMessage, String) -> Unit = { _, _ -> },
+    onMentionClick: ((String, String) -> Unit)? = null,
+    isGroup: Boolean = false,
+    viewerAccountId: String = "",
+    viewerUsername: String = "",
+    viewerGroupRole: String? = null,
     isBlockedReplyTarget: Boolean = message.isReplyTargetBlocked,
     isBlockedReplyPeeked: Boolean = false,
     onToggleBlockedReplyPeek: (() -> Unit)? = null,
@@ -448,19 +479,33 @@ fun SentMessageBubble(
                         modifier = Modifier.align(Alignment.End)
                     )
                 } else {
-                    val richText = remember(message.text, searchQuery, isSearchFocused) {
+                    val richText = remember(
+                        message.text,
+                        searchQuery,
+                        isSearchFocused,
+                        isGroup,
+                        viewerAccountId,
+                        viewerUsername,
+                        viewerGroupRole
+                    ) {
                         buildBubbleRichText(
                             fullText = message.text,
                             searchQuery = searchQuery,
                             isActiveMatch = isSearchFocused,
-                            linkColor = Color(0xFF134B59)
+                            linkColor = Color(0xFF134B59),
+                            viewerAccountId = viewerAccountId,
+                            viewerUsername = viewerUsername,
+                            viewerGroupRole = viewerGroupRole,
+                            isGroup = isGroup
                         )
                     }
                     InlineTimestampMessageText(
                         text = richText.annotated,
                         textColor = Color(0xFF111B21),
                         linkSpans = richText.linkSpans,
+                        mentionSpans = richText.mentionSpans,
                         onLinkClick = { clickedUrl -> onLinkClick(message, clickedUrl) },
+                        onMentionClick = onMentionClick,
                         onLongPress = { onLongPress(message) },
                         metaContent = {
                             SentMessageMetaRow(
@@ -572,6 +617,31 @@ private fun SentMessageMetaRow(
     }
 }
 
+private inline fun <T> findTappedRangeHit(
+    layout: TextLayoutResult,
+    tapOffset: Offset,
+    charOffset: Int,
+    spans: List<T>,
+    startSelector: (T) -> Int,
+    endSelector: (T) -> Int
+): T? {
+    val textLen = layout.layoutInput.text.length
+    return spans.firstOrNull { span ->
+        val start = startSelector(span).coerceIn(0, textLen)
+        val end = endSelector(span).coerceIn(0, textLen)
+        if (end <= start) return@firstOrNull false
+        if (charOffset in start until end) return@firstOrNull true
+        if (charOffset == end) {
+            val lastIdx = (end - 1).coerceAtLeast(start)
+            val box = layout.getBoundingBox(lastIdx)
+            tapOffset.x >= box.left && tapOffset.x <= box.right &&
+                tapOffset.y >= box.top && tapOffset.y <= box.bottom
+        } else {
+            false
+        }
+    }
+}
+
 /**
  * Places message text and timestamp metadata on the same final line whenever horizontal width permits,
  * falling back cleanly to the line below only when the last line does not leave sufficient room.
@@ -583,12 +653,16 @@ private fun InlineTimestampMessageText(
     metaContent: @Composable () -> Unit,
     modifier: Modifier = Modifier,
     linkSpans: List<BubbleUrlSpan> = emptyList(),
+    mentionSpans: List<BubbleMentionHitSpan> = emptyList(),
     onLinkClick: ((String) -> Unit)? = null,
+    onMentionClick: ((String, String) -> Unit)? = null,
     onLongPress: (() -> Unit)? = null
 ) {
     val layoutHolder = remember(text) { arrayOfNulls<TextLayoutResult>(1) }
-    val textModifier = if (linkSpans.isNotEmpty() && onLinkClick != null) {
-        Modifier.pointerInput(text, linkSpans, onLinkClick, onLongPress) {
+    val hasInteractiveSpans = (linkSpans.isNotEmpty() && onLinkClick != null) ||
+        (mentionSpans.isNotEmpty() && onMentionClick != null)
+    val textModifier = if (hasInteractiveSpans) {
+        Modifier.pointerInput(text, linkSpans, mentionSpans, onLinkClick, onMentionClick, onLongPress) {
             detectTapGestures(
                 onLongPress = onLongPress?.let { lp -> { lp() } },
                 onTap = { tapOffset ->
@@ -599,9 +673,22 @@ private fun InlineTimestampMessageText(
                     val lineRight = layout.getLineRight(line)
                     if (tapOffset.x < lineLeft || tapOffset.x > lineRight) return@detectTapGestures
                     val charOffset = layout.getOffsetForPosition(tapOffset)
-                    val hit = linkSpans.firstOrNull { charOffset in it.start until it.end }
-                    if (hit != null) {
-                        onLinkClick(hit.url)
+                    val linkHit = if (onLinkClick != null) {
+                        findTappedRangeHit(layout, tapOffset, charOffset, linkSpans, { it.start }, { it.end })
+                    } else {
+                        null
+                    }
+                    if (linkHit != null) {
+                        onLinkClick?.invoke(linkHit.url)
+                        return@detectTapGestures
+                    }
+                    val mentionHit = if (onMentionClick != null) {
+                        findTappedRangeHit(layout, tapOffset, charOffset, mentionSpans, { it.start }, { it.end })
+                    } else {
+                        null
+                    }
+                    if (mentionHit != null) {
+                        onMentionClick?.invoke(mentionHit.targetAccountId, mentionHit.targetUsername)
                     }
                 }
             )

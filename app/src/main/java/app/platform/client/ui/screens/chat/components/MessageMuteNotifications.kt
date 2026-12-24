@@ -11,6 +11,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AlternateEmail
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.NotificationsActive
@@ -66,6 +67,9 @@ fun MessageMuteNotificationsScreen(
     conversationId: String,
     chatName: String,
     chatSubtitle: String = "",
+    isGroup: Boolean = conversationId.startsWith("group_") ||
+        conversationId.startsWith("demo_group_") ||
+        conversationId.startsWith("demo_grp"),
     onClose: () -> Unit,
     onMuteStateChanged: (Boolean) -> Unit = {}
 ) {
@@ -328,6 +332,31 @@ fun MessageMuteNotificationsScreen(
                                         }
                                     }
                                 }
+                            }
+
+                            if (isGroup) {
+                                HorizontalDivider(color = borderLight.copy(alpha = 0.7f))
+
+                                ChatNotificationToggleRow(
+                                    icon = Icons.Default.AlternateEmail,
+                                    title = "Notify on @mentions",
+                                    subtitle = if (config.notifyOnMentions) {
+                                        "Alert even while muted when @you, @admins, @owner, or @everyone is mentioned"
+                                    } else {
+                                        "Silence @mention alerts too while this group is muted"
+                                    },
+                                    checked = config.notifyOnMentions,
+                                    accentColor = primaryTeal,
+                                    textPrimary = textPrimary,
+                                    textSecondary = textSecondary,
+                                    onCheckedChange = { allow ->
+                                        config = ChatNotificationSettingsManager.setNotifyOnMentions(
+                                            context,
+                                            conversationId,
+                                            allow
+                                        )
+                                    }
+                                )
                             }
                         }
                     }

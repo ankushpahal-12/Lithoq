@@ -105,7 +105,8 @@ object PushNotificationCoordinator {
         messageText: String,
         isGroup: Boolean,
         timestampMs: Long = System.currentTimeMillis(),
-        forceHidePreview: Boolean = false
+        forceHidePreview: Boolean = false,
+        mentionsViewer: Boolean = false
     ) {
         val appContext = context.applicationContext
         val posted = SovereignNotificationChannels.postChatMessageNotification(
@@ -117,7 +118,8 @@ object PushNotificationCoordinator {
             messageText = messageText,
             isGroup = isGroup,
             timestampMs = timestampMs,
-            forceHidePreview = forceHidePreview
+            forceHidePreview = forceHidePreview,
+            mentionsViewer = mentionsViewer
         )
         if (posted) {
             val prefs = NotificationPreferencesManager.getPreferences(appContext)
@@ -131,7 +133,8 @@ object PushNotificationCoordinator {
                 conversationTitle = conversationTitle,
                 senderDisplayName = senderDisplayName,
                 isGroup = isGroup,
-                messageText = messageText
+                messageText = messageText,
+                mentionsViewer = mentionsViewer
             )
             SseNotificationStreamClient.recordFeedEntry(
                 NotificationFeedEntry(

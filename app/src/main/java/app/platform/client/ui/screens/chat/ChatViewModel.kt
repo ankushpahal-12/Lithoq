@@ -6,6 +6,8 @@ import android.widget.Toast
 import androidx.compose.ui.graphics.Color
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import app.platform.client.core.audio.ConversationSoundEngine
+import app.platform.client.core.audio.CrystalDropTone
 import app.platform.client.core.audio.InAppSecureAudioPlayer
 import app.platform.client.core.audio.InMemoryVoiceRecorder
 import app.platform.client.core.crypto.AvatarSyncManager
@@ -63,7 +65,13 @@ import app.platform.client.core.security.privacy.SenderFileAliasStore
 import app.platform.client.core.security.privacy.SovereignFileSanitizer
 import app.platform.client.core.security.storage.SovereignMediaCache
 import app.platform.client.core.session.SessionManager
+import app.platform.client.core.text.LithoqMentionMatcher
+import app.platform.client.core.text.LithoqMentionSpan
 import app.platform.client.core.text.LithoqRichTextCodec
+import app.platform.client.core.text.LithoqTextSpan
+import app.platform.client.core.text.MentionQueryMatch
+import app.platform.client.core.text.MentionSuggestion
+import app.platform.client.core.text.MentionTargetType
 import app.platform.client.repository.ContactRepository
 import app.platform.client.repository.MessageRepository
 import app.platform.client.repository.PollActionOutcome
@@ -118,6 +126,8 @@ class ChatViewModel(
     private val demoGroupPolicies = mutableMapOf<String, GroupPolicyRecord>()
     private var demoAudioJob: Job? = null
     private var policyObserverJob: Job? = null
+    private var conversationLoadJob: Job? = null
+    private var realtimeObserverJob: Job? = null
     private val reminderRepository = ReminderRepository.getInstance()
     private val demoReminders = mutableMapOf<String, MessageReminderRecord>()
     private val scheduledRepository = ScheduledMessageRepository.getInstance()
@@ -128,6 +138,8 @@ class ChatViewModel(
     private val demoPollVotesById = LinkedHashMap<String, MutableMap<String, PollVoteRecord>>()
     private var pollExpiryTimerJob: Job? = null
     private var createPollStageJob: Job? = null
+    private var mentionFocusClearJob: Job? = null
+    private var currentInputCursorIndex: Int = 0
 
     @Volatile
     private var boundAppContext: Context? = null
@@ -310,6 +322,11 @@ class ChatViewModel(
                 messages = emptyList(),
                 inputText = "",
                 inputFormatSpans = emptyList(),
+                inputMentions = emptyList(),
+                activeMentionQuery = null,
+                mentionSuggestions = emptyList(),
+                unreadMentionMessageIds = emptyList(),
+                tappedMentionMember = null,
                 isAttachmentSheetOpen = false,
                 isSafetyNumberModalOpen = false,
                 safetyNumber = dynamicSafetyNumber,
@@ -362,6 +379,10 @@ class ChatViewModel(
         }
         pollExpiryTimerJob?.cancel()
         createPollStageJob?.cancel()
+        mentionFocusClearJob?.cancel()
+        conversationLoadJob?.cancel()
+        realtimeObserverJob?.cancel()
+        currentInputCursorIndex = 0
 
         if (context != null) {
             policyObserverJob?.cancel()
@@ -385,6 +406,10 @@ class ChatViewModel(
                 .toSet()
             val activeDemoScheduled = buildDemoSavedScheduledItems(chat.id, nowMs)
                 .filter { it.status == ScheduledMessageRecord.STATUS_ACTIVE }
+            val demoBlockedSet = normalizedDemoBlockedSet()
+            val demoUnreadMentions = demoMsgs
+                .filter { !it.isFromMe && it.mentionsMe && !it.isRead && !isMessageFromBlockedSender(demoBlockedSet, it) }
+                .map { it.id }
             _uiState.update {
                 it.copy(
                     messages = demoMsgs,
@@ -395,6 +420,7 @@ class ChatViewModel(
                     activeScheduledCount = activeDemoScheduled.size,
                     nextScheduledSendLabel = activeDemoScheduled.firstOrNull()?.nextSendLabel,
                     demoSavedScheduledItems = buildDemoSavedScheduledItems(chat.id, nowMs),
+                    unreadMentionMessageIds = demoUnreadMentions,
                     qrCodePayload = "lithoq://verify?id=${chat.id}&sn=${dynamicSafetyNumber.replace(" ", "")}"
                 )
             }
@@ -407,7 +433,7 @@ class ChatViewModel(
             // Start real-time binary WebSocket connection
             messageRepository.startRealtimeSocket(context)
 
-            viewModelScope.launch {
+            conversationLoadJob = viewModelScope.launch {
                 try {
                     val (resolvedConvId, resolvedPeerId) = if (!chat.isGroup && chat.id.startsWith("peer_", ignoreCase = true)) {
                         val healed = messageRepository.healLegacyPeerConversation(
@@ -450,6 +476,7 @@ class ChatViewModel(
                     val mediaMessages = messageRepository.getMediaMessages(context, resolvedConvId)
                     val activeReminderIds = reminderRepository.getActiveReminderMessageIds(context, resolvedConvId)
                     val activeScheduled = scheduledRepository.getActiveScheduledForConversation(context, resolvedConvId)
+                    val initialUnreadMentionIds = messageRepository.getUnreadMentionMessageIds(context, resolvedConvId)
                     val pollSummaries = pollRepository.loadSummariesForConversation(
                         context = context,
                         conversationId = resolvedConvId,
@@ -469,6 +496,7 @@ class ChatViewModel(
                             activeReminderMessageIds = activeReminderIds,
                             activeScheduledCount = activeScheduled.size,
                             nextScheduledSendLabel = activeScheduled.firstOrNull()?.nextSendLabel,
+                            unreadMentionMessageIds = initialUnreadMentionIds,
                             pollSummariesByMessageId = pollSummaries,
                             pinnedPollSummary = selectPinnedPollSummary(pollSummaries, pinned),
                             focusedMessageId = it.focusedMessageId ?: initialFocusedMessageId?.takeIf { id -> id.isNotBlank() }
@@ -482,6 +510,9 @@ class ChatViewModel(
                         peerAccountId = resolvedPeerId,
                         conversationId = resolvedConvId
                     )
+                    val inboundMentionIds = inbound
+                        .filter { !it.isFromMe && it.mentionsMe && it.status != "QUARANTINED" && !isMessageFromBlockedSender(blockedIdentifiers, it) }
+                        .map { it.id }
                     val refreshedPollsAfterPoll = pollRepository.loadSummariesForConversation(
                         context = context,
                         conversationId = resolvedConvId,
@@ -501,6 +532,7 @@ class ChatViewModel(
                                 pinnedMessage = refreshedPinned ?: state.pinnedMessage,
                                 isConfidential = updatedConf,
                                 groupPolicies = updatedGroupPolicies ?: state.groupPolicies,
+                                unreadMentionMessageIds = (state.unreadMentionMessageIds + inboundMentionIds).distinct(),
                                 pollSummariesByMessageId = refreshedPollsAfterPoll,
                                 pinnedPollSummary = selectPinnedPollSummary(refreshedPollsAfterPoll, refreshedPinned ?: state.pinnedMessage)
                             )
@@ -547,11 +579,15 @@ class ChatViewModel(
                             val updatedMembers = if (persistedMembers.isNotEmpty()) persistedMembers else state.groupMembers
                             val tempState = state.copy(groupMembers = updatedMembers)
                             val refreshedCreatorRole = resolveLocalViewerRole(context, tempState)
+                            val refreshedSuggestions = state.activeMentionQuery?.let { match ->
+                                buildMentionSuggestions(updatedMembers, match.query)
+                            } ?: state.mentionSuggestions
                             state.copy(
                                 groupMembers = updatedMembers,
                                 groupPolicies = persistedPolicies.copy(isConfidential = effectiveConf),
                                 isConfidential = effectiveConf,
                                 peerAvatarUrl = if (hideNow) null else persistedGroup?.groupAvatarUri ?: state.peerAvatarUrl,
+                                mentionSuggestions = refreshedSuggestions,
                                 createPollState = if (state.createPollState.isOpen) {
                                     state.createPollState.copy(creatorRole = refreshedCreatorRole)
                                 } else {
@@ -602,10 +638,14 @@ class ChatViewModel(
             }
 
             // Real-time WebSocket listener for instant push delivery (<2ms)
-            viewModelScope.launch {
+            realtimeObserverJob = viewModelScope.launch {
                 try {
                     messageRepository.observeRealtimeMessages(context).collect { incomingMsg ->
+                        var appendedNewMessage = false
+                        var soundMentionsViewer = false
+                        var soundIsBlocked = false
                         _uiState.update { state ->
+                            appendedNewMessage = false
                             val existing = state.messages.find { it.id == incomingMsg.id }
                             if (existing != null && existing.isFromMe) {
                                 // Update delivery / read ticks!
@@ -623,6 +663,9 @@ class ChatViewModel(
                             } else if (state.messages.none { it.id == incomingMsg.id } && incomingMsg.text.isNotBlank()) {
                                 val isQuarantined = incomingMsg.status == "QUARANTINED" ||
                                     isMessageFromBlockedSender(state.blockedGroupIdentifiers, incomingMsg)
+                                appendedNewMessage = !incomingMsg.isFromMe
+                                soundMentionsViewer = incomingMsg.mentionsMe
+                                soundIsBlocked = isQuarantined
                                 viewModelScope.launch {
                                     if (!isQuarantined) {
                                         messageRepository.markConversationAsRead(context, chat.id, chat.id)
@@ -672,14 +715,33 @@ class ChatViewModel(
                                     state.messages
                                 }
                                 val nextPinned = if (shouldPin) incomingMsg else state.pinnedMessage
+                                val nextUnreadMentions = if (!isQuarantined && !incomingMsg.isFromMe && incomingMsg.mentionsMe) {
+                                    (state.unreadMentionMessageIds + incomingMsg.id).distinct()
+                                } else {
+                                    state.unreadMentionMessageIds
+                                }
                                 state.copy(
                                     messages = baseMessages + incomingMsg,
                                     pinnedMessage = nextPinned,
+                                    unreadMentionMessageIds = nextUnreadMentions,
                                     pinnedPollSummary = selectPinnedPollSummary(state.pollSummariesByMessageId, nextPinned)
                                 )
                             } else {
                                 state
                             }
+                        }
+                        val activeConvId = (currentChat?.id ?: _uiState.value.peerId).ifBlank { chat.id }
+                        if (appendedNewMessage &&
+                            activeConvId.isNotBlank() &&
+                            PushNotificationCoordinator.isConversationVisible(activeConvId)
+                        ) {
+                            ConversationSoundEngine.playIncomingFeedback(
+                                context = context,
+                                conversationId = activeConvId,
+                                isGroup = chat.isGroup,
+                                mentionsViewer = soundMentionsViewer,
+                                isBlockedSender = soundIsBlocked
+                            )
                         }
                         refreshTrustAndGossipStatus(context, chat.id)
                     }
@@ -688,18 +750,265 @@ class ChatViewModel(
         }
     }
 
-    fun onInputTextChanged(text: String) {
+    fun onInputTextChanged(text: String, cursorIndex: Int = text.length) {
+        currentInputCursorIndex = cursorIndex.coerceIn(0, text.length)
         _uiState.update { state ->
             val remappedSpans = LithoqRichTextCodec.remapSpansForTextEdit(
                 oldText = state.inputText,
                 newText = text,
                 oldSpans = state.inputFormatSpans
             )
-            state.copy(
-                inputText = text,
-                inputFormatSpans = remappedSpans
+            val remappedMentions = LithoqRichTextCodec.remapMentionsForTextEdit(
+                oldText = state.inputText,
+                newText = text,
+                oldMentions = state.inputMentions
+            )
+            refreshMentionQueryState(
+                state = state.copy(
+                    inputText = text,
+                    inputFormatSpans = remappedSpans,
+                    inputMentions = remappedMentions
+                ),
+                cursorIndex = currentInputCursorIndex
             )
         }
+    }
+
+    fun onComposerSelectionChanged(selectionStart: Int, selectionEnd: Int) {
+        if (selectionStart != selectionEnd) {
+            currentInputCursorIndex = -1
+            if (_uiState.value.activeMentionQuery != null || _uiState.value.mentionSuggestions.isNotEmpty()) {
+                _uiState.update { it.copy(activeMentionQuery = null, mentionSuggestions = emptyList()) }
+            }
+            return
+        }
+        val state = _uiState.value
+        val safeCursor = selectionStart.coerceIn(0, state.inputText.length)
+        if (currentInputCursorIndex == safeCursor && state.activeMentionQuery != null) return
+        currentInputCursorIndex = safeCursor
+        _uiState.update { cur -> refreshMentionQueryState(cur, safeCursor) }
+    }
+
+    fun insertMentionSuggestion(suggestion: MentionSuggestion): Pair<String, Int>? {
+        val state = _uiState.value
+        if (!state.isGroup) return null
+        val oldText = state.inputText
+        val fallbackCursor = if (currentInputCursorIndex in 0..oldText.length) currentInputCursorIndex else oldText.length
+        val match = state.activeMentionQuery
+            ?: LithoqMentionMatcher.detectActiveMentionQuery(oldText, fallbackCursor)
+            ?: return null
+
+        val prefix = oldText.substring(0, match.atIndex)
+        val suffix = oldText.substring(match.replaceEnd)
+        val hasTrailingWhitespace = suffix.firstOrNull()?.isWhitespace() == true
+        val insertedText = if (hasTrailingWhitespace) suggestion.insertToken else "${suggestion.insertToken} "
+        val newText = prefix + insertedText + suffix
+
+        val shiftedSpans = LithoqRichTextCodec.remapSpansForTextEdit(oldText, newText, state.inputFormatSpans)
+        val shiftedMentions = LithoqRichTextCodec.remapMentionsForTextEdit(oldText, newText, state.inputMentions)
+        val addedMention = LithoqMentionSpan(
+            start = match.atIndex,
+            end = match.atIndex + suggestion.insertToken.length,
+            targetType = suggestion.targetType,
+            targetAccountId = suggestion.targetAccountId,
+            targetUsername = suggestion.targetUsername
+        )
+        val nextMentions = LithoqRichTextCodec.normalizeMentions(shiftedMentions + addedMention, newText)
+        val cursorOffsetAfterToken = when {
+            !hasTrailingWhitespace -> suggestion.insertToken.length + 1
+            suffix.startsWith(" ") || suffix.startsWith("\t") -> suggestion.insertToken.length + 1
+            else -> suggestion.insertToken.length
+        }
+        val nextCursor = (match.atIndex + cursorOffsetAfterToken).coerceIn(0, newText.length)
+        currentInputCursorIndex = nextCursor
+
+        _uiState.update { cur ->
+            cur.copy(
+                inputText = newText,
+                inputFormatSpans = shiftedSpans,
+                inputMentions = nextMentions,
+                activeMentionQuery = null,
+                mentionSuggestions = emptyList()
+            )
+        }
+        return newText to nextCursor
+    }
+
+    fun dismissMentionSuggestions() {
+        _uiState.update { it.copy(activeMentionQuery = null, mentionSuggestions = emptyList()) }
+    }
+
+    fun consumeNextUnreadMention(): String? {
+        val currentIds = _uiState.value.unreadMentionMessageIds
+        val nextId = currentIds.firstOrNull() ?: return null
+        _uiState.update { state ->
+            state.copy(
+                unreadMentionMessageIds = state.unreadMentionMessageIds.drop(1),
+                focusedMessageId = nextId
+            )
+        }
+        mentionFocusClearJob?.cancel()
+        mentionFocusClearJob = viewModelScope.launch {
+            delay(1_800L)
+            _uiState.update { cur ->
+                if (cur.focusedMessageId == nextId) cur.copy(focusedMessageId = null) else cur
+            }
+        }
+        return nextId
+    }
+
+    fun onMentionClickedInBubble(targetAccountId: String, targetUsername: String) {
+        val state = _uiState.value
+        val cleanId = targetAccountId.trim()
+        val cleanUser = targetUsername.trim().removePrefix("@").lowercase()
+        val matchedById = if (cleanId.isNotBlank()) {
+            state.groupMembers.firstOrNull { it.id.equals(cleanId, ignoreCase = true) }
+        } else {
+            null
+        }
+        val matched = matchedById
+            ?: if (cleanUser == "owner") {
+                state.groupMembers.firstOrNull { it.role == GroupRole.OWNER }
+            } else {
+                null
+            }
+            ?: if (cleanUser.isNotBlank() && cleanUser != "everyone" && cleanUser != "admins") {
+                state.groupMembers.firstOrNull {
+                    it.username.trim().removePrefix("@").lowercase() == cleanUser
+                }
+            } else {
+                null
+            }
+            ?: return
+        _uiState.update { it.copy(tappedMentionMember = matched) }
+    }
+
+    fun dismissTappedMentionMember() {
+        _uiState.update { it.copy(tappedMentionMember = null) }
+    }
+
+    private fun refreshMentionQueryState(state: ChatUiState, cursorIndex: Int): ChatUiState {
+        if (!state.isGroup || cursorIndex < 0) {
+            return state.copy(activeMentionQuery = null, mentionSuggestions = emptyList())
+        }
+        val match = LithoqMentionMatcher.detectActiveMentionQuery(state.inputText, cursorIndex)
+        if (match == null) {
+            return state.copy(activeMentionQuery = null, mentionSuggestions = emptyList())
+        }
+        return state.copy(
+            activeMentionQuery = match,
+            mentionSuggestions = buildMentionSuggestions(state.groupMembers, match.query)
+        )
+    }
+
+    private fun buildMentionSuggestions(
+        members: List<GroupMemberItem>,
+        query: String
+    ): List<MentionSuggestion> {
+        val q = query.trim().removePrefix("@").lowercase(Locale.ROOT)
+        val result = mutableListOf<MentionSuggestion>()
+        val memberCount = members.size.coerceAtLeast(1)
+        val ownerMember = members.firstOrNull { it.role == GroupRole.OWNER }
+        val adminCount = members.count { it.role == GroupRole.OWNER || it.role == GroupRole.ADMIN }
+            .coerceAtLeast(1)
+
+        if (q.isEmpty() || "everyone".contains(q) || "all".contains(q)) {
+            result.add(
+                MentionSuggestion(
+                    id = "mention_everyone",
+                    insertToken = "@everyone",
+                    displayTitle = "@everyone",
+                    subtitle = "Notify all $memberCount member${if (memberCount == 1) "" else "s"}",
+                    targetType = MentionTargetType.EVERYONE,
+                    targetUsername = "everyone",
+                    roleLabel = "ALL",
+                    initials = "@",
+                    avatarBgColor = 0xFFFEF3C7,
+                    avatarTextColor = 0xFFB45309
+                )
+            )
+        }
+        if (q.isEmpty() || "owner".contains(q)) {
+            result.add(
+                MentionSuggestion(
+                    id = "mention_owner",
+                    insertToken = "@owner",
+                    displayTitle = "@owner",
+                    subtitle = ownerMember?.let { "Notify ${it.name}" } ?: "Notify group owner",
+                    targetType = MentionTargetType.OWNER,
+                    targetAccountId = ownerMember?.id.orEmpty(),
+                    targetUsername = "owner",
+                    roleLabel = "OWNER",
+                    initials = "OW",
+                    avatarBgColor = 0xFFCCFBF1,
+                    avatarTextColor = 0xFF0F766E
+                )
+            )
+        }
+        if (q.isEmpty() || "admins".contains(q) || "admin".contains(q)) {
+            result.add(
+                MentionSuggestion(
+                    id = "mention_admins",
+                    insertToken = "@admins",
+                    displayTitle = "@admins",
+                    subtitle = "Notify $adminCount owner & admin${if (adminCount == 1) "" else "s"}",
+                    targetType = MentionTargetType.ADMINS,
+                    targetUsername = "admins",
+                    roleLabel = "ADMINS",
+                    initials = "AD",
+                    avatarBgColor = 0xFFE0F2FE,
+                    avatarTextColor = 0xFF0369A1
+                )
+            )
+        }
+
+        val sortedMembers = members.sortedWith(
+            compareBy<GroupMemberItem>(
+                {
+                    when (it.role) {
+                        GroupRole.OWNER -> 0
+                        GroupRole.ADMIN -> 1
+                        GroupRole.MEMBER -> 2
+                    }
+                },
+                { it.name.lowercase(Locale.ROOT) }
+            )
+        )
+        for (m in sortedMembers) {
+            val cleanHandle = m.username.trim().removePrefix("@")
+            if (cleanHandle.isBlank()) continue
+            val matches = q.isEmpty() ||
+                cleanHandle.lowercase(Locale.ROOT).contains(q) ||
+                m.name.lowercase(Locale.ROOT).contains(q)
+            if (matches) {
+                val roleBg = when (m.role) {
+                    GroupRole.OWNER -> 0xFFCCFBF1L
+                    GroupRole.ADMIN -> 0xFFE0F2FEL
+                    GroupRole.MEMBER -> 0xFFF1F5F9L
+                }
+                val roleFg = when (m.role) {
+                    GroupRole.OWNER -> 0xFF0F766EL
+                    GroupRole.ADMIN -> 0xFF0369A1L
+                    GroupRole.MEMBER -> 0xFF475569L
+                }
+                result.add(
+                    MentionSuggestion(
+                        id = "member_${m.id}",
+                        insertToken = "@$cleanHandle",
+                        displayTitle = "@$cleanHandle",
+                        subtitle = m.name,
+                        targetType = MentionTargetType.USER,
+                        targetAccountId = m.id,
+                        targetUsername = cleanHandle,
+                        roleLabel = m.role.name,
+                        initials = m.initials.ifBlank { m.name.take(2).uppercase() },
+                        avatarBgColor = roleBg,
+                        avatarTextColor = roleFg
+                    )
+                )
+            }
+        }
+        return result
     }
 
     fun toggleInputFormatStyle(selectionStart: Int, selectionEnd: Int, styleFlag: Int) {
@@ -716,11 +1025,13 @@ class ChatViewModel(
     }
 
     fun sendMessage(context: Context? = null) {
+        val stateBeforeSend = _uiState.value
         val text = LithoqRichTextCodec.trimAndEncode(
-            body = _uiState.value.inputText,
-            spans = _uiState.value.inputFormatSpans
+            body = stateBeforeSend.inputText,
+            spans = stateBeforeSend.inputFormatSpans,
+            mentions = stateBeforeSend.inputMentions
         )
-        if (text.isBlank() || _uiState.value.isBlocked) return
+        if (text.isBlank() || stateBeforeSend.isBlocked) return
 
         val now = System.currentTimeMillis()
         val timeFormat = SimpleDateFormat("h:mm a", Locale.getDefault())
@@ -750,14 +1061,19 @@ class ChatViewModel(
         )
 
         // Instantly update UI for zero latency feeling and clear reply bar
+        currentInputCursorIndex = 0
         _uiState.update {
             it.copy(
                 messages = it.messages + optimisticMessage,
                 inputText = "",
                 inputFormatSpans = emptyList(),
+                inputMentions = emptyList(),
+                activeMentionQuery = null,
+                mentionSuggestions = emptyList(),
                 replyingToMessage = null
             )
         }
+        ConversationSoundEngine.playOutgoingFeedback(context)
 
         val peerId = currentChat?.id ?: _uiState.value.peerId
 
@@ -920,7 +1236,9 @@ class ChatViewModel(
         val baseForwardedContent = if (PollWireCodec.isPollMessage(message.text)) {
             PollWireCodec.copyableText(message.text)
         } else {
-            SovereignChunkCrypto.anonymizeMediaDescriptor(message.text)
+            LithoqRichTextCodec.stripMentionsForForward(
+                SovereignChunkCrypto.anonymizeMediaDescriptor(message.text)
+            )
         }
         if (isUiTestMode(context)) {
             val now = System.currentTimeMillis()
@@ -1033,7 +1351,9 @@ class ChatViewModel(
                 pinnedMessage = if (state.pinnedMessage?.id == message.id) null else state.pinnedMessage,
                 replyingToMessage = if (state.replyingToMessage?.id == message.id) null else state.replyingToMessage,
                 activeReminderMessageIds = state.activeReminderMessageIds - message.id,
-                demoSavedReminderItems = state.demoSavedReminderItems.filterNot { it.messageId == message.id }
+                demoSavedReminderItems = state.demoSavedReminderItems.filterNot { it.messageId == message.id },
+                unreadMentionMessageIds = state.unreadMentionMessageIds - message.id,
+                focusedMessageId = if (state.focusedMessageId == message.id) null else state.focusedMessageId
             )
         }
         if (isUiTestMode(context)) {
@@ -1424,6 +1744,7 @@ class ChatViewModel(
                     )
             )
         }
+        ConversationSoundEngine.playOutgoingFeedback(context)
 
         if (isUiTestMode(context)) {
             _uiState.update { state ->
@@ -1699,6 +2020,7 @@ class ChatViewModel(
                 mediaTransfers = st.mediaTransfers + queuedEntries.associate { it.second.id to it.third }
             )
         }
+        ConversationSoundEngine.playOutgoingFeedback(context)
 
         if (isUiTestMode(context)) {
             _uiState.update { st ->
@@ -1923,6 +2245,7 @@ class ChatViewModel(
                     )
             )
         }
+        ConversationSoundEngine.playOutgoingFeedback(context)
 
         if (isUiTestMode(context)) {
             _uiState.update { state ->
@@ -3533,17 +3856,24 @@ class ChatViewModel(
                     recordingAmplitude = 0f
                 )
             }
+            ConversationSoundEngine.playVoiceRecordingCue(context, CrystalDropTone.VOICE_START)
         }
         return started
     }
 
-    fun setRecordingLocked(locked: Boolean) {
-        if (_uiState.value.isRecordingVoice) {
+    fun setRecordingLocked(locked: Boolean, context: Context? = null) {
+        val state = _uiState.value
+        if (state.isRecordingVoice) {
+            val newlyLocked = !state.isRecordingLocked && locked
             _uiState.update { it.copy(isRecordingLocked = locked) }
+            if (newlyLocked) {
+                ConversationSoundEngine.playVoiceRecordingCue(context, CrystalDropTone.VOICE_LOCK)
+            }
         }
     }
 
-    fun cancelVoiceRecording() {
+    fun cancelVoiceRecording(context: Context? = null) {
+        val wasRecording = _uiState.value.isRecordingVoice
         voiceRecorder.cancelAndWipe()
         _uiState.update {
             it.copy(
@@ -3552,6 +3882,9 @@ class ChatViewModel(
                 recordingDurationMs = 0L,
                 recordingAmplitude = 0f
             )
+        }
+        if (wasRecording) {
+            ConversationSoundEngine.playVoiceRecordingCue(context, CrystalDropTone.VOICE_CANCEL)
         }
     }
 
@@ -3605,6 +3938,7 @@ class ChatViewModel(
                 isConfidential = _uiState.value.isConfidential
             )
             _uiState.update { it.copy(messages = it.messages + optimisticMessage) }
+            ConversationSoundEngine.playOutgoingFeedback(context)
 
             if (isUiTestMode(context)) {
                 SecureZeroizer.wipe(recorded.m4aBytes)
@@ -3748,6 +4082,8 @@ class ChatViewModel(
 
     override fun onCleared() {
         demoAudioJob?.cancel()
+        conversationLoadJob?.cancel()
+        realtimeObserverJob?.cancel()
         clearConversationTransfers()
         voiceRecorder.cancelAndWipe()
         secureAudioPlayer.stopAndWipe()
@@ -4069,6 +4405,8 @@ class ChatViewModel(
         _uiState.update {
             it.copy(
                 isThreeDotMenuOpen = false,
+                activeMentionQuery = null,
+                mentionSuggestions = emptyList(),
                 scheduleSheetTarget = ScheduleMessageSheetTarget(
                     conversationId = convId,
                     peerAccountId = state.peerId.ifBlank { convId },
@@ -4114,6 +4452,9 @@ class ChatViewModel(
                             scheduleSheetTarget = null,
                             inputText = if (shouldClearInput) "" else state.inputText,
                             inputFormatSpans = if (shouldClearInput) emptyList() else state.inputFormatSpans,
+                            inputMentions = if (shouldClearInput) emptyList() else state.inputMentions,
+                            activeMentionQuery = if (shouldClearInput) null else state.activeMentionQuery,
+                            mentionSuggestions = if (shouldClearInput) emptyList() else state.mentionSuggestions,
                             activeScheduledCount = activeScheduled.size,
                             nextScheduledSendLabel = activeScheduled.firstOrNull()?.nextSendLabel
                         )
@@ -4242,6 +4583,9 @@ class ChatViewModel(
                 scheduleSheetTarget = null,
                 inputText = if (shouldClearInput) "" else state.inputText,
                 inputFormatSpans = if (shouldClearInput) emptyList() else state.inputFormatSpans,
+                inputMentions = if (shouldClearInput) emptyList() else state.inputMentions,
+                activeMentionQuery = if (shouldClearInput) null else state.activeMentionQuery,
+                mentionSuggestions = if (shouldClearInput) emptyList() else state.mentionSuggestions,
                 activeScheduledCount = active.size,
                 nextScheduledSendLabel = active.firstOrNull()?.nextSendLabel,
                 demoSavedScheduledItems = all
@@ -4686,6 +5030,7 @@ class ChatViewModel(
                 )
             }
             refreshDemoPolls(convId)
+            ConversationSoundEngine.playOutgoingFeedback(context)
             Toast.makeText(context, "Encrypted poll sent", Toast.LENGTH_SHORT).show()
             return
         }
@@ -4718,6 +5063,7 @@ class ChatViewModel(
                     )
                 }
                 refreshPollsForConversation(context, convId, state.peerName)
+                ConversationSoundEngine.playOutgoingFeedback(context)
                 Toast.makeText(context, "Encrypted poll sent", Toast.LENGTH_SHORT).show()
             }.onFailure { err ->
                 val reason = err.message?.takeIf { it.isNotBlank() } ?: "Failed to send poll"

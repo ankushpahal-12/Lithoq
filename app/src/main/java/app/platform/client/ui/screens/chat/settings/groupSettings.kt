@@ -46,6 +46,8 @@ fun GroupSettingsScreen(
     members: List<GroupMemberItem> = emptyList(),
     policies: GroupPolicyRecord = GroupPolicyRecord(groupId = ""),
     canManageConfidential: Boolean = true,
+    notificationSummaryText: String? = null,
+    onOpenNotifications: (() -> Unit)? = null,
     onUpdatePolicies: (GroupPolicyRecord) -> Unit = {},
     onSaveAdmins: (Set<String>) -> Unit = {}
 ) {
@@ -259,6 +261,16 @@ fun GroupSettingsScreen(
                                 onUpdatePolicies(policies.copy(sendHistoryRole = if (next == "All members") "ALL" else "ADMINS"))
                             }
                         )
+
+                        if (onOpenNotifications != null) {
+                            SettingActionRow(
+                                icon = Icons.Default.Notifications,
+                                title = "Mute & @mention alerts",
+                                value = notificationSummaryText ?: "Active",
+                                horizontalPadding = metrics.screenPaddingH,
+                                onClick = onOpenNotifications
+                            )
+                        }
                     }
                     HorizontalDivider(color = dividerSubtle)
                 }

@@ -325,7 +325,8 @@ data class ChatNotificationConfig(
     val isMuted: Boolean = false,
     val mutedUntilEpochMs: Long = 0L,
     val hideMessageContent: Boolean = false,
-    val soundEnabled: Boolean = true
+    val soundEnabled: Boolean = true,
+    val notifyOnMentions: Boolean = true
 ) {
     fun isEffectivelyMuted(nowMs: Long = System.currentTimeMillis()): Boolean {
         if (!isMuted) return false
@@ -383,6 +384,7 @@ object ChatNotificationSettingsManager {
             val rawUntil = prefs.getLong("${prefix}_until", 0L)
             val hideContent = prefs.getBoolean("${prefix}_hide", false)
             val soundEnabled = prefs.getBoolean("${prefix}_sound", true)
+            val notifyOnMentions = prefs.getBoolean("${prefix}_mentions", true)
 
             val now = System.currentTimeMillis()
             if (rawMuted && rawUntil in 1L until Long.MAX_VALUE && rawUntil <= now) {
@@ -396,7 +398,8 @@ object ChatNotificationSettingsManager {
                     isMuted = false,
                     mutedUntilEpochMs = 0L,
                     hideMessageContent = hideContent,
-                    soundEnabled = soundEnabled
+                    soundEnabled = soundEnabled,
+                    notifyOnMentions = notifyOnMentions
                 )
             } else {
                 ChatNotificationConfig(
@@ -404,7 +407,8 @@ object ChatNotificationSettingsManager {
                     isMuted = rawMuted,
                     mutedUntilEpochMs = rawUntil,
                     hideMessageContent = hideContent,
-                    soundEnabled = soundEnabled
+                    soundEnabled = soundEnabled,
+                    notifyOnMentions = notifyOnMentions
                 )
             }
         }
@@ -451,6 +455,16 @@ object ChatNotificationSettingsManager {
         }
     }
 
+    fun setNotifyOnMentions(
+        context: Context,
+        conversationId: String,
+        enabled: Boolean
+    ): ChatNotificationConfig {
+        return updateConfig(context, conversationId) {
+            it.copy(notifyOnMentions = enabled)
+        }
+    }
+
     private fun updateConfig(
         context: Context,
         conversationId: String,
@@ -466,6 +480,7 @@ object ChatNotificationSettingsManager {
                 .putLong("${prefix}_until", next.mutedUntilEpochMs)
                 .putBoolean("${prefix}_hide", next.hideMessageContent)
                 .putBoolean("${prefix}_sound", next.soundEnabled)
+                .putBoolean("${prefix}_mentions", next.notifyOnMentions)
                 .apply()
             next
         }

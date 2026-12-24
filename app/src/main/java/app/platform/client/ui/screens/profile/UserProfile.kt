@@ -1536,6 +1536,7 @@ fun UserProfileScreen(
         conversationId = profile.peerId,
         chatName = profile.displayName,
         chatSubtitle = handleLabel,
+        isGroup = false,
         onClose = { showMuteNotificationsScreen = false },
         onMuteStateChanged = { isNowMuted ->
             profile = profile.copy(isMuted = isNowMuted)

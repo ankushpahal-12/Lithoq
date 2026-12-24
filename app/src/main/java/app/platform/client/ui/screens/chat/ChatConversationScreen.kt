@@ -90,6 +90,7 @@ import app.platform.client.core.session.SessionManager
 import app.platform.client.core.text.LithoqRichTextCodec
 import app.platform.client.core.text.LithoqStyleFlag
 import app.platform.client.core.text.LithoqTextSpan
+import app.platform.client.core.text.MentionSuggestion
 import app.platform.client.ui.screens.chat.components.*
 import app.platform.client.ui.screens.chat.components.group.ContactListScreen
 import app.platform.client.ui.screens.chat.components.group.GroupInfoModal
@@ -256,7 +257,15 @@ fun ChatConversationScreen(
     ChatConversationContent(
         uiState = uiState,
         onBackClick = onBackClick,
-        onInputTextChanged = { viewModel.onInputTextChanged(it) },
+        onInputTextChanged = { text, cursor -> viewModel.onInputTextChanged(text, cursor) },
+        onComposerSelectionChanged = { start, end -> viewModel.onComposerSelectionChanged(start, end) },
+        onSelectMentionSuggestion = { suggestion -> viewModel.insertMentionSuggestion(suggestion) },
+        onDismissMentionSuggestions = { viewModel.dismissMentionSuggestions() },
+        onConsumeNextUnreadMention = { viewModel.consumeNextUnreadMention() },
+        onMentionClickedInBubble = { accountId, username ->
+            viewModel.onMentionClickedInBubble(accountId, username)
+        },
+        onDismissTappedMentionMember = { viewModel.dismissTappedMentionMember() },
         onToggleInputFormat = { start, end, flag -> viewModel.toggleInputFormatStyle(start, end, flag) },
         onSendMessage = { viewModel.sendMessage(context) },
         onAttachClick = { viewModel.setAttachmentSheetVisible(true) },
@@ -330,8 +339,8 @@ fun ChatConversationScreen(
         onDismissFileError = { viewModel.dismissFileError() },
         onRemoveFailedUpload = { tempId -> viewModel.removeFailedUploadMessage(tempId) },
         onStartVoiceRecording = { viewModel.startVoiceRecording(context, locked = false) },
-        onLockVoiceRecording = { viewModel.setRecordingLocked(true) },
-        onCancelVoiceRecording = { viewModel.cancelVoiceRecording() },
+        onLockVoiceRecording = { viewModel.setRecordingLocked(true, context) },
+        onCancelVoiceRecording = { viewModel.cancelVoiceRecording(context) },
         onSendVoiceRecording = { viewModel.stopAndSendVoiceRecording(context) },
         onRequestAudioPermission = { recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO) },
         onAudioToggleClick = { messageId, descriptor -> viewModel.toggleAudioPlayback(context, messageId, descriptor) },
@@ -488,7 +497,13 @@ fun ChatConversationScreen(
 fun ChatConversationContent(
     uiState: ChatUiState,
     onBackClick: () -> Unit,
-    onInputTextChanged: (String) -> Unit = {},
+    onInputTextChanged: (String, Int) -> Unit = { _, _ -> },
+    onComposerSelectionChanged: (Int, Int) -> Unit = { _, _ -> },
+    onSelectMentionSuggestion: (MentionSuggestion) -> Pair<String, Int>? = { null },
+    onDismissMentionSuggestions: () -> Unit = {},
+    onConsumeNextUnreadMention: () -> Unit = {},
+    onMentionClickedInBubble: (String, String) -> Unit = { _, _ -> },
+    onDismissTappedMentionMember: () -> Unit = {},
     onToggleInputFormat: (Int, Int, Int) -> Unit = { _, _, _ -> },
     onSendMessage: () -> Unit = {},
     onAttachClick: () -> Unit = {},
@@ -657,6 +672,34 @@ fun ChatConversationContent(
         }
     }
 
+    val rawAccountId = remember(context) {
+        SessionManager.getInstance(context).getAccountId().orEmpty()
+    }
+    val rawUsername = remember(context) {
+        SessionManager.getInstance(context).getUsername().orEmpty()
+    }
+    val selfGroupMember = remember(uiState.isGroup, uiState.groupMembers, rawAccountId) {
+        if (!uiState.isGroup) {
+            null
+        } else {
+            uiState.groupMembers.firstOrNull {
+                (rawAccountId.isNotBlank() && it.id.equals(rawAccountId, ignoreCase = true)) || it.id == "self"
+            }
+        }
+    }
+    val viewerAccountId = remember(rawAccountId, selfGroupMember?.id, uiState.isGroup) {
+        if (uiState.isGroup && rawAccountId == "TEST-8842-DEM9" && selfGroupMember?.id == "self") {
+            "self"
+        } else {
+            rawAccountId.ifBlank { selfGroupMember?.id.orEmpty() }
+        }
+    }
+    val viewerUsername = remember(rawUsername, selfGroupMember?.username) {
+        rawUsername.ifBlank { selfGroupMember?.username.orEmpty() }
+    }
+    val viewerGroupRole = remember(selfGroupMember?.role) {
+        selfGroupMember?.role?.name
+    }
     val canManageConfidential = remember(uiState.isGroup, uiState.groupMembers) {
         if (!uiState.isGroup) {
             true
@@ -1195,6 +1238,26 @@ fun ChatConversationContent(
                     }
                 } else {
                     if (canSendMessages && !uiState.isRecordingVoice) {
+                        if (uiState.isGroup) {
+                            MentionSuggestionStrip(
+                                visible = uiState.activeMentionQuery != null && uiState.mentionSuggestions.isNotEmpty(),
+                                suggestions = uiState.mentionSuggestions,
+                                onSelectSuggestion = { suggestion ->
+                                    onSelectMentionSuggestion(suggestion)?.let { (updatedText, updatedCursor) ->
+                                        composerFieldValue = TextFieldValue(
+                                            text = updatedText,
+                                            selection = TextRange(updatedCursor.coerceIn(0, updatedText.length))
+                                        )
+                                    }
+                                },
+                                onDismiss = onDismissMentionSuggestions,
+                                primaryTeal = primaryTeal,
+                                cardWhite = cardWhite,
+                                textPrimary = textPrimary,
+                                textSecondary = textSecondary
+                            )
+                        }
+
                         val textLen = composerFieldValue.text.length
                         val selStart = minOf(composerFieldValue.selection.start, composerFieldValue.selection.end)
                             .coerceIn(0, textLen)
@@ -1297,16 +1360,25 @@ fun ChatConversationContent(
                                                 overflow = TextOverflow.Ellipsis
                                             )
                                         }
-                                        val richVisualTransformation = remember(uiState.inputFormatSpans) {
-                                            LithoqRichVisualTransformation(uiState.inputFormatSpans)
+                                        val richVisualTransformation = remember(uiState.inputFormatSpans, uiState.inputMentions) {
+                                            LithoqRichVisualTransformation(
+                                                spans = uiState.inputFormatSpans,
+                                                mentions = uiState.inputMentions
+                                            )
                                         }
                                         BasicTextField(
                                             value = composerFieldValue,
                                             onValueChange = { nextValue ->
                                                 val textChanged = nextValue.text != composerFieldValue.text
+                                                val selectionChanged = nextValue.selection != composerFieldValue.selection
                                                 composerFieldValue = nextValue
                                                 if (textChanged) {
-                                                    onInputTextChanged(nextValue.text)
+                                                    onInputTextChanged(nextValue.text, nextValue.selection.start)
+                                                } else if (selectionChanged) {
+                                                    onComposerSelectionChanged(
+                                                        nextValue.selection.start,
+                                                        nextValue.selection.end
+                                                    )
                                                 }
                                             },
                                             enabled = canSendMessages,
@@ -1797,6 +1869,10 @@ fun ChatConversationContent(
                                                 onLinkClick = { _, clickedUrl ->
                                                     pendingChatLinkUrl = clickedUrl
                                                 },
+                                                onMentionClick = onMentionClickedInBubble,
+                                                viewerAccountId = viewerAccountId,
+                                                viewerUsername = viewerUsername,
+                                                viewerGroupRole = viewerGroupRole,
                                                 isBlockedSender = true,
                                                 isBlockedReplyTarget = quarantinedMsg.isReplyTargetBlocked,
                                                 isBlockedReplyPeeked = peekedReplyMessageIds[quarantinedMsg.id] == true,
@@ -1878,6 +1954,11 @@ fun ChatConversationContent(
                                                 onLinkClick = { _, clickedUrl ->
                                                     pendingChatLinkUrl = clickedUrl
                                                 },
+                                                onMentionClick = onMentionClickedInBubble,
+                                                isGroup = uiState.isGroup,
+                                                viewerAccountId = viewerAccountId,
+                                                viewerUsername = viewerUsername,
+                                                viewerGroupRole = viewerGroupRole,
                                                 isBlockedReplyTarget = message.isReplyTargetBlocked,
                                                 isBlockedReplyPeeked = peekedReplyMessageIds[message.id] == true,
                                                 onToggleBlockedReplyPeek = {
@@ -1930,6 +2011,10 @@ fun ChatConversationContent(
                                                 onLinkClick = { _, clickedUrl ->
                                                     pendingChatLinkUrl = clickedUrl
                                                 },
+                                                onMentionClick = onMentionClickedInBubble,
+                                                viewerAccountId = viewerAccountId,
+                                                viewerUsername = viewerUsername,
+                                                viewerGroupRole = viewerGroupRole,
                                                 isBlockedSender = entry.isBlockedSender,
                                                 isBlockedReplyTarget = message.isReplyTargetBlocked,
                                                 isBlockedReplyPeeked = peekedReplyMessageIds[message.id] == true,
@@ -2035,34 +2120,46 @@ fun ChatConversationContent(
                 }
             }
 
-            // WhatsApp "Scroll to Bottom" Floating Pill Button
-            AnimatedVisibility(
-                visible = isScrolledUp,
-                enter = scaleIn() + fadeIn(),
-                exit = scaleOut() + fadeOut(),
+            // Stacked Bottom-End Jump FABs: Unread @Mention Jump + Scroll to Bottom
+            Column(
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .padding(end = 12.dp, bottom = innerPadding.calculateBottomPadding() + 12.dp)
             ) {
-                Surface(
-                    onClick = {
-                        scope.launch {
-                            listState.animateScrollToItem((timelineEntries.size + 1).coerceAtLeast(0))
-                        }
-                    },
-                    shape = CircleShape,
-                    color = cardWhite,
-                    shadowElevation = 3.dp,
-                    border = BorderStroke(0.5.dp, Color(0xFFE1EBF0)),
-                    modifier = Modifier.size(38.dp)
+                UnreadMentionJumpFab(
+                    unreadMentionCount = if (uiState.isGroup) uiState.unreadMentionMessageIds.size else 0,
+                    onClick = onConsumeNextUnreadMention,
+                    primaryTeal = primaryTeal,
+                    cardWhite = cardWhite
+                )
+
+                AnimatedVisibility(
+                    visible = isScrolledUp,
+                    enter = scaleIn() + fadeIn(),
+                    exit = scaleOut() + fadeOut()
                 ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = Icons.Default.KeyboardArrowDown,
-                            contentDescription = "Scroll to bottom",
-                            tint = Color(0xFF54656F),
-                            modifier = Modifier.size(22.dp)
-                        )
+                    Surface(
+                        onClick = {
+                            scope.launch {
+                                listState.animateScrollToItem((timelineEntries.size + 1).coerceAtLeast(0))
+                            }
+                        },
+                        shape = CircleShape,
+                        color = cardWhite,
+                        shadowElevation = 3.dp,
+                        border = BorderStroke(0.5.dp, Color(0xFFE1EBF0)),
+                        modifier = Modifier.size(38.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Default.KeyboardArrowDown,
+                                contentDescription = "Scroll to bottom",
+                                tint = Color(0xFF54656F),
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -2201,6 +2298,8 @@ fun ChatConversationContent(
             members = uiState.groupMembers,
             policies = uiState.groupPolicies,
             canManageConfidential = canManageConfidential,
+            notificationSummaryText = if (uiState.isMuted) "Muted" else "Active",
+            onOpenNotifications = { isChatNotificationsOpen = true },
             onUpdatePolicies = onUpdateGroupPolicies,
             onSaveAdmins = onSaveGroupAdmins
         )
@@ -2651,8 +2750,38 @@ fun ChatConversationContent(
         conversationId = uiState.peerId,
         chatName = uiState.peerName,
         chatSubtitle = uiState.peerUsername,
+        isGroup = uiState.isGroup,
         onClose = { isChatNotificationsOpen = false },
         onMuteStateChanged = onUpdateChatMuted
+    )
+
+    val tappedMember = uiState.tappedMentionMember
+    val tappedMemberIsBlocked = tappedMember?.let { m ->
+        val normId = m.id.trim().lowercase()
+        val normHandle = m.username.trim().removePrefix("@").lowercase()
+        (normId.isNotBlank() && uiState.blockedGroupIdentifiers.contains(normId)) ||
+            (normHandle.isNotBlank() && uiState.blockedGroupIdentifiers.contains(normHandle))
+    } ?: false
+    TappedMentionMemberSheet(
+        member = tappedMember,
+        viewerAccountId = viewerAccountId,
+        isBlocked = tappedMemberIsBlocked,
+        onDismiss = onDismissTappedMentionMember,
+        onOpenProfile = { selected ->
+            val normId = selected.id.trim().lowercase()
+            val normHandle = selected.username.trim().removePrefix("@").lowercase()
+            val blocked = (normId.isNotBlank() && uiState.blockedGroupIdentifiers.contains(normId)) ||
+                (normHandle.isNotBlank() && uiState.blockedGroupIdentifiers.contains(normHandle))
+            memberProfileTarget = PeerProfileNavTarget(
+                peerId = selected.id,
+                displayName = selected.name,
+                username = selected.username,
+                isBlocked = blocked
+            )
+        },
+        primaryTeal = primaryTeal,
+        textPrimary = textPrimary,
+        textSecondary = textSecondary
     )
 
     ConfidentialChatInfoSheet(

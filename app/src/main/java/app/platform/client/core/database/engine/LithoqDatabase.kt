@@ -31,7 +31,7 @@ class LithoqDatabase private constructor(
 
     companion object {
         const val DATABASE_NAME = "lithoq_sovereign_identity.db"
-        const val DATABASE_VERSION = 17
+        const val DATABASE_VERSION = 18
 
         @Volatile
         private var instance: LithoqDatabase? = null
@@ -384,6 +384,7 @@ class LithoqDatabase private constructor(
         applyMessageRemindersSchemaV15(db)
         applyScheduledMessagesSchemaV16(db)
         applyPollsSchemaV17(db)
+        applyMentionsSchemaV18(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -567,6 +568,24 @@ class LithoqDatabase private constructor(
         if (oldVersion < 17) {
             applyPollsSchemaV17(db)
         }
+        if (oldVersion < 18) {
+            applyMentionsSchemaV18(db)
+        }
+    }
+
+    private fun applyMentionsSchemaV18(db: SQLiteDatabase) {
+        try {
+            db.execSQL("ALTER TABLE messages ADD COLUMN mentions_me INTEGER NOT NULL DEFAULT 0;")
+        } catch (_: Exception) {}
+        try {
+            db.execSQL("ALTER TABLE conversations ADD COLUMN unread_mention_count INTEGER NOT NULL DEFAULT 0;")
+        } catch (_: Exception) {}
+        try {
+            db.execSQL(
+                "CREATE INDEX IF NOT EXISTS idx_messages_unread_mentions " +
+                    "ON messages (conversation_id, mentions_me, is_outgoing, status, timestamp);"
+            )
+        } catch (_: Exception) {}
     }
 
     private fun applyMessageRemindersSchemaV15(db: SQLiteDatabase) {

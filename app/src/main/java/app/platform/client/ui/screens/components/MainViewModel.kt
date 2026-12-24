@@ -113,7 +113,7 @@ class MainViewModel(
                 _uiState.update { state ->
                     state.copy(
                         chats = state.chats.map {
-                            if (it.id == convId) it.copy(unreadCount = 0) else it
+                            if (it.id == convId) it.copy(unreadCount = 0, unreadMentionCount = 0) else it
                         }
                     )
                 }
@@ -357,7 +357,7 @@ class MainViewModel(
         _uiState.update { state ->
             state.copy(
                 chats = state.chats.map {
-                    if (it.id == chat.id) it.copy(unreadCount = 0) else it
+                    if (it.id == chat.id) it.copy(unreadCount = 0, unreadMentionCount = 0) else it
                 },
                 activeChat = chat,
                 pendingFocusedMessageId = null
@@ -399,7 +399,7 @@ class MainViewModel(
             _uiState.update { state ->
                 state.copy(
                     chats = state.chats.map {
-                        if (it.id == existing.id) it.copy(unreadCount = 0) else it
+                        if (it.id == existing.id) it.copy(unreadCount = 0, unreadMentionCount = 0) else it
                     },
                     activeChat = existing,
                     isSearchModalOpen = false,
@@ -735,7 +735,14 @@ class MainViewModel(
         _uiState.update { state ->
             state.copy(
                 chats = state.chats.map {
-                    if (it.id == chat.id) it.copy(unreadCount = if (it.unreadCount > 0) 0 else 1) else it
+                    if (it.id == chat.id) {
+                        it.copy(
+                            unreadCount = if (it.unreadCount > 0) 0 else 1,
+                            unreadMentionCount = if (it.unreadCount > 0) 0 else it.unreadMentionCount
+                        )
+                    } else {
+                        it
+                    }
                 },
                 selectedChatForActions = null
             )

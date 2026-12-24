@@ -51,7 +51,8 @@ data class BubbleUrlSpan(
 
 data class BubbleRichTextResult(
     val annotated: AnnotatedString,
-    val linkSpans: List<BubbleUrlSpan>
+    val linkSpans: List<BubbleUrlSpan>,
+    val mentionSpans: List<BubbleMentionHitSpan> = emptyList()
 )
 
 data class InspectedUrlResult(
@@ -406,21 +407,27 @@ object SovereignLinkInspector {
 }
 
 /**
- * Builds rich AnnotatedString for chat bubbles combining clickable URL styling and optional search match highlights.
+ * Builds rich AnnotatedString for chat bubbles combining clickable URL styling, `@mention` chips,
+ * Bold/Italic formatting spans, and optional search match highlights.
  */
 fun buildBubbleRichText(
     fullText: String,
     searchQuery: String = "",
     isActiveMatch: Boolean = false,
-    linkColor: Color = Color(0xFF1E758C)
+    linkColor: Color = Color(0xFF1E758C),
+    viewerAccountId: String? = null,
+    viewerUsername: String? = null,
+    viewerGroupRole: String? = null,
+    isGroup: Boolean = false
 ): BubbleRichTextResult {
     val decoded = LithoqRichTextCodec.decode(fullText)
     val plainBody = decoded.body
     val richSpans = decoded.spans
+    val richMentions = decoded.mentions
 
     val links = SovereignLinkInspector.extractUrlsFromText(plainBody)
-    if (links.isEmpty() && searchQuery.isBlank() && richSpans.isEmpty()) {
-        return BubbleRichTextResult(AnnotatedString(plainBody), emptyList())
+    if (links.isEmpty() && searchQuery.isBlank() && richSpans.isEmpty() && richMentions.isEmpty()) {
+        return BubbleRichTextResult(AnnotatedString(plainBody), emptyList(), emptyList())
     }
 
     val searchRanges = mutableListOf<IntRange>()
@@ -436,9 +443,21 @@ fun buildBubbleRichText(
         }
     }
 
+    val hitMentions = mutableListOf<BubbleMentionHitSpan>()
     val annotated = buildAnnotatedString {
         append(plainBody)
         applyLithoqRichSpans(richSpans, plainBody.length)
+        hitMentions.addAll(
+            applyLithoqMentionSpans(
+                mentions = richMentions,
+                textLength = plainBody.length,
+                isGroup = isGroup,
+                viewerAccountId = viewerAccountId,
+                viewerUsername = viewerUsername,
+                viewerGroupRole = viewerGroupRole,
+                highlightViewerMatches = isGroup
+            )
+        )
         for (span in links) {
             val hasBoldOnLink = richSpans.any {
                 it.start < span.end && it.end > span.start && (it.flags and LithoqStyleFlag.BOLD) != 0
@@ -466,7 +485,7 @@ fun buildBubbleRichText(
             )
         }
     }
-    return BubbleRichTextResult(annotated = annotated, linkSpans = links)
+    return BubbleRichTextResult(annotated = annotated, linkSpans = links, mentionSpans = hitMentions)
 }
 
 /**

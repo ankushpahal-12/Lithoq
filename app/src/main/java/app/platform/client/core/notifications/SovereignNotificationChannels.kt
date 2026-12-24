@@ -436,6 +436,30 @@ object SovereignNotificationChannels {
         cancelChatNotification(context, conversationId)
     }
 
+    internal fun shouldDeliverChatNotification(
+        prefs: NotificationPreferences,
+        chatCfg: ChatNotificationConfig,
+        isGroup: Boolean,
+        mentionsViewer: Boolean,
+        isConversationVisible: Boolean,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (!prefs.notificationsEnabled || !prefs.chatNotificationsEnabled || !prefs.messageWakeupsEnabled) {
+            return false
+        }
+        if (prefs.isMutedNow(nowMs)) {
+            return false
+        }
+        val allowMentionMuteOverride = isGroup && mentionsViewer && chatCfg.notifyOnMentions
+        if (chatCfg.isEffectivelyMuted(nowMs) && !allowMentionMuteOverride) {
+            return false
+        }
+        if (isConversationVisible) {
+            return false
+        }
+        return true
+    }
+
     /**
      * Posts a WhatsApp-style interactive chat notification (with Reply & Mark as Read)
      * or a Snapchat-style notification (notification arrives without showing message text).
@@ -449,21 +473,21 @@ object SovereignNotificationChannels {
         messageText: String,
         isGroup: Boolean,
         timestampMs: Long = System.currentTimeMillis(),
-        forceHidePreview: Boolean = false
+        forceHidePreview: Boolean = false,
+        mentionsViewer: Boolean = false
     ): Boolean {
         val appContext = context.applicationContext
         val prefs = NotificationPreferencesManager.getPreferences(appContext)
-        if (!prefs.notificationsEnabled || !prefs.chatNotificationsEnabled || !prefs.messageWakeupsEnabled) {
-            return false
-        }
-        if (prefs.isMutedNow()) {
-            return false
-        }
         val chatCfg = ChatNotificationSettingsManager.getConfig(appContext, conversationId)
-        if (chatCfg.isEffectivelyMuted()) {
-            return false
-        }
-        if (PushNotificationCoordinator.isConversationVisible(conversationId)) {
+        if (!shouldDeliverChatNotification(
+                prefs = prefs,
+                chatCfg = chatCfg,
+                isGroup = isGroup,
+                mentionsViewer = mentionsViewer,
+                isConversationVisible = PushNotificationCoordinator.isConversationVisible(conversationId),
+                nowMs = timestampMs
+            )
+        ) {
             return false
         }
         if (!hasPostNotificationsPermission(appContext)) {
@@ -633,7 +657,8 @@ object SovereignNotificationChannels {
         conversationTitle: String,
         senderDisplayName: String,
         isGroup: Boolean,
-        messageText: String
+        messageText: String,
+        mentionsViewer: Boolean = false
     ): MessageNotificationCopy {
         val redactSender = blindWakeupPreviewOnly || appLockEnabled
         val hidePreview = redactSender || globalHideContent || chatHideContent || forceHidePreview
@@ -665,6 +690,7 @@ object SovereignNotificationChannels {
         val displayBody = when {
             appLockEnabled || blindWakeupPreviewOnly -> "New encrypted message"
             hidePreview -> "New message"
+            isGroup && mentionsViewer -> "Mentioned you • $friendlyBody"
             else -> friendlyBody
         }
 

@@ -43,6 +43,8 @@ import app.platform.client.core.security.privacy.SovereignFileSanitizer
 import app.platform.client.core.security.storage.SovereignMediaCache
 import app.platform.client.core.session.ClientSessionState
 import app.platform.client.core.session.SessionManager
+import app.platform.client.core.text.LithoqMentionMatcher
+import app.platform.client.core.text.LithoqRichTextCodec
 import app.platform.client.ui.screens.chat.ChatItem
 import app.platform.client.ui.screens.chat.ChatMessage
 import app.platform.client.ui.screens.chat.DemoTestChatData
@@ -805,7 +807,8 @@ class MessageRepository(
                 groupMembers = groupMembers,
                 isBlocked = isBlocked,
                 disappearingSeconds = record.disappearingSeconds,
-                isConfidential = record.isConfidential
+                isConfidential = record.isConfidential,
+                unreadMentionCount = record.unreadMentionCount
             )
         }
     }
@@ -889,9 +892,18 @@ class MessageRepository(
                 senderAccountId = record.senderAccountId,
                 senderUsername = resolvedUsername,
                 isReplyTargetBlocked = isReplyTargetBlocked,
-                isConfidential = record.isConfidential
+                isConfidential = record.isConfidential,
+                mentionsMe = record.mentionsMe
             )
         }
+    }
+
+    suspend fun getUnreadMentionMessageIds(
+        context: Context,
+        conversationId: String
+    ): List<String> = withContext(Dispatchers.IO) {
+        val db = LithoqDatabase.getInstance(context).openWritableDatabase(context)
+        MessageDao(db).getUnreadMentionMessageIds(conversationId)
     }
 
     /**
@@ -2036,13 +2048,13 @@ class MessageRepository(
         val messageDao = MessageDao(db)
         val blockedIds = messageDao.getBlockedIdentifiersSet()
         val records = messageDao.searchMessages(conversationId, query)
-            .filterNot {
-                messageDao.isSenderInBlockedSet(
+            .filter {
+                !messageDao.isSenderInBlockedSet(
                     blockedIdentifiers = blockedIds,
                     senderAccountId = it.senderAccountId,
                     senderUsername = it.senderUsername,
                     isOutgoing = it.isOutgoing
-                )
+                ) && LithoqRichTextCodec.plainText(it.content).contains(query, ignoreCase = true)
             }
 
         records.map { record ->
@@ -3067,7 +3079,8 @@ class MessageRepository(
                     expiresAt = rec.expiresAt,
                     senderAccountId = rec.senderAccountId,
                     senderUsername = resolvedUsername,
-                    isConfidential = rec.isConfidential
+                    isConfidential = rec.isConfidential,
+                    mentionsMe = rec.mentionsMe
                 )
 
                 val resolvedChatName = row.peerDisplayName.ifBlank {
@@ -5377,6 +5390,32 @@ class MessageRepository(
         val decodedGroupPoll = PollWireCodec.decodePoll(cleanGroupContent)
         val groupMessageType = if (decodedGroupPoll != null) "POLL" else "TEXT"
         val groupPollPinned = decodedGroupPoll?.autoPin == true && !senderIsBlocked
+        val isSelfSender = storedSenderAccountId.equals(myAccountId, ignoreCase = true)
+        val decodedMentions = if (decodedGroupPoll == null) {
+            LithoqRichTextCodec.decode(cleanGroupContent).mentions
+        } else {
+            emptyList()
+        }
+        val viewerUsername = SessionManager.getInstance(context).getUsername()
+        val viewerRole = roster.firstOrNull { it.accountId.equals(myAccountId, ignoreCase = true) }?.role
+            ?: if (GroupDao(db).getGroup(conversationId)?.creatorAccountId
+                    ?.equals(myAccountId, ignoreCase = true) == true
+            ) {
+                "OWNER"
+            } else {
+                null
+            }
+        val mentionsViewer = !senderIsBlocked &&
+            !isSelfSender &&
+            !PollWireCodec.isPollMessage(cleanGroupContent) &&
+            LithoqMentionMatcher.doesMentionTargetViewer(
+                mentions = decodedMentions,
+                viewerAccountId = myAccountId,
+                viewerUsername = viewerUsername,
+                viewerGroupRole = viewerRole,
+                isGroup = true,
+                isOutgoing = isSelfSender
+            )
 
         val persistedStatus = if (senderIsBlocked) "QUARANTINED" else "DELIVERED"
         val record = MessageRecord(
@@ -5393,7 +5432,8 @@ class MessageRepository(
             messageType = groupMessageType,
             senderDisplayName = storedSenderDisplayName,
             senderUsername = storedSenderUsername,
-            isConfidential = msgIsConfidential
+            isConfidential = msgIsConfidential,
+            mentionsMe = mentionsViewer
         )
         messageDao.insertMessage(record)
         if (decodedGroupPoll != null) {
@@ -5410,7 +5450,13 @@ class MessageRepository(
         }
 
         if (!senderIsBlocked) {
-            conversationDao.updateLastMessage(conversationId, cleanGroupContent, now, incrementUnread = true)
+            conversationDao.updateLastMessage(
+                conversationId = conversationId,
+                lastMessage = cleanGroupContent,
+                timestamp = now,
+                incrementUnread = true,
+                incrementMention = mentionsViewer
+            )
             PushNotificationCoordinator.onIncomingChatMessage(
                 context = context,
                 conversationId = conversationId,
@@ -5420,7 +5466,8 @@ class MessageRepository(
                 messageText = cleanGroupContent,
                 isGroup = true,
                 timestampMs = now,
-                forceHidePreview = msgIsConfidential || PollWireCodec.shouldRedactOutsideChat(cleanGroupContent)
+                forceHidePreview = msgIsConfidential || PollWireCodec.shouldRedactOutsideChat(cleanGroupContent),
+                mentionsViewer = mentionsViewer
             )
         } else {
             val currentConv = conversationDao.getConversation(conversationId)
@@ -5451,7 +5498,8 @@ class MessageRepository(
                 senderDisplayName = storedSenderDisplayName,
                 senderAccountId = storedSenderAccountId,
                 senderUsername = storedSenderUsername.orEmpty(),
-                isConfidential = msgIsConfidential
+                isConfidential = msgIsConfidential,
+                mentionsMe = mentionsViewer
             ),
             shouldAck = true
         )

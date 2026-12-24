@@ -21,7 +21,8 @@ data class MessageRecord(
     val messageType: String = "TEXT", // "TEXT", "MEDIA", "SYSTEM"
     val expiresAt: Long = 0L,
     val senderUsername: String? = null,
-    val isConfidential: Boolean = false
+    val isConfidential: Boolean = false,
+    val mentionsMe: Boolean = false
 )
 
 data class BlockedUserRecord(
@@ -65,6 +66,7 @@ class MessageDao(private val db: SQLiteDatabase) {
             put("expires_at", record.expiresAt)
             put("sender_username", record.senderUsername)
             put("is_confidential", if (record.isConfidential) 1 else 0)
+            put("mentions_me", if (record.mentionsMe) 1 else 0)
         }
         db.insertWithOnConflict("messages", null, values, SQLiteDatabase.CONFLICT_REPLACE)
     }
@@ -113,10 +115,18 @@ class MessageDao(private val db: SQLiteDatabase) {
     }
 
     fun deleteMessage(messageId: String): Boolean {
+        val convId = db.rawQuery(
+            "SELECT conversation_id FROM messages WHERE message_id = ? LIMIT 1",
+            arrayOf(messageId)
+        ).use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
+
         val deleted = db.delete("messages", "message_id = ?", arrayOf(messageId)) > 0
         if (deleted) {
             runCatching { MessageReminderDao(db).deleteByMessageId(messageId) }
             runCatching { PollDao(db).deleteByMessageId(messageId) }
+            if (!convId.isNullOrBlank()) {
+                refreshConversationUnreadMentionCount(convId)
+            }
         }
         return deleted
     }
@@ -319,15 +329,25 @@ class MessageDao(private val db: SQLiteDatabase) {
             put("message_type", messageType)
             put("is_starred", 0)
             put("is_pinned", 0)
+            put("mentions_me", 0)
             put("status", status)
         }
         val updated = db.update("messages", values, "message_id = ?", arrayOf(messageId)) > 0
-        if (updated && (messageType == "VIEW_ONCE_BURNED" ||
+        if (updated) {
+            if (messageType == "VIEW_ONCE_BURNED" ||
                 redactedContent.startsWith("[VIEW_ONCE_BURNED:") ||
-                redactedContent.startsWith("[MEDIA_VIEW_ONCE_BURNED:"))
-        ) {
-            runCatching { MessageReminderDao(db).deleteByMessageId(messageId) }
-            runCatching { PollDao(db).deleteByMessageId(messageId) }
+                redactedContent.startsWith("[MEDIA_VIEW_ONCE_BURNED:")
+            ) {
+                runCatching { MessageReminderDao(db).deleteByMessageId(messageId) }
+                runCatching { PollDao(db).deleteByMessageId(messageId) }
+            }
+            val convId = db.rawQuery(
+                "SELECT conversation_id FROM messages WHERE message_id = ? LIMIT 1",
+                arrayOf(messageId)
+            ).use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
+            if (!convId.isNullOrBlank()) {
+                refreshConversationUnreadMentionCount(convId)
+            }
         }
         return updated
     }
@@ -348,6 +368,56 @@ class MessageDao(private val db: SQLiteDatabase) {
             }
         }
         return messages
+    }
+
+    fun getUnreadMentionMessageIds(
+        conversationId: String,
+        nowMillis: Long = System.currentTimeMillis()
+    ): List<String> {
+        val ids = mutableListOf<String>()
+        val query = """
+            SELECT m.message_id FROM messages m
+            WHERE m.conversation_id = ?
+              AND m.is_outgoing = 0
+              AND m.mentions_me = 1
+              AND m.status != 'READ'
+              AND (m.expires_at = 0 OR m.expires_at > ?)
+              AND m.message_type != 'SYSTEM'
+              AND m.message_type != 'VIEW_ONCE_BURNED'
+              AND m.content NOT LIKE '[VIEW_ONCE_BURNED:%'
+              AND m.content NOT LIKE '[MEDIA_VIEW_ONCE_BURNED:%'
+              AND NOT EXISTS (
+                SELECT 1 FROM blocked_users b
+                WHERE UPPER(b.account_id) = UPPER(m.sender_account_id)
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM blocked_users b
+                WHERE COALESCE(m.sender_username, '') != ''
+                  AND REPLACE(COALESCE(b.username, ''), '@', '') != ''
+                  AND LOWER(REPLACE(COALESCE(b.username, ''), '@', '')) = LOWER(REPLACE(COALESCE(m.sender_username, ''), '@', ''))
+              )
+            ORDER BY m.timestamp ASC, m.sequence_number ASC
+        """.trimIndent()
+        db.rawQuery(query, arrayOf(conversationId, nowMillis.toString())).use { cursor ->
+            while (cursor.moveToNext()) {
+                val id = cursor.getString(0)?.trim().orEmpty()
+                if (id.isNotBlank()) ids.add(id)
+            }
+        }
+        return ids
+    }
+
+    fun refreshConversationUnreadMentionCount(
+        conversationId: String,
+        nowMillis: Long = System.currentTimeMillis()
+    ) {
+        runCatching {
+            val remainingCount = getUnreadMentionMessageIds(conversationId, nowMillis).size
+            val values = ContentValues().apply {
+                put("unread_mention_count", remainingCount)
+            }
+            db.update("conversations", values, "conversation_id = ?", arrayOf(conversationId))
+        }
     }
 
     fun getMediaContentsByConversation(conversationId: String): List<String> {
@@ -384,18 +454,41 @@ class MessageDao(private val db: SQLiteDatabase) {
         db.delete("messages", "conversation_id = ?", arrayOf(conversationId))
         runCatching { MessageReminderDao(db).deleteByConversationId(conversationId) }
         runCatching { PollDao(db).deleteByConversationId(conversationId) }
+        runCatching {
+            val values = ContentValues().apply { put("unread_mention_count", 0) }
+            db.update("conversations", values, "conversation_id = ?", arrayOf(conversationId))
+        }
     }
 
     fun deleteAllMessages() {
         db.delete("messages", null, null)
         runCatching { MessageReminderDao(db).deleteAll() }
         runCatching { PollDao(db).deleteAll() }
+        runCatching {
+            val values = ContentValues().apply { put("unread_mention_count", 0) }
+            db.update("conversations", values, null, null)
+        }
     }
 
     fun purgeExpiredMessages(nowMillis: Long = System.currentTimeMillis()): Int {
+        val affectedConversations = HashSet<String>()
+        runCatching {
+            db.rawQuery(
+                "SELECT DISTINCT conversation_id FROM messages WHERE expires_at > 0 AND expires_at < ? AND mentions_me = 1",
+                arrayOf(nowMillis.toString())
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    val convId = cursor.getString(0)?.trim().orEmpty()
+                    if (convId.isNotBlank()) affectedConversations.add(convId)
+                }
+            }
+        }
         val deleted = db.delete("messages", "expires_at > 0 AND expires_at < ?", arrayOf(nowMillis.toString()))
         runCatching { MessageReminderDao(db).purgeExpiredAndOrphaned(nowMillis) }
         runCatching { PollDao(db).purgeOrphanedAndExpired(nowMillis) }
+        for (convId in affectedConversations) {
+            refreshConversationUnreadMentionCount(convId, nowMillis)
+        }
         return deleted
     }
 
@@ -684,6 +777,12 @@ class MessageDao(private val db: SQLiteDatabase) {
         } catch (_: Exception) {
             false
         }
+        val mentionsMe = try {
+            val col = cursor.getColumnIndex("mentions_me")
+            col >= 0 && !cursor.isNull(col) && cursor.getInt(col) == 1
+        } catch (_: Exception) {
+            false
+        }
 
         return MessageRecord(
             messageId = cursor.getString(cursor.getColumnIndexOrThrow("message_id")),
@@ -702,7 +801,8 @@ class MessageDao(private val db: SQLiteDatabase) {
             messageType = messageType,
             expiresAt = expiresAt,
             senderUsername = senderUsername,
-            isConfidential = isConfidential
+            isConfidential = isConfidential,
+            mentionsMe = mentionsMe
         )
     }
 

@@ -14,10 +14,13 @@ import app.platform.client.core.database.dao.CallLogDao
 import app.platform.client.core.database.dao.CallLogEntity
 import app.platform.client.core.database.dao.ConversationDao
 import app.platform.client.core.database.dao.ConversationRecord
+import app.platform.client.core.database.dao.GroupMemberDao
 import app.platform.client.core.database.dao.IdentityKeyDao
 import app.platform.client.core.database.dao.MessageDao
 import app.platform.client.core.database.dao.MessageRecord
 import app.platform.client.core.database.engine.LithoqDatabase
+import app.platform.client.core.database.polls.PollWireCodec
+import app.platform.client.core.text.LithoqMentionMatcher
 import app.platform.client.core.network.NetworkModule
 import app.platform.client.core.network.api.ApproveCompanionLinkRequest
 import app.platform.client.core.network.api.ApproveCompanionLinkResponse
@@ -922,14 +925,36 @@ object CompanionDeviceSyncManager {
                                                     safetyNumber = c.safetyNumber,
                                                     isVerified = c.isVerified,
                                                     disappearingSeconds = c.disappearingSeconds,
-                                                    isConfidential = c.isConfidential
+                                                    isConfidential = c.isConfidential,
+                                                    unreadMentionCount = existing?.unreadMentionCount ?: 0
                                                 )
                                             )
                                             mergedConversations++
                                         }
                                     }
+                                    val viewerUsername = SessionManager.getInstance(context).getUsername()
+                                        ?.takeIf { it.isNotBlank() }
+                                        ?: AccountDao(db).getAccount()?.username
+                                    val groupMemberDao = GroupMemberDao(db)
+                                    val roleCache = HashMap<String, String?>()
+                                    val syncedMentionConvIds = HashSet<String>()
                                     for (m in delta.messages) {
                                         if (msgDao.getMessageById(m.messageId) == null) {
+                                            val mentionsMe = LithoqMentionMatcher.evaluateRawContentTargetsViewer(
+                                                rawContent = m.content,
+                                                viewerAccountId = accountId,
+                                                viewerUsername = viewerUsername,
+                                                isGroup = m.conversationId.startsWith("group_"),
+                                                isOutgoing = m.isOutgoing,
+                                                isPollPacket = PollWireCodec.isPollMessage(m.content)
+                                            ) {
+                                                roleCache.getOrPut(m.conversationId) {
+                                                    groupMemberDao.resolveMemberRoleWithCreatorFallback(
+                                                        groupId = m.conversationId,
+                                                        accountId = accountId
+                                                    )
+                                                }
+                                            }
                                             msgDao.insertMessage(
                                                 MessageRecord(
                                                     messageId = m.messageId,
@@ -948,11 +973,18 @@ object CompanionDeviceSyncManager {
                                                     messageType = m.messageType,
                                                     expiresAt = m.expiresAt,
                                                     senderUsername = m.senderUsername,
-                                                    isConfidential = m.isConfidential
+                                                    isConfidential = m.isConfidential,
+                                                    mentionsMe = mentionsMe
                                                 )
                                             )
+                                            if (mentionsMe && m.status != "READ") {
+                                                syncedMentionConvIds.add(m.conversationId)
+                                            }
                                             mergedMessages++
                                         }
+                                    }
+                                    syncedMentionConvIds.forEach { convId ->
+                                        msgDao.refreshConversationUnreadMentionCount(convId)
                                     }
                                 }
                                 "CALL_HISTORY_DELTA" -> {

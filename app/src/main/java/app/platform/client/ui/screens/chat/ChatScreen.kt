@@ -537,6 +537,24 @@ fun ChatsTabContent(
                                             modifier = Modifier.size(15.dp)
                                         )
                                     }
+                                    if (chat.isGroup && chat.unreadMentionCount > 0) {
+                                        Box(
+                                            modifier = Modifier
+                                                .defaultMinSize(minWidth = 20.dp, minHeight = 20.dp)
+                                                .clip(CircleShape)
+                                                .background(Color(0xFFE6F4F8))
+                                                .border(0.8.dp, primaryTeal.copy(alpha = 0.45f), CircleShape)
+                                                .padding(horizontal = 5.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                text = "@",
+                                                color = primaryTeal,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.ExtraBold
+                                            )
+                                        }
+                                    }
                                     if (isUnread) {
                                         Box(
                                             modifier = Modifier

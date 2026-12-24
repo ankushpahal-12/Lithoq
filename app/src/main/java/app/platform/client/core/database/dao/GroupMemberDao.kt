@@ -93,4 +93,14 @@ class GroupMemberDao(private val db: SQLiteDatabase) {
     fun removeMember(groupId: String, accountId: String) {
         db.delete("group_members", "group_id = ? AND account_id = ?", arrayOf(groupId, accountId))
     }
+
+    fun resolveMemberRoleWithCreatorFallback(groupId: String, accountId: String): String? {
+        if (groupId.isBlank() || accountId.isBlank()) return null
+        val rosterRole = getMembersForGroup(groupId)
+            .firstOrNull { it.accountId.equals(accountId, ignoreCase = true) }
+            ?.role
+        if (!rosterRole.isNullOrBlank()) return rosterRole
+        val creatorId = GroupDao(db).getGroup(groupId)?.creatorAccountId
+        return if (creatorId != null && creatorId.equals(accountId, ignoreCase = true)) "OWNER" else null
+    }
 }

@@ -738,6 +738,7 @@ fun MainScreen(
         conversationId = notifTarget?.id.orEmpty(),
         chatName = notifTarget?.name.orEmpty(),
         chatSubtitle = notifTarget?.username.orEmpty(),
+        isGroup = notifTarget?.isGroup == true,
         onClose = { viewModel.closeChatNotificationsScreen() },
         onMuteStateChanged = { muted ->
             notifTarget?.let { viewModel.updateChatMuteState(it.id, muted) }

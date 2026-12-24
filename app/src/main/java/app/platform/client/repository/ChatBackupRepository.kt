@@ -13,6 +13,7 @@ import app.platform.client.core.database.dao.ContactDao
 import app.platform.client.core.database.dao.ContactRecord
 import app.platform.client.core.database.dao.ConversationDao
 import app.platform.client.core.database.dao.ConversationRecord
+import app.platform.client.core.database.dao.GroupMemberDao
 import app.platform.client.core.database.dao.IdentityKeyDao
 import app.platform.client.core.database.dao.IdentityKeyRecord
 import app.platform.client.core.database.dao.MessageDao
@@ -20,6 +21,8 @@ import app.platform.client.core.database.dao.MessageRecord
 import app.platform.client.core.database.dao.PrekeyDao
 import app.platform.client.core.database.dao.PrekeyRecord
 import app.platform.client.core.database.engine.LithoqDatabase
+import app.platform.client.core.database.polls.PollWireCodec
+import app.platform.client.core.text.LithoqMentionMatcher
 import app.platform.client.core.network.NetworkModule
 import app.platform.client.core.network.api.BackupOprfEvaluateRequest
 import app.platform.client.core.network.api.ChatBackupManifestResponse
@@ -1636,7 +1639,8 @@ class ChatBackupRepository(
                                     safetyNumber = c.safetyNumber,
                                     isVerified = c.isVerified,
                                     disappearingSeconds = c.disappearingSeconds,
-                                    isConfidential = preservedConfidential
+                                    isConfidential = preservedConfidential,
+                                    unreadMentionCount = existingConv?.unreadMentionCount ?: 0
                                 )
                             )
                             if (c.conversationId.startsWith("group_") && preservedConfidential) {
@@ -1648,8 +1652,30 @@ class ChatBackupRepository(
                             }
                         }
 
+                        val viewerUsername = SessionManager.getInstance(context).getUsername()
+                            ?.takeIf { it.isNotBlank() }
+                            ?: AccountDao(db).getAccount()?.username
+                        val groupMemberDao = GroupMemberDao(db)
+                        val roleCache = HashMap<String, String?>()
+                        val restoredMentionConvIds = HashSet<String>()
+
                         archive.messages.forEach { m ->
                             if (msgDao.getMessageById(m.messageId) == null) {
+                                val mentionsMe = LithoqMentionMatcher.evaluateRawContentTargetsViewer(
+                                    rawContent = m.content,
+                                    viewerAccountId = accountId,
+                                    viewerUsername = viewerUsername,
+                                    isGroup = m.conversationId.startsWith("group_"),
+                                    isOutgoing = m.isOutgoing,
+                                    isPollPacket = PollWireCodec.isPollMessage(m.content)
+                                ) {
+                                    roleCache.getOrPut(m.conversationId) {
+                                        groupMemberDao.resolveMemberRoleWithCreatorFallback(
+                                            groupId = m.conversationId,
+                                            accountId = accountId
+                                        )
+                                    }
+                                }
                                 msgDao.insertMessage(
                                     MessageRecord(
                                         messageId = m.messageId,
@@ -1667,10 +1693,17 @@ class ChatBackupRepository(
                                         senderDisplayName = m.senderDisplayName,
                                         messageType = m.messageType,
                                         expiresAt = m.expiresAt,
-                                        isConfidential = m.isConfidential
+                                        isConfidential = m.isConfidential,
+                                        mentionsMe = mentionsMe
                                     )
                                 )
+                                if (mentionsMe && m.status != "READ") {
+                                    restoredMentionConvIds.add(m.conversationId)
+                                }
                             }
+                        }
+                        restoredMentionConvIds.forEach { convId ->
+                            msgDao.refreshConversationUnreadMentionCount(convId)
                         }
                         db.setTransactionSuccessful()
                     } finally {

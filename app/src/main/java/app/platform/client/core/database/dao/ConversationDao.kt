@@ -21,7 +21,8 @@ data class ConversationRecord(
     val peerAvatarRootKey: ByteArray? = null,
     val peerAvatarLocalPath: String? = null,
     val peerAvatarSha256: String? = null,
-    val isConfidential: Boolean = false
+    val isConfidential: Boolean = false,
+    val unreadMentionCount: Int = 0
 )
 
 class ConversationDao(private val db: SQLiteDatabase) {
@@ -46,6 +47,7 @@ class ConversationDao(private val db: SQLiteDatabase) {
             if (record.peerAvatarLocalPath != null) put("peer_avatar_local_path", record.peerAvatarLocalPath) else putNull("peer_avatar_local_path")
             if (record.peerAvatarSha256 != null) put("peer_avatar_sha256", record.peerAvatarSha256) else putNull("peer_avatar_sha256")
             put("is_confidential", if (record.isConfidential) 1 else 0)
+            put("unread_mention_count", record.unreadMentionCount.coerceAtLeast(0))
         }
         db.insertWithOnConflict("conversations", null, values, SQLiteDatabase.CONFLICT_REPLACE)
     }
@@ -99,7 +101,8 @@ class ConversationDao(private val db: SQLiteDatabase) {
             peerAvatarRootKey = optBlob("peer_avatar_root_key"),
             peerAvatarLocalPath = optString("peer_avatar_local_path"),
             peerAvatarSha256 = optString("peer_avatar_sha256"),
-            isConfidential = optLong("is_confidential") == 1L
+            isConfidential = optLong("is_confidential") == 1L,
+            unreadMentionCount = optLong("unread_mention_count").toInt().coerceAtLeast(0)
         )
     }
 
@@ -128,18 +131,23 @@ class ConversationDao(private val db: SQLiteDatabase) {
         db.update("conversations", values, "peer_account_id = ? OR conversation_id = ?", arrayOf(peerOrConvId, peerOrConvId))
     }
 
-    fun updateLastMessage(conversationId: String, lastMessage: String, timestamp: Long, incrementUnread: Boolean = false) {
-        val query = if (incrementUnread) {
-            "UPDATE conversations SET last_message = ?, last_timestamp = ?, unread_count = unread_count + 1 WHERE conversation_id = ?"
-        } else {
-            "UPDATE conversations SET last_message = ?, last_timestamp = ? WHERE conversation_id = ?"
-        }
-        db.execSQL(query, arrayOf(lastMessage, timestamp, conversationId))
+    fun updateLastMessage(
+        conversationId: String,
+        lastMessage: String,
+        timestamp: Long,
+        incrementUnread: Boolean = false,
+        incrementMention: Boolean = false
+    ) {
+        val unreadDelta = if (incrementUnread) 1 else 0
+        val mentionDelta = if (incrementUnread && incrementMention) 1 else 0
+        val query = "UPDATE conversations SET last_message = ?, last_timestamp = ?, unread_count = unread_count + ?, unread_mention_count = unread_mention_count + ? WHERE conversation_id = ?"
+        db.execSQL(query, arrayOf<Any>(lastMessage, timestamp, unreadDelta, mentionDelta, conversationId))
     }
 
     fun markAsRead(conversationId: String) {
         val values = ContentValues().apply {
             put("unread_count", 0)
+            put("unread_mention_count", 0)
         }
         db.update("conversations", values, "conversation_id = ?", arrayOf(conversationId))
     }

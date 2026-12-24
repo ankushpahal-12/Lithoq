@@ -39,6 +39,7 @@ import androidx.compose.ui.text.input.TransformedText
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.platform.client.core.text.LithoqMentionSpan
 import app.platform.client.core.text.LithoqStyleFlag
 import app.platform.client.core.text.LithoqTextSpan
 
@@ -69,18 +70,20 @@ fun AnnotatedString.Builder.applyLithoqRichSpans(
 }
 
 /**
- * Renders Bold and Italic spans live inside the composer input without altering character offsets.
+ * Renders Bold, Italic, and `@mention` spans live inside the composer input without altering character offsets.
  */
 class LithoqRichVisualTransformation(
-    private val spans: List<LithoqTextSpan>
+    private val spans: List<LithoqTextSpan>,
+    private val mentions: List<LithoqMentionSpan> = emptyList()
 ) : VisualTransformation {
     override fun filter(text: AnnotatedString): TransformedText {
-        if (spans.isEmpty() || text.isEmpty()) {
+        if ((spans.isEmpty() && mentions.isEmpty()) || text.isEmpty()) {
             return TransformedText(text, OffsetMapping.Identity)
         }
         val styled = buildAnnotatedString {
             append(text.text)
             applyLithoqRichSpans(spans, text.text.length)
+            applyLithoqMentionSpans(mentions = mentions, textLength = text.text.length)
         }
         return TransformedText(styled, OffsetMapping.Identity)
     }
@@ -88,10 +91,10 @@ class LithoqRichVisualTransformation(
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is LithoqRichVisualTransformation) return false
-        return spans == other.spans
+        return spans == other.spans && mentions == other.mentions
     }
 
-    override fun hashCode(): Int = spans.hashCode()
+    override fun hashCode(): Int = 31 * spans.hashCode() + mentions.hashCode()
 }
 
 /**

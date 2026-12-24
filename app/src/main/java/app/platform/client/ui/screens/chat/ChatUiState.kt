@@ -7,7 +7,12 @@ import app.platform.client.core.database.dao.GroupPolicyRecord
 import app.platform.client.core.database.polls.CreatePollDraft
 import app.platform.client.core.database.polls.PollUiSummary
 import app.platform.client.core.database.polls.PollWirePayload
+import app.platform.client.core.text.LithoqMentionSpan
+import app.platform.client.core.text.LithoqRichTextCodec
 import app.platform.client.core.text.LithoqTextSpan
+import app.platform.client.core.text.MentionQueryMatch
+import app.platform.client.core.text.MentionSuggestion
+import app.platform.client.core.text.MentionTargetType
 import app.platform.client.core.network.api.MediaTransferProgress
 import app.platform.client.core.notifications.BlockedGroupMessageMode
 import app.platform.client.ui.screens.chat.components.ContactEntry
@@ -42,7 +47,8 @@ data class ChatMessage(
     val senderAccountId: String = "",
     val senderUsername: String = "",
     val isReplyTargetBlocked: Boolean = false,
-    val isConfidential: Boolean = false
+    val isConfidential: Boolean = false,
+    val mentionsMe: Boolean = false
 )
 
 @Immutable
@@ -73,7 +79,8 @@ data class ChatItem(
     val groupMembers: List<GroupMemberItem> = emptyList(),
     val isBlocked: Boolean = false,
     val disappearingSeconds: Long = 0L,
-    val isConfidential: Boolean = false
+    val isConfidential: Boolean = false,
+    val unreadMentionCount: Int = 0
 )
 
 @Immutable
@@ -89,6 +96,11 @@ data class ChatUiState(
     val messages: List<ChatMessage> = emptyList(),
     val inputText: String = "",
     val inputFormatSpans: List<LithoqTextSpan> = emptyList(),
+    val inputMentions: List<LithoqMentionSpan> = emptyList(),
+    val activeMentionQuery: MentionQueryMatch? = null,
+    val mentionSuggestions: List<MentionSuggestion> = emptyList(),
+    val unreadMentionMessageIds: List<String> = emptyList(),
+    val tappedMentionMember: GroupMemberItem? = null,
     val isAttachmentSheetOpen: Boolean = false,
     val isViewOnceUploadEnabled: Boolean = false,
     val isStrictFlattenPdfEnabled: Boolean = false,
@@ -217,12 +229,14 @@ object DemoTestChatData {
                 username = "@eng_core",
                 initials = "PT",
                 isGroup = true,
-                lastMessage = "@alice: Let's review the layouts before 4 PM.",
+                lastMessage = "@demo_user Please check layouts before 4 PM.",
                 time = "9:15 AM",
                 unreadCount = 1,
                 isPinned = false,
+                isMuted = true,
                 isVerified = true,
-                groupMembers = demoGroupMembers
+                groupMembers = demoGroupMembers,
+                unreadMentionCount = 1
             ),
             ChatItem(
                 id = DEMO_CHAT_CHARLIE_ID,
@@ -275,17 +289,32 @@ object DemoTestChatData {
                 ),
                 ChatMessage(
                     id = "demo_grp_2",
-                    text = "Looks clean — let's review the layouts before 4 PM.",
+                    text = LithoqRichTextCodec.encode(
+                        body = "@demo_user Looks clean — let's review the layouts before 4 PM.",
+                        spans = emptyList(),
+                        mentions = listOf(
+                            LithoqMentionSpan(
+                                start = 0,
+                                end = 10,
+                                targetType = MentionTargetType.USER,
+                                targetAccountId = "self",
+                                targetUsername = "demo_user"
+                            )
+                        )
+                    ),
                     senderName = "@charlie",
                     isFromMe = false,
                     timestamp = "9:12 AM",
                     timestampMillis = nowMs - 600_000L,
+                    status = "DELIVERED",
+                    isRead = false,
                     replyToId = "demo_grp_1",
                     replyToSender = "@alice",
                     replyToText = "Morning everyone! Updated the draft screens for today's sync.",
                     senderDisplayName = "Charlie Brooks",
                     senderAccountId = "m_charlie",
-                    senderUsername = "@charlie"
+                    senderUsername = "@charlie",
+                    mentionsMe = true
                 ),
                 ChatMessage(
                     id = "demo_grp_3",
